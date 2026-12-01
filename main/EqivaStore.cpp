@@ -1,0 +1,405 @@
+#include "EqivaStore.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+#include "esp_log.h"
+
+#include "eqiva/key_card.hpp"
+
+const char *EqivaStore::TAG = "EqivaStore";
+
+namespace {
+
+constexpr const char *kCountKey = "cnt";
+constexpr const char *kSettingsKey = "set";
+
+std::string fixedToString(const char *chars, size_t capacity) {
+  size_t len = 0;
+  while (len < capacity && chars[len] != '\0') {
+    ++len;
+  }
+  return std::string(chars, len);
+}
+
+void copyFixed(char *dest, size_t capacity, const std::string &value) {
+  std::memset(dest, 0, capacity);
+  const size_t len = std::min(value.size(), capacity - 1);
+  std::memcpy(dest, value.data(), len);
+}
+
+std::string slotKey(size_t index) {
+  return std::string("r") + std::to_string(index);
+}
+
+}  // namespace
+
+std::string EqivaStore::LockRecord::serialString() const {
+  return fixedToString(serial.data(), serial.size());
+}
+
+std::string EqivaStore::LockRecord::nameString() const {
+  return fixedToString(name.data(), name.size());
+}
+
+eqiva::Credentials EqivaStore::LockRecord::credentials() const {
+  eqiva::Credentials credentials;
+  credentials.userId = userId;
+  credentials.userKey = userKey;
+  credentials.hasUserKey = hasUserKey();
+  return credentials;
+}
+
+bool EqivaStore::begin() {
+  if (m_mutex == nullptr) {
+    m_mutex = xSemaphoreCreateMutex();
+    if (m_mutex == nullptr) {
+      ESP_LOGE(TAG, "Failed to create store mutex");
+      return false;
+    }
+  }
+  xSemaphoreTake(m_mutex, portMAX_DELAY);
+  const bool ok = loadLocked();
+  xSemaphoreGive(m_mutex);
+  return ok;
+}
+
+bool EqivaStore::openIfNeeded() {
+  if (m_opened) {
+    return true;
+  }
+  const esp_err_t err = nvs_open(kNamespace, NVS_READWRITE, &m_handle);
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "nvs_open(%s) failed: %s", kNamespace, esp_err_to_name(err));
+    return false;
+  }
+  m_opened = true;
+  return true;
+}
+
+bool EqivaStore::loadLocked() {
+  if (!openIfNeeded()) {
+    return false;
+  }
+
+  m_count = 0;
+  m_records.fill(LockRecord{});
+
+  uint8_t storedCount = 0;
+  if (nvs_get_u8(m_handle, kCountKey, &storedCount) == ESP_OK) {
+    m_count = std::min<size_t>(storedCount, kMaxLocks);
+  }
+
+  size_t usable = 0;
+  for (size_t index = 0; index < m_count; ++index) {
+    LockRecord record{};
+    size_t len = sizeof(LockRecord);
+    const esp_err_t err = nvs_get_blob(m_handle, slotKey(index).c_str(), &record, &len);
+    if (err == ESP_OK && len == sizeof(LockRecord) && record.valid()) {
+      m_records[index] = record;
+      usable = index + 1;
+    } else if (err != ESP_ERR_NVS_NOT_FOUND) {
+      ESP_LOGW(TAG, "Slot %u is unreadable (%s); ignoring it", static_cast<unsigned>(index), esp_err_to_name(err));
+    }
+  }
+  // A slot that was counted but never written, or written by a newer firmware,
+  // must not leave a gap that later lookups read as a lock.
+  m_count = usable;
+
+  Settings settings{};
+  size_t settingsLen = sizeof(Settings);
+  const esp_err_t settingsErr = nvs_get_blob(m_handle, kSettingsKey, &settings, &settingsLen);
+  if (settingsErr == ESP_OK && settingsLen == sizeof(Settings) && settings.version == Settings::kVersion) {
+    m_settings = settings;
+  }
+
+  for (size_t index = 0; index < m_count; ++index) {
+    const LockRecord &record = m_records[index];
+    ESP_LOGI(TAG, "Lock %u: %s user=%u %s%s", static_cast<unsigned>(index),
+             record.hasAddress() ? eqiva::formatAddress(record.address).c_str() : "no address",
+             record.userId, record.hasUserKey() ? "credential stored" : "no credential",
+             record.pending() ? " (unconfirmed)" : "");
+  }
+  return true;
+}
+
+bool EqivaStore::writeCountLocked() {
+  const esp_err_t err = nvs_set_u8(m_handle, kCountKey, static_cast<uint8_t>(m_count));
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "Failed to store lock count: %s", esp_err_to_name(err));
+    return false;
+  }
+  return nvs_commit(m_handle) == ESP_OK;
+}
+
+bool EqivaStore::writeRecordLocked(size_t index) {
+  const esp_err_t err = nvs_set_blob(m_handle, slotKey(index).c_str(), &m_records[index], sizeof(LockRecord));
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "Failed to store lock %u: %s", static_cast<unsigned>(index), esp_err_to_name(err));
+    return false;
+  }
+  return nvs_commit(m_handle) == ESP_OK;
+}
+
+int EqivaStore::freeSlotLocked() const {
+  for (size_t index = 0; index < kMaxLocks; ++index) {
+    if (index >= m_count) {
+      return static_cast<int>(index);
+    }
+    if (!m_records[index].valid()) {
+      return static_cast<int>(index);
+    }
+  }
+  return -1;
+}
+
+void EqivaStore::compactLocked() {
+  size_t kept = 0;
+  for (size_t index = 0; index < m_count; ++index) {
+    if (!m_records[index].valid()) {
+      continue;
+    }
+    if (kept != index) {
+      m_records[kept] = m_records[index];
+      m_records[index] = LockRecord{};
+      nvs_set_blob(m_handle, slotKey(kept).c_str(), &m_records[kept], sizeof(LockRecord));
+      nvs_erase_key(m_handle, slotKey(index).c_str());
+    }
+    ++kept;
+  }
+  for (size_t index = kept; index < m_count; ++index) {
+    nvs_erase_key(m_handle, slotKey(index).c_str());
+  }
+  m_count = kept;
+}
+
+size_t EqivaStore::lockCount() const {
+  if (m_mutex == nullptr) {
+    return 0;
+  }
+  xSemaphoreTake(m_mutex, portMAX_DELAY);
+  const size_t count = m_count;
+  xSemaphoreGive(m_mutex);
+  return count;
+}
+
+bool EqivaStore::lock(size_t index, LockRecord &out) const {
+  if (m_mutex == nullptr) {
+    return false;
+  }
+  xSemaphoreTake(m_mutex, portMAX_DELAY);
+  const bool found = index < m_count && m_records[index].valid();
+  if (found) {
+    out = m_records[index];
+  }
+  xSemaphoreGive(m_mutex);
+  return found;
+}
+
+bool EqivaStore::findByAddress(const std::array<uint8_t, 6> &address, LockRecord &out) const {
+  if (m_mutex == nullptr) {
+    return false;
+  }
+  xSemaphoreTake(m_mutex, portMAX_DELAY);
+  bool found = false;
+  for (size_t index = 0; index < m_count; ++index) {
+    if (m_records[index].valid() && m_records[index].hasAddress() && m_records[index].address == address) {
+      out = m_records[index];
+      found = true;
+      break;
+    }
+  }
+  xSemaphoreGive(m_mutex);
+  return found;
+}
+
+bool EqivaStore::primary(LockRecord &out) const {
+  if (m_mutex == nullptr) {
+    return false;
+  }
+  xSemaphoreTake(m_mutex, portMAX_DELAY);
+  // Prefer a confirmed credential over a pending one: a half-completed pairing
+  // must not take over the lock that already works.
+  bool found = false;
+  for (int pass = 0; pass < 2 && !found; ++pass) {
+    for (size_t index = 0; index < m_count; ++index) {
+      const LockRecord &record = m_records[index];
+      if (!record.valid() || !record.hasUserKey()) {
+        continue;
+      }
+      const bool wanted = (pass == 0) ? !record.pending() : record.pending();
+      if (wanted) {
+        out = record;
+        found = true;
+        break;
+      }
+    }
+  }
+  xSemaphoreGive(m_mutex);
+  return found;
+}
+
+bool EqivaStore::stagePending(const LockRecord &record, size_t &indexOut) {
+  if (m_mutex == nullptr) {
+    return false;
+  }
+  xSemaphoreTake(m_mutex, portMAX_DELAY);
+  bool stored = false;
+  do {
+    if (!openIfNeeded()) {
+      break;
+    }
+    if (!record.hasAddress() || !record.hasUserKey()) {
+      ESP_LOGE(TAG, "Refusing to stage an incomplete pairing record");
+      break;
+    }
+    // Re-registering a lock we already hold a credential for reuses its slot,
+    // so a repeated Key Card does not consume a second user id.
+    int slot = -1;
+    for (size_t index = 0; index < m_count; ++index) {
+      if (m_records[index].valid() && m_records[index].hasAddress() && m_records[index].address == record.address) {
+        slot = static_cast<int>(index);
+        break;
+      }
+    }
+    if (slot < 0) {
+      slot = freeSlotLocked();
+      if (slot < 0) {
+        ESP_LOGW(TAG, "No free slot: %zu locks already stored", kMaxLocks);
+        break;
+      }
+    }
+
+    LockRecord staged = record;
+    staged.magic = LockRecord::kMagic;
+    staged.version = LockRecord::kVersion;
+    staged.flags |= LockRecord::HasAddress | LockRecord::HasUserKey | LockRecord::Pending;
+    staged.reserved = 0;
+    m_records[slot] = staged;
+    if (static_cast<size_t>(slot) >= m_count) {
+      m_count = static_cast<size_t>(slot) + 1;
+      if (!writeCountLocked()) {
+        break;
+      }
+    }
+    if (!writeRecordLocked(static_cast<size_t>(slot))) {
+      break;
+    }
+    indexOut = static_cast<size_t>(slot);
+    stored = true;
+    ESP_LOGI(TAG, "Staged pairing for %s as slot %u, awaiting lock confirmation",
+             eqiva::formatAddress(staged.address).c_str(), static_cast<unsigned>(slot));
+  } while (false);
+  xSemaphoreGive(m_mutex);
+  return stored;
+}
+
+bool EqivaStore::commit(size_t index, const eqiva::Credentials &credentials, const std::string &name) {
+  if (m_mutex == nullptr) {
+    return false;
+  }
+  xSemaphoreTake(m_mutex, portMAX_DELAY);
+  bool stored = false;
+  do {
+    if (index >= m_count || !m_records[index].valid() || !openIfNeeded()) {
+      ESP_LOGE(TAG, "Cannot commit unknown slot %u", static_cast<unsigned>(index));
+      break;
+    }
+    LockRecord &record = m_records[index];
+    record.userKey = credentials.userKey;
+    // The lock chooses the slot; whatever it answered is the identity we use.
+    record.userId = credentials.userId;
+    record.flags |= LockRecord::HasUserKey;
+    if (!name.empty()) {
+      copyFixed(record.name.data(), record.name.size(), name);
+    }
+    record.flags &= ~static_cast<uint8_t>(LockRecord::Pending);
+    if (!writeRecordLocked(index)) {
+      break;
+    }
+    stored = true;
+    ESP_LOGI(TAG, "Lock %u registered: user id %u, credential confirmed", static_cast<unsigned>(index),
+             record.userId);
+  } while (false);
+  xSemaphoreGive(m_mutex);
+  return stored;
+}
+
+bool EqivaStore::discard(size_t index) {
+  if (m_mutex == nullptr) {
+    return false;
+  }
+  xSemaphoreTake(m_mutex, portMAX_DELAY);
+  bool removed = false;
+  do {
+    if (index >= m_count || !openIfNeeded()) {
+      break;
+    }
+    m_records[index] = LockRecord{};
+    compactLocked();
+    if (!writeCountLocked()) {
+      break;
+    }
+    removed = true;
+    ESP_LOGW(TAG, "Dropped unconfirmed pairing record %u", static_cast<unsigned>(index));
+  } while (false);
+  xSemaphoreGive(m_mutex);
+  return removed;
+}
+
+bool EqivaStore::remove(size_t index) {
+  if (m_mutex == nullptr) {
+    return false;
+  }
+  xSemaphoreTake(m_mutex, portMAX_DELAY);
+  bool removed = false;
+  do {
+    if (index >= m_count || !openIfNeeded()) {
+      break;
+    }
+    ESP_LOGW(TAG, "Forgetting lock %u including its credential", static_cast<unsigned>(index));
+    m_records[index] = LockRecord{};
+    compactLocked();
+    if (!writeCountLocked()) {
+      break;
+    }
+    removed = true;
+  } while (false);
+  xSemaphoreGive(m_mutex);
+  return removed;
+}
+
+EqivaStore::Settings EqivaStore::settings() const {
+  if (m_mutex == nullptr) {
+    return Settings{};
+  }
+  xSemaphoreTake(m_mutex, portMAX_DELAY);
+  const Settings copy = m_settings;
+  xSemaphoreGive(m_mutex);
+  return copy;
+}
+
+bool EqivaStore::saveSettings(const Settings &settings) {
+  if (m_mutex == nullptr) {
+    return false;
+  }
+  xSemaphoreTake(m_mutex, portMAX_DELAY);
+  bool stored = false;
+  do {
+    if (!openIfNeeded()) {
+      break;
+    }
+    Settings copy = settings;
+    copy.version = Settings::kVersion;
+    if (nvs_set_blob(m_handle, kSettingsKey, &copy, sizeof(Settings)) != ESP_OK) {
+      break;
+    }
+    if (nvs_commit(m_handle) != ESP_OK) {
+      break;
+    }
+    m_settings = copy;
+    stored = true;
+  } while (false);
+  xSemaphoreGive(m_mutex);
+  return stored;
+}

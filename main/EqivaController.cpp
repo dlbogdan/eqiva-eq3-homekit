@@ -1,0 +1,446 @@
+#include "EqivaController.hpp"
+
+#include <algorithm>
+#include <cinttypes>
+#include <cstring>
+
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+
+#include "LockManager.hpp"
+#include "app_events.hpp"
+#include "eqiva/key_card.hpp"
+#include "eventStructs.hpp"
+
+const char *EqivaController::TAG = "EqivaCtrl";
+
+namespace {
+
+constexpr size_t kQueueDepth = 8;
+
+uint32_t uptimeMs() {
+  return static_cast<uint32_t>(esp_timer_get_time() / 1000);
+}
+
+/** Map the lock's own status onto the state vocabulary the event bus uses. */
+int toLockState(const eqiva::StatusInfo &status, int requestedState) {
+  switch (status.status) {
+    case eqiva::LockStatus::Locked:
+      return LockManager::LOCKED;
+    case eqiva::LockStatus::Unlocked:
+    case eqiva::LockStatus::Opened:
+      return LockManager::UNLOCKED;
+    case eqiva::LockStatus::Moving:
+      // The lock says it is moving but not where to; the command we issued says
+      // which way, otherwise this stays unknown rather than being guessed.
+      return requestedState == LockManager::UNLOCKED ? LockManager::UNLOCKING
+                                                    : (requestedState == LockManager::LOCKED ? LockManager::LOCKING
+                                                                                             : LockManager::UNKNOWN);
+    case eqiva::LockStatus::Unknown:
+    default:
+      return LockManager::UNKNOWN;
+  }
+}
+
+bool actionableTarget(uint8_t targetState) {
+  return targetState == LockManager::LOCKED || targetState == LockManager::UNLOCKED;
+}
+
+bool credentialRejected(eqiva::ErrorCode error) {
+  switch (error) {
+    case eqiva::ErrorCode::AuthenticationFailed:
+    case eqiva::ErrorCode::SecurityReplay:
+    case eqiva::ErrorCode::BadCredential:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool writeEventLockState(uint8_t currentState, uint8_t targetState, uint8_t source) {
+  EventLockState s{.currentState = currentState, .targetState = targetState, .source = source};
+  std::vector<uint8_t> payload;
+  alpaca::serialize(s, payload);
+  return AppEventLoop::publish(LOCK_EVENT, LOCK_UPDATE_STATE, payload.data(), payload.size()) == ESP_OK;
+}
+
+}  // namespace
+
+EqivaController::EqivaController(EqivaStore &store) : m_store(store) {}
+
+bool EqivaController::begin() {
+  m_snapMutex = xSemaphoreCreateMutex();
+  if (m_snapMutex == nullptr) {
+    ESP_LOGE(TAG, "Failed to create snapshot mutex");
+    return false;
+  }
+  m_queue = xQueueCreate(kQueueDepth, sizeof(Job));
+  if (m_queue == nullptr) {
+    ESP_LOGE(TAG, "Failed to create job queue");
+    return false;
+  }
+
+  m_pollIntervalSec.store(m_store.settings().pollIntervalSec);
+
+  if (!eqiva::ble::Runner::startHost()) {
+    // Registration and diagnostics stay useful without the radio, and the
+    // failure is reported rather than retried behind the caller's back.
+    ESP_LOGE(TAG, "NimBLE host did not start; lock sessions will report RadioUnavailable");
+  }
+
+  // Every consumer of a target-state change ends up here, so the EQIVA path
+  // sees the same requests a GPIO board would. Reconcile semantics keep the boot
+  // notification (target already where it should be) from actuating anything.
+  m_hw_action_event = AppEventLoop::subscribe(HW_EVENT, HW_ACTION, [&](const uint8_t *data, size_t size) {
+    if (data == nullptr || size == 0) {
+      return;
+    }
+    std::span<const uint8_t> payload(data, size);
+    std::error_code ec;
+    EventLockState s = alpaca::deserialize<EventLockState>(payload, ec);
+    if (ec) {
+      ESP_LOGE(TAG, "Failed to deserialize hardware action: %s", ec.message().c_str());
+      return;
+    }
+    enqueueReconcile(s.targetState);
+  });
+
+  if (xTaskCreate(workerThunk, "eqiva_ble", kWorkerStackWords * 4, this, kWorkerPriority, &m_task) != pdPASS) {
+    ESP_LOGE(TAG, "Failed to create BLE worker task");
+    m_task = nullptr;
+    return false;
+  }
+
+  ESP_LOGI(TAG, "EQIVA controller started, poll interval %us", static_cast<unsigned>(m_pollIntervalSec.load()));
+  return true;
+}
+
+void EqivaController::workerThunk(void *arg) {
+  static_cast<EqivaController *>(arg)->workerLoop();
+}
+
+void EqivaController::workerLoop() {
+  uint32_t lastJobAtMs = 0;
+  while (true) {
+    TickType_t timeout = portMAX_DELAY;
+    const uint16_t interval = m_pollIntervalSec.load();
+    if (interval != 0 && m_last.registered) {
+      const uint32_t periodMs = static_cast<uint32_t>(interval) * 1000U;
+      const uint32_t elapsed = uptimeMs() - lastJobAtMs;
+      timeout = pdMS_TO_TICKS(periodMs > elapsed ? periodMs - elapsed : 1);
+    }
+
+    Job job{};
+    if (xQueueReceive(m_queue, &job, timeout) != pdTRUE) {
+      // Poll tick.
+      job.trigger = Trigger::Status;
+      job.enqueuedAtMs = uptimeMs();
+    }
+
+    if (!fresh(job)) {
+      ++m_jobsDropped;
+      ESP_LOGW(TAG, "Dropped stale %s request queued for %" PRIu32 " ms",
+               job.trigger == Trigger::Reconcile ? "reconcile" : (job.trigger == Trigger::Pair ? "pair" : "status"),
+               uptimeMs() - job.enqueuedAtMs);
+      continue;
+    }
+    handleJob(job);
+    lastJobAtMs = uptimeMs();
+  }
+}
+
+bool EqivaController::fresh(const Job &job) const {
+  if (job.trigger == Trigger::Status) {
+    return true;
+  }
+  return uptimeMs() - job.enqueuedAtMs <= kCommandExpiryMs;
+}
+
+namespace {
+
+/** Locate a stored record by address; the store hands out copies, not indices. */
+bool indexOfAddress(const EqivaStore &store, const std::array<uint8_t, 6> &address, size_t &indexOut) {
+  const size_t count = store.lockCount();
+  for (size_t index = 0; index < count; ++index) {
+    EqivaStore::LockRecord record{};
+    if (store.lock(index, record) && record.hasAddress() && record.address == address) {
+      indexOut = index;
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+void EqivaController::handleJob(const Job &job) {
+  EqivaStore::LockRecord record{};
+  eqiva::ble::Action action = eqiva::ble::Action::Status;
+  eqiva::AesKey cardKey{};
+  eqiva::AesKey newUserKey{};
+  size_t slotIndex = 0;
+
+  if (job.trigger == Trigger::Pair) {
+    std::copy(job.cardKey.begin(), job.cardKey.end(), cardKey.begin());
+    if (!eqiva::fillRandom(newUserKey.data(), newUserKey.size())) {
+      ESP_LOGE(TAG, "No entropy available for the new user key; refusing to pair");
+      return;
+    }
+    EqivaStore::LockRecord staged{};
+    staged.address = job.address;
+    staged.userKey = newUserKey;
+    staged.userId = 255;  // the lock picks the slot and answers with its choice
+    staged.flags =
+        EqivaStore::LockRecord::HasAddress | EqivaStore::LockRecord::HasUserKey | EqivaStore::LockRecord::Pending;
+    staged.serial = job.serial;
+    staged.name = job.name;
+    if (!m_store.stagePending(staged, slotIndex)) {
+      ESP_LOGE(TAG, "Could not persist the pending credential; refusing to pair");
+      return;
+    }
+    record = staged;
+    action = eqiva::ble::Action::Pair;
+  } else {
+    if (!m_store.primary(record)) {
+      ESP_LOGW(TAG, "No lock registered; ignoring %s request",
+               job.trigger == Trigger::Reconcile ? "reconcile" : "status");
+      return;
+    }
+    if (job.trigger == Trigger::Reconcile) {
+      if (!actionableTarget(job.targetState)) {
+        ESP_LOGD(TAG, "Target state %u is not an EQIVA actuation target", job.targetState);
+        return;
+      }
+      action = job.targetState == LockManager::LOCKED ? eqiva::ble::Action::Lock : eqiva::ble::Action::Unlock;
+    }
+  }
+
+  eqiva::ble::Address address;
+  address.bytes = record.address;
+  const eqiva::Credentials credentials = record.credentials();
+  const std::string name = record.nameString();
+  eqiva::ble::Budget budget;
+
+  if (job.trigger == Trigger::Reconcile) {
+    // Read first: the lock is the only source of truth about where the bolt is,
+    // so a command is only issued once a fresh read says it is needed. The boot
+    // notification and repeated requests therefore cost a read, not a motion.
+    const eqiva::ble::Result read = m_runner.run(address, eqiva::ble::Action::Status, credentials, budget);
+    applyResult(job, read);
+    if (!read.ok()) {
+      return;
+    }
+    if (toLockState(read.status, -1) == job.targetState) {
+      ESP_LOGI(TAG, "Lock already reports the requested state; no command sent");
+      return;
+    }
+    if (read.status.status == eqiva::LockStatus::Moving) {
+      ESP_LOGI(TAG, "Lock is mid-motion; deferring to the next read");
+      return;
+    }
+    m_requestedState.store(job.targetState);
+  }
+
+  if (action == eqiva::ble::Action::Pair) {
+    const eqiva::ble::Result result =
+        m_runner.run(address, action, eqiva::Credentials{}, budget, &cardKey, name, &newUserKey);
+    applyResult(job, result);
+    if (result.ok() && result.credentialsValid) {
+      if (m_store.commit(slotIndex, result.credentials, name)) {
+        m_credentialSuspect.store(false);
+      }
+    } else if (result.stage == eqiva::Stage::Command) {
+      // The request reached the lock, so the slot may already be taken. Keeping
+      // the pending record lets the next authenticated session prove the key is
+      // ours instead of burning another slot on a retry.
+      ESP_LOGW(TAG, "Pairing outcome unknown after stage %s; keeping the pending credential to verify it later",
+               eqiva::stageName(result.stage));
+    } else {
+      m_store.discard(slotIndex);
+    }
+    refreshSnapshotRecord();
+    return;
+  }
+
+  m_requestedState.store(action == eqiva::ble::Action::Lock ? LockManager::LOCKED : LockManager::UNLOCKED);
+  const eqiva::ble::Result result = m_runner.run(address, action, credentials, budget);
+  applyResult(job, result);
+
+  if (record.pending() && result.ok()) {
+    // A session that authenticated with a pending credential proves the lock
+    // accepted it: this is the recovery path after power loss mid-pairing.
+    size_t index = 0;
+    if (indexOfAddress(m_store, record.address, index)) {
+      m_store.commit(index, credentials, name);
+      ESP_LOGI(TAG, "Pending credential verified by an authenticated session; registration recovered");
+      refreshSnapshotRecord();
+    }
+  }
+}
+
+void EqivaController::applyResult(const Job &job, const eqiva::ble::Result &result) {
+  ++m_jobsRun;
+  if (!result.ok()) {
+    ++m_jobsFailed;
+  }
+
+  xSemaphoreTake(m_snapMutex, portMAX_DELAY);
+  m_last.lastAction = static_cast<int>(job.trigger);
+  m_last.lastStage = static_cast<int>(result.stage);
+  m_last.lastError = static_cast<int>(result.error);
+  m_last.timings = result.timings;
+  m_last.linkUp = m_runner.linkUp();
+  m_last.lastLockStatus = result.statusValid ? static_cast<int>(result.status.status) : -1;
+  m_last.jobsRun = m_jobsRun;
+  m_last.jobsFailed = m_jobsFailed;
+  m_last.jobsDropped = m_jobsDropped;
+  m_last.heapInternalFree = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+  m_last.heapInternalLargest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+  m_last.heapInternalLowWater = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+  if (m_task != nullptr) {
+    m_last.workerStackFreeWords = uxTaskGetStackHighWaterMark(m_task);
+  }
+  xSemaphoreGive(m_snapMutex);
+
+  if (result.statusValid) {
+    if (result.status.batteryLow) {
+      ESP_LOGW(TAG, "Lock reports a low battery");
+    }
+    publishVerified(result.status);
+  }
+
+  if (credentialRejected(result.error)) {
+    markCredentialSuspect(true);
+    ESP_LOGE(TAG, "Lock rejected our credential (%s); the lock must be re-registered",
+             eqiva::errorName(result.error));
+  } else if (result.ok()) {
+    markCredentialSuspect(false);
+  }
+}
+
+void EqivaController::publishVerified(const eqiva::StatusInfo &status) {
+  const int state = toLockState(status, m_requestedState.load());
+  m_verifiedState.store(state);
+  m_verifiedAtMs.store(uptimeMs());
+  writeEventLockState(static_cast<uint8_t>(state), static_cast<uint8_t>(state), LockManager::INTERNAL);
+}
+
+void EqivaController::markCredentialSuspect(bool suspect) {
+  m_credentialSuspect.store(suspect);
+  if (suspect) {
+    // A credential the lock will not authenticate makes every remembered
+    // position worthless: report unknown instead of a state we cannot prove.
+    m_verifiedState.store(LockManager::UNKNOWN);
+    m_verifiedAtMs.store(uptimeMs());
+    writeEventLockState(LockManager::UNKNOWN, LockManager::UNKNOWN, LockManager::INTERNAL);
+  }
+}
+
+void EqivaController::refreshSnapshotRecord() {
+  EqivaStore::LockRecord record{};
+  xSemaphoreTake(m_snapMutex, portMAX_DELAY);
+  const bool found = m_store.primary(record);
+  m_last.registered = found;
+  if (found) {
+    m_last.address = record.address;
+    m_last.userId = record.userId;
+    m_last.credentialConfirmed = record.hasUserKey() && !record.pending();
+    m_last.pendingPairing = record.pending();
+  }
+  m_last.pollIntervalSec = m_pollIntervalSec.load();
+  m_last.persistentLink = m_runner.persistentConnection();
+  m_last.verifiedState = m_verifiedState.load();
+  const uint32_t at = m_verifiedAtMs.load();
+  m_last.verifiedAgeMs = at == 0 ? UINT32_MAX : uptimeMs() - at;
+  m_last.credentialSuspect = m_credentialSuspect.load();
+  xSemaphoreGive(m_snapMutex);
+}
+
+EqivaController::Snapshot EqivaController::snapshot() const {
+  Snapshot copy;
+  xSemaphoreTake(m_snapMutex, portMAX_DELAY);
+  copy = m_last;
+  copy.verifiedState = m_verifiedState.load();
+  const uint32_t at = m_verifiedAtMs.load();
+  copy.verifiedAgeMs = at == 0 ? UINT32_MAX : uptimeMs() - at;
+  copy.credentialSuspect = m_credentialSuspect.load();
+  copy.pollIntervalSec = m_pollIntervalSec.load();
+  copy.persistentLink = m_runner.persistentConnection();
+  xSemaphoreGive(m_snapMutex);
+  return copy;
+}
+
+int EqivaController::verifiedLockState() const {
+  return m_verifiedState.load();
+}
+
+bool EqivaController::enqueueStatus() {
+  if (m_queue == nullptr) {
+    return false;
+  }
+  Job job{};
+  job.trigger = Trigger::Status;
+  job.enqueuedAtMs = uptimeMs();
+  return xQueueSend(m_queue, &job, 0) == pdTRUE;
+}
+
+bool EqivaController::enqueueReconcile(uint8_t targetState) {
+  if (m_queue == nullptr) {
+    return false;
+  }
+  Job job{};
+  job.trigger = Trigger::Reconcile;
+  job.targetState = targetState;
+  job.enqueuedAtMs = uptimeMs();
+  return xQueueSend(m_queue, &job, 0) == pdTRUE;
+}
+
+bool EqivaController::enqueuePair(const std::string &cardPayload, const std::string &name) {
+  if (m_queue == nullptr) {
+    return false;
+  }
+  const eqiva::KeyCardParseResult parsed = eqiva::parseKeyCard(cardPayload);
+  if (!parsed.ok || !parsed.card.hasCardKey) {
+    ESP_LOGW(TAG, "Key Card rejected: %s", parsed.error.empty() ? "no card key found" : parsed.error.c_str());
+    return false;
+  }
+  if (!parsed.card.hasAddress) {
+    // Registration by card key alone needs a discovery-and-confirm step, which
+    // is deliberately not part of this path: silently pairing with whichever
+    // lock answers would register against the wrong door.
+    ESP_LOGW(TAG, "Key Card carries no address; cannot pair without confirming the lock");
+    return false;
+  }
+
+  Job job{};
+  job.trigger = Trigger::Pair;
+  job.enqueuedAtMs = uptimeMs();
+  job.cardKey = parsed.card.cardKey;
+  job.address = parsed.card.address;
+  std::memcpy(job.serial.data(), parsed.card.serial.data(),
+              std::min(parsed.card.serial.size(), job.serial.size() - 1));
+  std::memcpy(job.name.data(), name.data(), std::min(name.size(), job.name.size() - 1));
+
+  ESP_LOGI(TAG, "Queuing registration for %s", eqiva::formatAddress(parsed.card.address).c_str());
+  return xQueueSend(m_queue, &job, 0) == pdTRUE;
+}
+
+void EqivaController::setPollInterval(uint16_t seconds) {
+  m_pollIntervalSec.store(seconds);
+  EqivaStore::Settings settings = m_store.settings();
+  settings.pollIntervalSec = seconds;
+  if (!m_store.saveSettings(settings)) {
+    ESP_LOGW(TAG, "Poll interval kept in RAM only; NVS write failed");
+  }
+  refreshSnapshotRecord();
+}
+
+uint16_t EqivaController::pollInterval() const {
+  return m_pollIntervalSec.load();
+}
+
+void EqivaController::setPersistentConnection(bool persistent) {
+  m_runner.setPersistentConnection(persistent);
+  refreshSnapshotRecord();
+}

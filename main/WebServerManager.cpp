@@ -12,6 +12,8 @@
 #include "fmt/ranges.h"
 #include "WebServerManager.hpp"
 #include "ConfigManager.hpp"
+#include "EqivaController.hpp"
+#include "eqiva/key_card.hpp"
 #include "HomeSpan.h"
 #include "MqttManager.hpp"
 #include "NfcManager.hpp"
@@ -512,6 +514,12 @@ void WebServerManager::setupRoutes() {
       {"/certificates", HTTP_POST, handleCertificateUpload, this},
       {"/certificates", HTTP_GET, handleCertificateStatus, this},
       {"/certificates", HTTP_DELETE, handleCertificateDelete, this},
+
+      // EQIVA lock endpoints
+      {"/eqiva/status", HTTP_GET, handleEqivaStatus, this},
+      {"/eqiva/action", HTTP_POST, handleEqivaAction, this},
+      {"/eqiva/pair", HTTP_POST, handleEqivaPair, this},
+      {"/eqiva/settings", HTTP_POST, handleEqivaSettings, this},
 
       // Catch-all (must be last)
       {"/*", HTTP_GET, handleRootOrHash, this}};
@@ -2725,4 +2733,228 @@ esp_err_t WebServerManager::handleCertificateDelete(httpd_req_t *req) {
   }
 
   return sendJsonError(req, "Failed to delete certificate", HTTPD_500);
+}
+
+// ============================================================================
+// EQIVA lock endpoints
+// ============================================================================
+//
+// Bench and diagnostic surface for the EQIVA path: registration, actuation and
+// the stage timings of the most recent session. They never report key material,
+// only which lock is registered and what it last told us.
+
+namespace {
+
+JsonGuard parseJsonBody(httpd_req_t *req, const char *&errorOut) {
+  constexpr size_t kMaxBody = 1024;
+  errorOut = nullptr;
+  if (req->content_len == 0) {
+    errorOut = "Empty request body";
+    return JsonGuard(nullptr);
+  }
+  if (req->content_len >= kMaxBody) {
+    errorOut = "Request body too large";
+    return JsonGuard(nullptr);
+  }
+  std::vector<char> content(req->content_len + 1, 0);
+  const int received = httpd_req_recv(req, content.data(), content.size() - 1);
+  if (received <= 0) {
+    errorOut = "Failed to read request body";
+    return JsonGuard(nullptr);
+  }
+  content[received] = '\0';
+  JsonGuard body(cJSON_Parse(content.data()));
+  if (!body) {
+    errorOut = "Invalid JSON";
+  }
+  return body;
+}
+
+const char *jsonStringField(const cJSON *root, const char *key) {
+  const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, key);
+  if (item == nullptr || !cJSON_IsString(item) || item->valuestring == nullptr) {
+    return nullptr;
+  }
+  return item->valuestring;
+}
+
+esp_err_t sendQueued(httpd_req_t *req, bool queued, const char *what) {
+  httpd_resp_set_type(req, "application/json");
+  std::string body = JsonBuilder::object()
+                         .addBool("success", queued)
+                         .addBool("queued", queued)
+                         .addString("message", queued ? "Queued for the BLE worker" : what)
+                         .toStringUnformatted();
+  httpd_resp_send(req, body.c_str(), body.length());
+  return ESP_OK;
+}
+
+}  // namespace
+
+esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
+  WebServerManager *instance = getInstance(req);
+  if (!instance->basicAuth(req)) {
+    return sendAuthFailure(req);
+  }
+  if (!instance->m_eqivaController) {
+    return sendJsonError(req, "EQIVA controller is not running", "503 Service Unavailable");
+  }
+
+  const EqivaController::Snapshot snap = instance->m_eqivaController->snapshot();
+  JsonBuilder response = JsonBuilder::object();
+  response.addBool("registered", snap.registered);
+  response.addBool("credentialConfirmed", snap.credentialConfirmed);
+  response.addBool("pendingPairing", snap.pendingPairing);
+  response.addBool("credentialSuspect", snap.credentialSuspect);
+  response.addBool("linkUp", snap.linkUp);
+  if (snap.registered) {
+    response.addString("address", eqiva::formatAddress(snap.address).c_str());
+    response.addNumber("userId", snap.userId);
+  }
+  response.addNumber("verifiedState", snap.verifiedState);
+  if (snap.verifiedAgeMs != UINT32_MAX) {
+    response.addNumber("verifiedAgeMs", snap.verifiedAgeMs);
+  }
+  response.addNumber("pollIntervalSec", snap.pollIntervalSec);
+  response.addBool("persistentLink", snap.persistentLink);
+
+  response.withObject("lastJob", [&](JsonBuilder &job) {
+    job.addNumber("trigger", snap.lastAction);
+    job.addString("stage", eqiva::stageName(static_cast<eqiva::Stage>(snap.lastStage)));
+    job.addString("error", eqiva::errorName(static_cast<eqiva::ErrorCode>(snap.lastError)));
+    job.addNumber("lockStatus", snap.lastLockStatus);
+    job.withObject("timingsMs", [&](JsonBuilder &ms) {
+      ms.addNumber("total", snap.timings.totalMs);
+      ms.addNumber("scan", snap.timings.scanMs);
+      ms.addNumber("connect", snap.timings.connectMs);
+      ms.addNumber("discover", snap.timings.discoverMs);
+      ms.addNumber("subscribe", snap.timings.subscribeMs);
+      ms.addNumber("sessionInit", snap.timings.initMs);
+      ms.addNumber("action", snap.timings.actionMs);
+      ms.addNumber("close", snap.timings.closeMs);
+    });
+    if (snap.timings.rssi != eqiva::ble::Timings::kRssiUnknown) {
+      job.addNumber("bleRssi", snap.timings.rssi);
+    }
+    if (snap.timings.wifiRssi != eqiva::ble::Timings::kRssiUnknown) {
+      job.addNumber("wifiRssi", snap.timings.wifiRssi);
+    }
+  });
+
+  response.withObject("counters", [&](JsonBuilder &counters) {
+    counters.addNumber("jobsRun", snap.jobsRun);
+    counters.addNumber("jobsFailed", snap.jobsFailed);
+    counters.addNumber("jobsDropped", snap.jobsDropped);
+  });
+
+  // Internal-RAM figures are the ones the milestone-1 acceptance criteria name;
+  // PSRAM numbers would make a regression here invisible.
+  response.withObject("memory", [&](JsonBuilder &memory) {
+    memory.addNumber("internalFree", snap.heapInternalFree);
+    memory.addNumber("internalLargestBlock", snap.heapInternalLargest);
+    memory.addNumber("internalLowWater", snap.heapInternalLowWater);
+    memory.addNumber("workerStackFreeWords", snap.workerStackFreeWords);
+  });
+
+  response.addBool("success", true);
+  httpd_resp_set_type(req, "application/json");
+  const std::string rendered = response.toStringUnformatted();
+  httpd_resp_send(req, rendered.c_str(), rendered.length());
+  return ESP_OK;
+}
+
+esp_err_t WebServerManager::handleEqivaAction(httpd_req_t *req) {
+  WebServerManager *instance = getInstance(req);
+  if (!instance->basicAuth(req)) {
+    return sendAuthFailure(req);
+  }
+  if (!instance->m_eqivaController) {
+    return sendJsonError(req, "EQIVA controller is not running", "503 Service Unavailable");
+  }
+
+  const char *parseError = nullptr;
+  JsonGuard body = parseJsonBody(req, parseError);
+  if (!body) {
+    return sendJsonError(req, parseError);
+  }
+  const char *action = jsonStringField(body.get(), "action");
+  if (action == nullptr) {
+    return sendJsonError(req, "Missing 'action': expected lock, unlock or status");
+  }
+
+  bool queued = false;
+  if (strcmp(action, "status") == 0) {
+    queued = instance->m_eqivaController->enqueueStatus();
+  } else if (strcmp(action, "lock") == 0) {
+    queued = instance->m_eqivaController->enqueueReconcile(LockManager::LOCKED);
+  } else if (strcmp(action, "unlock") == 0) {
+    queued = instance->m_eqivaController->enqueueReconcile(LockManager::UNLOCKED);
+  } else {
+    return sendJsonError(req, "Unknown action");
+  }
+  return sendQueued(req, queued, "Worker queue is full");
+}
+
+esp_err_t WebServerManager::handleEqivaPair(httpd_req_t *req) {
+  WebServerManager *instance = getInstance(req);
+  if (!instance->basicAuth(req)) {
+    return sendAuthFailure(req);
+  }
+  if (!instance->m_eqivaController) {
+    return sendJsonError(req, "EQIVA controller is not running", "503 Service Unavailable");
+  }
+
+  const char *parseError = nullptr;
+  JsonGuard body = parseJsonBody(req, parseError);
+  if (!body) {
+    return sendJsonError(req, parseError);
+  }
+  const char *card = jsonStringField(body.get(), "card");
+  if (card == nullptr) {
+    return sendJsonError(req, "Missing 'card': the Key Card QR payload or card key");
+  }
+  const char *name = jsonStringField(body.get(), "name");
+  const std::string user = name != nullptr ? name : "ESP_HOMEKIT";
+
+  ESP_LOGI(TAG, "Registration requested for card ending %.4s", card + (strlen(card) > 4 ? strlen(card) - 4 : 0));
+  const bool queued = instance->m_eqivaController->enqueuePair(card, user);
+  return sendQueued(req, queued, "Key Card rejected or worker queue full");
+}
+
+esp_err_t WebServerManager::handleEqivaSettings(httpd_req_t *req) {
+  WebServerManager *instance = getInstance(req);
+  if (!instance->basicAuth(req)) {
+    return sendAuthFailure(req);
+  }
+  if (!instance->m_eqivaController) {
+    return sendJsonError(req, "EQIVA controller is not running", "503 Service Unavailable");
+  }
+
+  const char *parseError = nullptr;
+  JsonGuard body = parseJsonBody(req, parseError);
+  if (!body) {
+    return sendJsonError(req, parseError);
+  }
+
+  bool changed = false;
+  const cJSON *interval = cJSON_GetObjectItemCaseSensitive(body.get(), "pollIntervalSec");
+  if (interval != nullptr && cJSON_IsNumber(interval)) {
+    instance->m_eqivaController->setPollInterval(static_cast<uint16_t>(interval->valuedouble));
+    changed = true;
+  }
+  const cJSON *persistent = cJSON_GetObjectItemCaseSensitive(body.get(), "persistentLink");
+  if (persistent != nullptr && cJSON_IsBool(persistent)) {
+    // Diagnostic-only switch used to compare short sessions against a held link.
+    instance->m_eqivaController->setPersistentConnection(cJSON_IsTrue(persistent));
+    changed = true;
+  }
+  if (!changed) {
+    return sendJsonError(req, "Nothing to change: expected pollIntervalSec or persistentLink");
+  }
+
+  httpd_resp_set_type(req, "application/json");
+  const std::string rendered =
+      JsonBuilder::object().addBool("success", true).addNumber("pollIntervalSec", instance->m_eqivaController->pollInterval()).toStringUnformatted();
+  httpd_resp_send(req, rendered.c_str(), rendered.length());
+  return ESP_OK;
 }

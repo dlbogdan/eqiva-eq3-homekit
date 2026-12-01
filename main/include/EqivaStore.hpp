@@ -1,0 +1,139 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <nvs.h>
+#include <string>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+
+#include "eqiva/crypto.hpp"
+#include "eqiva/session.hpp"
+#include "eqiva/types.hpp"
+
+/**
+ * @brief NVS-backed registration store for EQIVA locks.
+ *
+ * Lock credentials are deliberately kept out of the ConfigManager field table
+ * and therefore out of the JSON configuration the web portal reads and writes:
+ * a user key is a long-lived secret that must not appear in a settings export,
+ * a config dump or a portal round-trip. Only redacted views (address, serial,
+ * user id, whether a key is present) are exposed to the UI.
+ *
+ * @note Without flash encryption the NVS pages holding these keys are plain
+ * text, like the rest of the configuration. Flash-encrypted installs get an
+ * encrypted NVS through the base project's nvs_sec_provider path.
+ *
+ * Threading: call from the BLE worker task or from boot; the record cache is
+ * read by other tasks, so mutations go through a mutex and readers take a copy
+ * via the lookup helpers.
+ */
+class EqivaStore {
+public:
+  /** One lock's identity plus the credential this device holds for it. */
+  struct LockRecord {
+    static constexpr uint32_t kMagic = 0x45515631U;  // "EQV1"
+    static constexpr uint32_t kVersion = 1U;
+    enum Flag : uint8_t {
+      HasAddress = 1U << 0,
+      HasUserKey = 1U << 1,
+      /**
+       * Written before PAIRING_REQUEST is sent, cleared when the lock has
+       * accepted the credential. A record left pending after a reboot means the
+       * lock may already hold a slot we have to prove we can use.
+       */
+      Pending = 1U << 2,
+    };
+
+    uint32_t magic = kMagic;
+    uint32_t version = kVersion;
+    std::array<uint8_t, 6> address{};
+    eqiva::AesKey userKey{};
+    std::array<char, 16> serial{};   // "NEQ..." as printed on the Key Card
+    std::array<char, 24> name{};     // user name this device asks the lock to store
+    uint8_t userId = 255;
+    uint8_t flags = 0;
+    uint16_t reserved = 0;
+
+    bool valid() const {
+      return magic == kMagic && version == kVersion;
+    }
+    bool hasAddress() const {
+      return (flags & HasAddress) != 0U;
+    }
+    bool hasUserKey() const {
+      return (flags & HasUserKey) != 0U;
+    }
+    bool pending() const {
+      return (flags & Pending) != 0U;
+    }
+    std::string serialString() const;
+    std::string nameString() const;
+    eqiva::Credentials credentials() const;
+  };
+
+  /** Behavioural settings, separate from credentials so either can change alone. */
+  struct Settings {
+    static constexpr uint32_t kVersion = 1U;
+    uint32_t version = kVersion;
+    /** Period between unsolicited status reads; 0 means command-only. */
+    uint16_t pollIntervalSec = 300;
+    uint8_t reserved[2] = {};
+  };
+
+  static constexpr size_t kMaxLocks = 4;
+
+  EqivaStore() = default;
+  EqivaStore(const EqivaStore &) = delete;
+  EqivaStore &operator=(const EqivaStore &) = delete;
+
+  /** Loads records and settings. Safe to call once at boot. */
+  bool begin();
+
+  /** Copies of records, so a reader never holds a pointer across a mutation. */
+  size_t lockCount() const;
+  bool lock(size_t index, LockRecord &out) const;
+  bool findByAddress(const std::array<uint8_t, 6> &address, LockRecord &out) const;
+  /** The record used when only one lock is configured. */
+  bool primary(LockRecord &out) const;
+
+  /**
+   * @brief Reserve a slot for a pairing that has not happened yet.
+   *
+   * The candidate key is stored before the request goes out: if power is lost
+   * after the lock committed the slot, the reboot still knows which key to try
+   * instead of burning another slot.
+   */
+  bool stagePending(const LockRecord &record, size_t &indexOut);
+
+  /** Mark a staged pairing as accepted, with the user id the lock assigned. */
+  bool commit(size_t index, const eqiva::Credentials &credentials, const std::string &name);
+
+  /** Drop a staged pairing that the lock rejected. */
+  bool discard(size_t index);
+
+  /** Forget a lock completely, including its credential. */
+  bool remove(size_t index);
+
+  Settings settings() const;
+  bool saveSettings(const Settings &settings);
+
+private:
+  static const char *TAG;
+  static constexpr const char *kNamespace = "eqiva_locks";
+
+  bool openIfNeeded();
+  bool loadLocked();
+  bool writeCountLocked();
+  bool writeRecordLocked(size_t index);
+  int freeSlotLocked() const;
+  void compactLocked();
+
+  mutable SemaphoreHandle_t m_mutex = nullptr;
+  nvs_handle_t m_handle = 0;
+  bool m_opened = false;
+  size_t m_count = 0;
+  std::array<LockRecord, kMaxLocks> m_records{};
+  Settings m_settings{};
+};

@@ -1,0 +1,146 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string_view>
+
+#include "eqiva/session.hpp"
+#include "eqiva/types.hpp"
+
+namespace eqiva {
+namespace ble {
+
+/** Bluetooth address of a registered lock, as recovered from its Key Card. */
+struct Address {
+  std::array<uint8_t, 6> bytes{};
+};
+
+/**
+ * @brief Time budget for one lock session.
+ *
+ * Every stage has its own budget so a failure names the stage it happened in.
+ * `actionMs` bounds the whole actuation phase, which is where a motor can take
+ * seconds while the lock keeps its connection.
+ */
+struct Budget {
+  uint16_t scanMs = 5000;
+  uint16_t connectMs = 8000;
+  uint16_t discoverMs = 5000;
+  uint16_t subscribeMs = 3000;
+  uint16_t initMs = 6000;
+  uint16_t fragmentAckMs = 2000;
+  uint16_t messageMs = 6000;
+  uint16_t actionMs = 25000;
+  uint16_t disconnectMs = 3000;
+};
+
+/** Measured per-stage durations in milliseconds; 0 means the stage did not run. */
+struct Timings {
+  static constexpr int16_t kRssiUnknown = -32768;
+
+  uint32_t scanMs = 0;
+  uint32_t connectMs = 0;
+  uint32_t discoverMs = 0;
+  uint32_t subscribeMs = 0;
+  uint32_t initMs = 0;
+  uint32_t actionMs = 0;
+  uint32_t closeMs = 0;
+  uint32_t totalMs = 0;
+  /** BLE RSSI of the lock during the session. */
+  int16_t rssi = kRssiUnknown;
+  /** Wi-Fi RSSI at job start, reported alongside BLE to correlate coex effects. */
+  int16_t wifiRssi = kRssiUnknown;
+};
+
+enum class Action : uint8_t {
+  Status,
+  Lock,
+  Unlock,
+  /** Key Card registration; leaves the new credential in the result. */
+  Pair,
+};
+
+const char *actionName(Action action);
+
+/**
+ * @brief Outcome of one lock session.
+ *
+ * `statusValid` is only true when the lock reported that status inside this
+ * session; a failed session never carries a stale status as if it were an
+ * observation.
+ */
+struct Result {
+  Stage stage = Stage::None;
+  ErrorCode error = ErrorCode::None;
+  Timings timings{};
+  StatusInfo status{};
+  bool statusValid = false;
+  Credentials credentials{};
+  bool credentialsValid = false;
+
+  bool ok() const {
+    return error == ErrorCode::None;
+  }
+};
+
+/**
+ * @brief NimBLE central that runs complete EQIVA sessions on the calling task.
+ *
+ * One instance per process: the lock supports a single concurrent connection,
+ * so a second runner could only fight the first for it. The NimBLE host task
+ * only records link transitions and copies received characteristic values into
+ * a queue; the session state machine and every protocol decision run on the
+ * task that called run().
+ *
+ * Rules the milestone-1 bench depends on:
+ * - the GATT connection is released at the end of every job unless persistent
+ *   mode was requested for a comparison run;
+ * - the slot counts as free only after a GAP disconnect event, and a job that
+ *   cannot observe that event reports it instead of assuming success;
+ * - received fragments are matched to the connection they arrived on, so a
+ *   late reply from a dying link cannot complete a later job.
+ */
+class Runner {
+public:
+  Runner();
+  ~Runner();
+
+  Runner(const Runner &) = delete;
+  Runner &operator=(const Runner &) = delete;
+
+  /** Brings up the NimBLE host once per boot. Thread-safe. */
+  static bool startHost();
+  static bool hostStarted();
+
+  /**
+   * Run one session. Blocks the calling task; must not be called from a
+   * HomeKit, NFC or MQTT callback.
+   *
+   * @param cardKey and @p userName are only used by Action::Pair.
+   * @param newUserKey is also Pair-only: pass the key the caller has already
+   *        persisted as a pending credential, so the pairing that gets written
+   *        to NVS and the pairing that goes over the air are the same key. When
+   *        null a fresh key is generated, which cannot be recovered after a
+   *        reset and is therefore only for throwaway bench runs.
+   */
+  Result run(const Address &address, Action action, const Credentials &credentials, const Budget &budget,
+             const AesKey *cardKey = nullptr, std::string_view userName = {}, const AesKey *newUserKey = nullptr);
+
+  /** Diagnostic mode: keep the link between jobs to measure the difference. */
+  void setPersistentConnection(bool persistent);
+  bool persistentConnection() const;
+
+  /** True when a link and its subscription are still usable. */
+  bool linkUp() const;
+
+  /** Close the persistent link, waiting for the disconnect event. */
+  void dropLink();
+
+private:
+  class Impl;
+  std::unique_ptr<Impl> m_impl;
+};
+
+}  // namespace ble
+}  // namespace eqiva

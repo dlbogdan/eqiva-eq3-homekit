@@ -22,6 +22,8 @@
 #include "WebSocketLogSinker.h"
 #include "lwip/inet.h"
 #include "nvs_flash.h"
+#include "EqivaController.hpp"
+#include "EqivaStore.hpp"
 
 std::unique_ptr<LockManager> lockManager;
 NvsCredentialStore readerDataManager;
@@ -31,6 +33,8 @@ std::unique_ptr<MqttManager> mqttManager;
 WebServerManager webServerManager(configManager, readerDataManager);
 std::unique_ptr<HomeKitLock> homekitLock;
 std::unique_ptr<NfcManager> nfcManager;
+EqivaStore eqivaStore;
+std::unique_ptr<EqivaController> eqivaController;
 
 static dns_server_handle_t dns_server = NULL;
 
@@ -173,6 +177,12 @@ void setup() {
   }
 
   configManager.begin();
+  // EQIVA: the store loads before the controller starts, so the very first
+  // hardware action can already use a stored credential. begin() also brings up
+  // the NimBLE host and subscribes to hardware actions.
+  eqivaStore.begin();
+  eqivaController = std::make_unique<EqivaController>(eqivaStore);
+  eqivaController->begin();
   hardwareManager = std::make_unique<HardwareManager>(configManager.getConfig<espConfig::actions_config_t>());
   lockManager = std::make_unique<LockManager>(configManager.getConfig<espConfig::misc_config_t>(), configManager.getConfig<espConfig::actions_config_t>());
   mqttManager = std::make_unique<MqttManager>(configManager);
@@ -215,6 +225,7 @@ void setup() {
 
   webServerManager.setNfcManager(nfcManager.get());
   webServerManager.setMqttManager(mqttManager.get());
+  webServerManager.setEqivaController(eqivaController.get());
   hardwareManager->begin();
   homekitLock->begin();
   lockManager->begin();

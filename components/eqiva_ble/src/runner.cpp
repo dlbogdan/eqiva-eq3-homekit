@@ -1,0 +1,1019 @@
+#include "eqiva_ble/runner.hpp"
+
+#include <algorithm>
+#include <cinttypes>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <deque>
+#include <vector>
+
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+
+#include "eqiva/key_card.hpp"
+#include "host/ble_gap.h"
+#include "host/ble_gatt.h"
+#include "host/ble_hs.h"
+#include "host/util/util.h"
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+
+namespace eqiva {
+namespace ble {
+namespace {
+
+constexpr const char *TAG = "EqivaBle";
+
+/**
+ * GATT identifiers in canonical display order, reversed once into NimBLE's
+ * least-significant-byte-first layout. A byte-order slip in a 128-bit UUID is
+ * invisible until discovery fails, so the order is stated here rather than
+ * buried in a literal.
+ */
+constexpr std::array<uint8_t, 16> kServiceUuid = {0x58, 0xe0, 0x69, 0x00, 0x15, 0xd8, 0x11, 0xe6, 0xb7, 0x37,
+                                                  0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b};
+constexpr std::array<uint8_t, 16> kWriteUuid = {0x31, 0x41, 0xdd, 0x40, 0x15, 0xdb, 0x11, 0xe6,
+                                                0xa2, 0x4b, 0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b};
+constexpr std::array<uint8_t, 16> kNotifyUuid = {0x35, 0x9d, 0x48, 0x20, 0x15, 0xdb, 0x11, 0xe6,
+                                                 0x82, 0xbd, 0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b};
+
+/** Bounded scan duty cycle: 37.5 ms interval, 18.75 ms window. */
+constexpr uint16_t kScanIntervalUnits = 0x0060;
+constexpr uint16_t kScanWindowUnits = 0x0030;
+
+/** A lock fragment is one status byte plus at most 15 payload bytes. */
+constexpr size_t kMaxFragment = 32;
+
+ble_uuid_any_t uuid128(const std::array<uint8_t, 16> &displayOrder) {
+  ble_uuid_any_t uuid;
+  std::array<uint8_t, 16> reversed{};
+  for (size_t i = 0; i < displayOrder.size(); ++i) {
+    reversed[i] = displayOrder[displayOrder.size() - 1 - i];
+  }
+  ble_uuid_init_from_buf(&uuid, reversed.data(), reversed.size());
+  return uuid;
+}
+
+/** NimBLE keeps the six address bytes least significant first. */
+ble_addr_t toBleAddr(const Address &address) {
+  ble_addr_t out{};
+  out.type = BLE_ADDR_PUBLIC;
+  for (size_t i = 0; i < address.bytes.size(); ++i) {
+    out.val[i] = address.bytes[address.bytes.size() - 1 - i];
+  }
+  return out;
+}
+
+int64_t nowUs() {
+  return esp_timer_get_time();
+}
+
+uint32_t elapsedMs(int64_t sinceUs) {
+  return static_cast<uint32_t>((nowUs() - sinceUs) / 1000);
+}
+
+int16_t readWifiRssi() {
+  wifi_ap_record_t ap{};
+  if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) {
+    return Timings::kRssiUnknown;
+  }
+  return static_cast<int16_t>(ap.rssi);
+}
+
+/**
+ * @brief Short label for a NimBLE host error code.
+ *
+ * This NimBLE copy ships no error-name helper, and a bare number in a bench log
+ * is unsearchable, so the codes this runner can actually hit are named here.
+ */
+const char *hsErrName(int rc) {
+  switch (rc) {
+    case 0:
+      return "ok";
+    case BLE_HS_EAGAIN:
+      return "try-again";
+    case BLE_HS_EALREADY:
+      return "already";
+    case BLE_HS_EINVAL:
+      return "invalid-params";
+    case BLE_HS_ENOENT:
+      return "not-found";
+    case BLE_HS_ENOMEM:
+      return "no-memory";
+    case BLE_HS_ENOTCONN:
+      return "not-connected";
+    case BLE_HS_ETIMEOUT:
+      return "timeout";
+    case BLE_HS_EDONE:
+      return "done";
+    case BLE_HS_EBUSY:
+      return "busy";
+    case BLE_HS_EREJECT:
+      return "rejected";
+    case BLE_HS_ECONTROLLER:
+      return "controller";
+    default:
+      return "host-error";
+  }
+}
+
+bool isTerminal(LockStatus status) {
+  return status == LockStatus::Unlocked || status == LockStatus::Locked || status == LockStatus::Opened;
+}
+
+}  // namespace
+
+const char *actionName(Action action) {
+  switch (action) {
+    case Action::Status:
+      return "status";
+    case Action::Lock:
+      return "lock";
+    case Action::Unlock:
+      return "unlock";
+    case Action::Pair:
+      return "pair";
+    default:
+      return "unknown";
+  }
+}
+
+/**
+ * @brief One lock session, driven synchronously from the caller's task.
+ *
+ * NimBLE callbacks run on the host task and do two things only: record link
+ * transitions, and copy received characteristic values into a queue. Protocol
+ * state advances exclusively on the calling task, so the Session needs no lock
+ * and a notification from a previous connection cannot reach it.
+ */
+class Runner::Impl {
+public:
+  Impl() {
+    m_jobMutex = xSemaphoreCreateMutex();
+    m_linkSem = xSemaphoreCreateBinary();
+    m_gattSem = xSemaphoreCreateBinary();
+    m_rx = xQueueCreate(24, sizeof(Received));
+    if (!m_jobMutex || !m_linkSem || !m_gattSem || !m_rx) {
+      ESP_LOGE(TAG, "runner primitives allocation failed");
+    }
+  }
+
+  Result run(const Address &address, Action action, const Credentials &credentials, const Budget &budget,
+             const AesKey *cardKey, std::string_view userName, const AesKey *newUserKey) {
+    Result result;
+    if (!Runner::hostStarted()) {
+      result.stage = Stage::Radio;
+      result.error = ErrorCode::RadioUnavailable;
+      return result;
+    }
+    if (xSemaphoreTake(m_jobMutex, portMAX_DELAY) != pdTRUE) {
+      result.stage = Stage::Local;
+      result.error = ErrorCode::LocalAbort;
+      return result;
+    }
+
+    beginJob();
+    result.timings.wifiRssi = readWifiRssi();
+    const int64_t jobStart = nowUs();
+    Stage failure = Stage::None;
+
+    do {
+      if (!m_persistent || !linkUp()) {
+        int64_t stageStart = nowUs();
+        if (!scanPeer(address, budget)) {
+          failure = Stage::Scan;
+          result.error = ErrorCode::PeerNotFound;
+          break;
+        }
+        result.timings.scanMs = elapsedMs(stageStart);
+
+        stageStart = nowUs();
+        if (!connectPeer(address, budget)) {
+          failure = Stage::Connect;
+          result.error = m_connectStatus == BLE_HS_ETIMEOUT ? ErrorCode::Timeout : ErrorCode::ConnectFailed;
+          break;
+        }
+        result.timings.connectMs = elapsedMs(stageStart);
+
+        stageStart = nowUs();
+        if (!discoverService(budget)) {
+          failure = Stage::Discover;
+          result.error = m_discoverError;
+          break;
+        }
+        result.timings.discoverMs = elapsedMs(stageStart);
+
+        stageStart = nowUs();
+        if (!subscribe(budget)) {
+          failure = Stage::Subscribe;
+          result.error = m_subscribeError;
+          break;
+        }
+        result.timings.subscribeMs = elapsedMs(stageStart);
+      }
+
+      int8_t rssi = 0;
+      if (m_connHandle != BLE_HS_CONN_HANDLE_NONE && ble_gap_conn_rssi(m_connHandle, &rssi) == 0) {
+        result.timings.rssi = rssi;
+      }
+
+      Session session(credentials);
+      Deframer deframer;
+      m_session = &session;
+      m_deframer = &deframer;
+      failure = drive(action, credentials, budget, cardKey, userName, newUserKey, result);
+      m_session = nullptr;
+      m_deframer = nullptr;
+    } while (false);
+
+    result.timings.closeMs = teardown(budget);
+    result.timings.totalMs = elapsedMs(jobStart);
+
+    if (failure != Stage::None) {
+      result.stage = failure;
+    } else {
+      result.stage = Stage::Close;
+      result.error = ErrorCode::None;
+    }
+
+    ESP_LOGI(TAG, "%s %s -> %s/%s total=%" PRIu32 "ms scan=%" PRIu32 "ms connect=%" PRIu32 "ms discover=%" PRIu32
+                 "ms sub=%" PRIu32 "ms init=%" PRIu32 "ms action=%" PRIu32 "ms rssi=%d",
+             actionName(action), formatAddress(address.bytes).c_str(), stageName(result.stage), errorName(result.error),
+             result.timings.totalMs, result.timings.scanMs, result.timings.connectMs, result.timings.discoverMs,
+             result.timings.subscribeMs, result.timings.initMs, result.timings.actionMs,
+             static_cast<int>(result.timings.rssi));
+
+    xSemaphoreGive(m_jobMutex);
+    return result;
+  }
+
+  void setPersistent(bool persistent) {
+    m_persistent = persistent;
+    if (!persistent) {
+      dropLink();
+    }
+  }
+
+  bool persistent() const {
+    return m_persistent;
+  }
+
+  bool linkUp() const {
+    return m_connHandle != BLE_HS_CONN_HANDLE_NONE && m_writeHandle != 0 && m_notifyHandle != 0;
+  }
+
+  void dropLink() {
+    if (m_connHandle == BLE_HS_CONN_HANDLE_NONE) {
+      return;
+    }
+    const int rc = ble_gap_terminate(m_connHandle, BLE_ERR_CONN_TERM_LOCAL);
+    if (rc != 0 && rc != BLE_HS_EALREADY) {
+      ESP_LOGW(TAG, "disconnect request failed: %s", hsErrName(rc));
+    }
+    waitForDisconnect(3000);
+    clearLink();
+  }
+
+  void onGapEvent(struct ble_gap_event *event) {
+    switch (event->type) {
+      case BLE_GAP_EVENT_DISC:
+        if (m_scanning && ble_addr_cmp(&event->disc.addr, &m_peer) == 0) {
+          m_scanMatched = true;
+          xSemaphoreGive(m_linkSem);
+        }
+        break;
+      case BLE_GAP_EVENT_DISC_COMPLETE:
+        m_scanComplete = true;
+        xSemaphoreGive(m_linkSem);
+        break;
+      case BLE_GAP_EVENT_CONNECT:
+        if (event->connect.status == 0) {
+          m_connHandle = event->connect.conn_handle;
+        } else {
+          m_connectStatus = event->connect.status;
+        }
+        xSemaphoreGive(m_linkSem);
+        break;
+      case BLE_GAP_EVENT_DISCONNECT:
+        if (event->disconnect.conn.conn_handle == m_connHandle) {
+          m_disconnectSeen = true;
+          ESP_LOGD(TAG, "link closed, reason=%u", event->disconnect.reason);
+          xSemaphoreGive(m_linkSem);
+        }
+        break;
+      case BLE_GAP_EVENT_NOTIFY_RX:
+        queueNotification(event);
+        break;
+      default:
+        break;
+    }
+  }
+
+  void onDiscSvc(uint16_t connHandle, const struct ble_gatt_error *error, const struct ble_gatt_svc *svc) {
+    if (error->status == 0 && svc != nullptr && connHandle == m_connHandle) {
+      m_service = *svc;
+      m_serviceFound = true;
+      return;
+    }
+    m_gattStatus = error->status;
+    xSemaphoreGive(m_gattSem);
+  }
+
+  void onDiscChr(uint16_t connHandle, const struct ble_gatt_error *error, const struct ble_gatt_chr *chr) {
+    if (error->status == 0 && chr != nullptr && connHandle == m_connHandle) {
+      const ble_uuid_any_t wantedWrite = uuid128(kWriteUuid);
+      const ble_uuid_any_t wantedNotify = uuid128(kNotifyUuid);
+      if (ble_uuid_cmp(&chr->uuid.u, &wantedWrite.u) == 0) {
+        m_writeHandle = chr->val_handle;
+        m_writeWithResponse = (chr->properties & BLE_GATT_CHR_F_WRITE) != 0;
+      } else if (ble_uuid_cmp(&chr->uuid.u, &wantedNotify.u) == 0) {
+        m_notifyHandle = chr->val_handle;
+      }
+      return;
+    }
+    m_gattStatus = error->status;
+    xSemaphoreGive(m_gattSem);
+  }
+
+  void onDiscDsc(uint16_t connHandle, const struct ble_gatt_error *error, uint16_t chrValHandle,
+                 const struct ble_gatt_dsc *dsc) {
+    if (chrValHandle != m_notifyHandle) {
+      return;  // descriptors of the write characteristic are not our business
+    }
+    if (error->status == 0 && dsc != nullptr && connHandle == m_connHandle) {
+      if (dsc->uuid.u.type == BLE_UUID_TYPE_16 && dsc->uuid.u16.value == BLE_GATT_DSC_CLT_CFG_UUID16) {
+        m_cccdHandle = dsc->handle;
+      }
+      return;
+    }
+    m_gattStatus = error->status;
+    xSemaphoreGive(m_gattSem);
+  }
+
+  void onWriteDone(uint16_t connHandle, const struct ble_gatt_error *error) {
+    if (connHandle != m_connHandle) {
+      return;
+    }
+    m_gattStatus = error->status;
+    xSemaphoreGive(m_gattSem);
+  }
+
+private:
+  struct Received {
+    uint16_t connHandle = 0;
+    uint16_t len = 0;
+    uint8_t data[kMaxFragment] = {};
+  };
+
+  using Predicate = bool (*)(const Session::Event &);
+
+  void beginJob() {
+    ++m_generation;
+    m_events.clear();
+    m_acks = 0;
+    m_disconnectSeen = false;
+    m_connectStatus = 0;
+    drainQueue();
+  }
+
+  void clearLink() {
+    m_connHandle = BLE_HS_CONN_HANDLE_NONE;
+    m_writeHandle = 0;
+    m_notifyHandle = 0;
+    m_cccdHandle = 0;
+    m_serviceFound = false;
+    m_disconnectSeen = false;
+  }
+
+  void drainQueue() {
+    Received item;
+    while (xQueueReceive(m_rx, &item, 0) == pdTRUE) {
+    }
+  }
+
+  void queueNotification(struct ble_gap_event *event) {
+    struct os_mbuf *om = event->notify_rx.om;
+    if (om == nullptr) {
+      return;
+    }
+    Received item;
+    item.connHandle = event->notify_rx.conn_handle;
+    const size_t len = OS_MBUF_PKTLEN(om);
+    item.len = static_cast<uint16_t>(std::min(len, kMaxFragment));
+    if (item.len == 0) {
+      return;
+    }
+    if (os_mbuf_copydata(om, 0, static_cast<int>(item.len), item.data) != 0) {
+      return;
+    }
+    if (len > kMaxFragment) {
+      ESP_LOGW(TAG, "notification of %u bytes exceeds a fragment", len);
+    }
+    // NimBLE frees the mbuf after the callback returns; only the copy is ours.
+    // This runs on the NimBLE host task, not an ISR.
+    if (xQueueSend(m_rx, &item, 0) != pdTRUE) {
+      ESP_LOGW(TAG, "notification queue full, fragment dropped");
+    }
+  }
+
+  uint8_t ownAddrType() {
+    if (m_ownAddrType == 0xFF) {
+      ble_hs_id_infer_auto(0, &m_ownAddrType);
+    }
+    return m_ownAddrType;
+  }
+
+  bool scanPeer(const Address &address, const Budget &budget) {
+    m_peer = toBleAddr(address);
+    m_scanning = true;
+    m_scanMatched = false;
+    m_scanComplete = false;
+
+    struct ble_gap_disc_params params {};
+    params.itvl = kScanIntervalUnits;
+    params.window = kScanWindowUnits;
+    params.passive = 0;
+    // Controller-side filtering when the controller supports it; the callback
+    // matches the address as well, so a controller that ignores the whitelist
+    // still behaves correctly.
+    if (ble_gap_wl_set(&m_peer, 1) == 0) {
+      params.filter_policy = 1;
+    }
+
+    const int rc = ble_gap_disc(ownAddrType(), budget.scanMs, &params, handleGap, this);
+    if (rc != 0) {
+      ESP_LOGE(TAG, "scan could not start: %s", hsErrName(rc));
+      m_scanning = false;
+      return false;
+    }
+
+    while (!m_scanMatched && !m_scanComplete) {
+      if (xSemaphoreTake(m_linkSem, pdMS_TO_TICKS(budget.scanMs)) != pdTRUE) {
+        break;
+      }
+    }
+    ble_gap_disc_cancel();
+    m_scanning = false;
+
+    if (!m_scanMatched) {
+      ESP_LOGW(TAG, "%s not seen within %u ms", formatAddress(address.bytes).c_str(), budget.scanMs);
+      return false;
+    }
+    return true;
+  }
+
+  bool connectPeer(const Address &address, const Budget &budget) {
+    m_connectStatus = 0;
+    const int rc = ble_gap_connect(ownAddrType(), &m_peer, budget.connectMs, nullptr, handleGap, this);
+    if (rc != 0) {
+      ESP_LOGE(TAG, "connect could not start: %s", hsErrName(rc));
+      return false;
+    }
+    const int64_t start = nowUs();
+    while (m_connHandle == BLE_HS_CONN_HANDLE_NONE) {
+      const uint32_t remaining = budget.connectMs > elapsedMs(start) ? budget.connectMs - elapsedMs(start) : 0;
+      if (remaining == 0 || xSemaphoreTake(m_linkSem, pdMS_TO_TICKS(remaining)) != pdTRUE) {
+        break;
+      }
+    }
+    if (m_connHandle == BLE_HS_CONN_HANDLE_NONE) {
+      ble_gap_conn_cancel();
+      ESP_LOGW(TAG, "connect to %s failed: %s", formatAddress(address.bytes).c_str(),
+               m_connectStatus != 0 ? hsErrName(m_connectStatus) : "no response");
+      return false;
+    }
+    return true;
+  }
+
+  /** Wait for the completion of the GATT operation started last. */
+  bool waitGatt(uint32_t timeoutMs) {
+    return xSemaphoreTake(m_gattSem, pdMS_TO_TICKS(timeoutMs)) == pdTRUE;
+  }
+
+  void resetGattWait() {
+    m_gattStatus = 0;
+    while (xSemaphoreTake(m_gattSem, 0) == pdTRUE) {
+    }
+  }
+
+  bool discoverService(const Budget &budget) {
+    m_serviceFound = false;
+    m_discoverError = ErrorCode::None;
+    const ble_uuid_any_t service = uuid128(kServiceUuid);
+
+    resetGattWait();
+    if (ble_gattc_disc_svc_by_uuid(m_connHandle, &service.u, handleSvc, this) != 0) {
+      m_discoverError = ErrorCode::ServiceNotFound;
+      return false;
+    }
+    if (!waitGatt(budget.discoverMs) || !m_serviceFound) {
+      m_discoverError = ErrorCode::ServiceNotFound;
+      return false;
+    }
+
+    resetGattWait();
+    if (ble_gattc_disc_all_chrs(m_connHandle, m_service.start_handle, m_service.end_handle, handleChr, this) != 0) {
+      m_discoverError = ErrorCode::CharacteristicNotFound;
+      return false;
+    }
+    if (!waitGatt(budget.discoverMs)) {
+      m_discoverError = ErrorCode::Timeout;
+      return false;
+    }
+    if (m_writeHandle == 0 || m_notifyHandle == 0) {
+      ESP_LOGE(TAG, "EQIVA characteristics missing: write=%u notify=%u", m_writeHandle, m_notifyHandle);
+      m_discoverError = ErrorCode::CharacteristicNotFound;
+      return false;
+    }
+    return true;
+  }
+
+  bool subscribe(const Budget &budget) {
+    m_subscribeError = ErrorCode::None;
+    m_cccdHandle = 0;
+
+    resetGattWait();
+    if (ble_gattc_disc_all_dscs(m_connHandle, m_notifyHandle, m_service.end_handle, handleDsc, this) == 0) {
+      if (!waitGatt(budget.subscribeMs)) {
+        m_subscribeError = ErrorCode::Timeout;
+        return false;
+      }
+    }
+
+    if (m_cccdHandle != 0) {
+      const uint8_t notifyOn[2] = {0x01, 0x00};
+      resetGattWait();
+      if (ble_gattc_write_flat(m_connHandle, m_cccdHandle, notifyOn, sizeof(notifyOn), handleWrite, this) != 0) {
+        m_subscribeError = ErrorCode::SubscribeFailed;
+        return false;
+      }
+      if (!waitGatt(budget.subscribeMs) || m_gattStatus != 0) {
+        m_subscribeError = ErrorCode::SubscribeFailed;
+        return false;
+      }
+      return true;
+    }
+
+    // No client-config descriptor found: let NimBLE locate one itself so an
+    // unusual descriptor layout still produces a measurable outcome.
+    if (ble_gattc_register_for_notification(m_connHandle, m_notifyHandle) != 0) {
+      m_subscribeError = ErrorCode::SubscribeFailed;
+      return false;
+    }
+    return true;
+  }
+
+  bool writeFragment(const std::vector<uint8_t> &fragment) {
+    if (m_connHandle == BLE_HS_CONN_HANDLE_NONE) {
+      return false;
+    }
+    if (m_writeWithResponse) {
+      resetGattWait();
+      if (ble_gattc_write_flat(m_connHandle, m_writeHandle, fragment.data(), fragment.size(), handleWrite, this) != 0) {
+        return false;
+      }
+      return waitGatt(3000) && m_gattStatus == 0;
+    }
+    return ble_gattc_write_no_rsp_flat(m_connHandle, m_writeHandle, fragment.data(), fragment.size()) == 0;
+  }
+
+  /** Take one notification from the queue and advance protocol state. */
+  bool pumpInbound(uint32_t waitMs, Result &result) {
+    Received item;
+    if (xQueueReceive(m_rx, &item, pdMS_TO_TICKS(waitMs)) != pdTRUE) {
+      return true;  // nothing arrived yet; the caller keeps waiting
+    }
+    if (item.connHandle != m_connHandle) {
+      ESP_LOGW(TAG, "ignoring %u bytes from stale connection %u", item.len, item.connHandle);
+      return true;
+    }
+
+    const auto framed = m_deframer->feed(std::span<const uint8_t>(item.data, item.len));
+    switch (framed.kind) {
+      case Deframer::Result::Kind::Incomplete:
+        return true;
+      case Deframer::Result::Kind::AckRequired: {
+        const auto ack = m_session->acknowledgeFragment(framed.statusByte);
+        if (ack.empty() || !writeFragment(ack[0])) {
+          result.error = ErrorCode::WriteFailed;
+          return false;
+        }
+        return true;
+      }
+      case Deframer::Result::Kind::Invalid:
+        ESP_LOGW(TAG, "framing error: %s", framed.detail.c_str());
+        result.error = ErrorCode::Protocol;
+        return false;
+      case Deframer::Result::Kind::Complete:
+        break;
+    }
+
+    const auto event = m_session->onMessage(framed.messageId, framed.data);
+    if (event.kind == Session::Event::Kind::SecurityFailure) {
+      ESP_LOGW(TAG, "security failure: %s", event.detail.c_str());
+      result.error = event.detail.find("counter") != std::string::npos ? ErrorCode::SecurityReplay
+                                                                      : ErrorCode::AuthenticationFailed;
+      return false;
+    }
+    if (event.kind == Session::Event::Kind::WriteAcknowledged) {
+      ++m_acks;
+      return true;
+    }
+    m_events.push_back(event);
+    return true;
+  }
+
+  /** Wait until a queued or newly received message satisfies @p predicate. */
+  bool waitEvent(Predicate predicate, uint32_t timeoutMs, Session::Event *out, Result &result) {
+    const int64_t start = nowUs();
+    while (true) {
+      for (auto it = m_events.begin(); it != m_events.end(); ++it) {
+        if (predicate(*it)) {
+          if (out != nullptr) {
+            *out = *it;
+          }
+          m_events.erase(it);
+          return true;
+        }
+      }
+      const uint32_t spent = elapsedMs(start);
+      if (spent >= timeoutMs) {
+        return false;
+      }
+      if (!pumpInbound(timeoutMs - spent, result)) {
+        return false;
+      }
+    }
+  }
+
+  /** Wait for the lock to acknowledge a non-final fragment we wrote. */
+  bool waitAck(uint32_t timeoutMs, Result &result) {
+    const int64_t start = nowUs();
+    while (m_acks == 0) {
+      const uint32_t spent = elapsedMs(start);
+      if (spent >= timeoutMs) {
+        result.error = ErrorCode::Timeout;
+        return false;
+      }
+      if (!pumpInbound(timeoutMs - spent, result)) {
+        return false;
+      }
+    }
+    --m_acks;
+    return true;
+  }
+
+  bool sendFragments(const std::vector<std::vector<uint8_t>> &fragments, Result &result, const Budget &budget) {
+    if (fragments.empty()) {
+      result.error = ErrorCode::Protocol;
+      return false;
+    }
+    for (size_t index = 0; index < fragments.size(); ++index) {
+      if (!writeFragment(fragments[index])) {
+        result.error = ErrorCode::WriteFailed;
+        return false;
+      }
+      if (index + 1 < fragments.size() && !waitAck(budget.fragmentAckMs, result)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool anyConnectionInfo(const Session::Event &event) {
+    return event.kind == Session::Event::Kind::ConnectionInfo;
+  }
+  static bool anyStatusOrChange(const Session::Event &event) {
+    return event.kind == Session::Event::Kind::StatusInfo || event.kind == Session::Event::Kind::StatusChanged;
+  }
+  static bool anyPairAnswer(const Session::Event &event) {
+    return event.kind == Session::Event::Kind::PairingAccepted || event.kind == Session::Event::Kind::PairingRejected;
+  }
+  static bool anyUserName(const Session::Event &event) {
+    return event.kind == Session::Event::Kind::UserNameAccepted;
+  }
+
+  Stage drive(Action action, const Credentials &credentials, const Budget &budget, const AesKey *cardKey,
+              std::string_view userName, const AesKey *newUserKey, Result &result) {
+    const int64_t initStart = nowUs();
+    SessionNonce localNonce{};
+    if (!fillRandom(localNonce.data(), localNonce.size())) {
+      result.error = ErrorCode::NoResources;
+      return Stage::SessionInit;
+    }
+    if (!sendFragments(m_session->open(localNonce), result, budget)) {
+      return Stage::SessionInit;
+    }
+
+    Session::Event info;
+    if (!waitEvent(anyConnectionInfo, budget.initMs, &info, result)) {
+      if (result.error == ErrorCode::None) {
+        result.error = ErrorCode::Timeout;
+      }
+      return Stage::SessionInit;
+    }
+    result.timings.initMs = elapsedMs(initStart);
+
+    if (action == Action::Pair) {
+      return drivePairing(cardKey, newUserKey, userName, budget, result);
+    }
+    return driveAction(action, budget, result);
+  }
+
+  Stage drivePairing(const AesKey *cardKey, const AesKey *newUserKey, std::string_view userName, const Budget &budget,
+                     Result &result) {
+    if (cardKey == nullptr) {
+      result.error = ErrorCode::InvalidArgument;
+      return Stage::Command;
+    }
+    const auto request =
+        newUserKey != nullptr ? m_session->pairWithCard(*cardKey, *newUserKey) : m_session->pairWithCard(*cardKey);
+    if (!sendFragments(request, result, budget)) {
+      return Stage::Command;
+    }
+
+    const int64_t start = nowUs();
+    Session::Event answer;
+    if (!waitEvent(anyPairAnswer, budget.actionMs, &answer, result)) {
+      // Nothing answered. The lock only accepts a pairing request while its
+      // button has been held, so an unanswered request is reported as such and
+      // the owner can retry with pairing mode confirmed.
+      result.error = result.error == ErrorCode::None ? ErrorCode::PairingModeExpired : result.error;
+      return Stage::Command;
+    }
+    if (answer.kind == Session::Event::Kind::PairingRejected) {
+      ESP_LOGW(TAG, "lock refused pairing; raw answer byte=0x%02x", answer.pairAnswer.rawFirstByte);
+      result.error = ErrorCode::PairingRejected;
+      return Stage::Command;
+    }
+
+    if (!userName.empty()) {
+      if (sendFragments(m_session->setUserName(userName), result, budget) &&
+          !waitEvent(anyUserName, budget.messageMs, nullptr, result)) {
+        // Registration already succeeded; the name is cosmetic and its absence
+        // must not make the caller re-register into another slot.
+        ESP_LOGW(TAG, "pairing accepted, user name not confirmed");
+        result.error = ErrorCode::None;
+      }
+    }
+
+    result.credentials = m_session->credentials();
+    result.credentialsValid = result.credentials.hasUserKey;
+    return Stage::None;
+  }
+
+  Stage driveAction(Action action, const Budget &budget, Result &result) {
+    if (action == Action::Status) {
+      if (!sendFragments(m_session->requestStatus(currentDeviceTime()), result, budget)) {
+        return Stage::Write;
+      }
+    } else {
+      const Command command = action == Action::Lock ? Command::Lock : Command::Unlock;
+      if (!sendFragments(m_session->sendCommand(command), result, budget)) {
+        return Stage::Write;
+      }
+    }
+
+    // The COMMAND only starts the motor. Reconcile until the lock reports a
+    // terminal position or the budget runs out. A link failure stays a link
+    // failure: it is never converted into a mechanical fault here.
+    const int64_t start = nowUs();
+    while (true) {
+      const uint32_t spent = elapsedMs(start);
+      const uint32_t remaining = budget.actionMs > spent ? budget.actionMs - spent : 0;
+      if (remaining == 0) {
+        result.error = ErrorCode::Timeout;
+        return Stage::Command;
+      }
+
+      Session::Event event;
+      if (!waitEvent(anyStatusOrChange, std::min(remaining, static_cast<uint32_t>(budget.messageMs)), &event, result)) {
+        if (result.error == ErrorCode::None) {
+          result.error = ErrorCode::Timeout;
+        }
+        return Stage::Command;
+      }
+      if (event.kind == Session::Event::Kind::StatusChanged) {
+        if (!sendFragments(m_session->requestStatus(currentDeviceTime()), result, budget)) {
+          return Stage::Write;
+        }
+        continue;
+      }
+
+      result.status = event.status;
+      result.statusValid = true;
+      result.timings.actionMs = elapsedMs(start);
+
+      if (action == Action::Status) {
+        return Stage::None;
+      }
+      if (!isTerminal(event.status.status)) {
+        continue;
+      }
+      const bool satisfied = (action == Action::Lock && event.status.status == LockStatus::Locked) ||
+                             (action == Action::Unlock &&
+                              (event.status.status == LockStatus::Unlocked || event.status.status == LockStatus::Opened));
+      if (satisfied) {
+        return Stage::None;
+      }
+      ESP_LOGW(TAG, "lock ended in %s after %s", statusName(event.status.status), actionName(action));
+      result.error = ErrorCode::SessionRejected;
+      return Stage::Command;
+    }
+  }
+
+  static DeviceTime currentDeviceTime() {
+    DeviceTime out;
+    const time_t now = time(nullptr);
+    struct tm local {};
+    localtime_r(&now, &local);
+    out.year = static_cast<uint8_t>(local.tm_year - 100);
+    out.month = static_cast<uint8_t>(local.tm_mon + 1);
+    out.day = static_cast<uint8_t>(local.tm_mday);
+    out.hour = static_cast<uint8_t>(local.tm_hour);
+    out.minute = static_cast<uint8_t>(local.tm_min);
+    out.second = static_cast<uint8_t>(local.tm_sec);
+    return out;
+  }
+
+  bool waitForDisconnect(uint32_t timeoutMs) {
+    const int64_t start = nowUs();
+    while (!m_disconnectSeen) {
+      const uint32_t spent = elapsedMs(start);
+      if (spent >= timeoutMs) {
+        return false;
+      }
+      if (xSemaphoreTake(m_linkSem, pdMS_TO_TICKS(timeoutMs - spent)) != pdTRUE) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  uint32_t teardown(const Budget &budget) {
+    const int64_t start = nowUs();
+    if (m_connHandle != BLE_HS_CONN_HANDLE_NONE && !m_persistent) {
+      // CLOSE_CONNECTION is best effort. The disconnect event is what actually
+      // frees the single slot on the lock, so it is waited for regardless.
+      Session closer(Credentials{});
+      const auto fragments = closer.closeConnection();
+      if (!fragments.empty()) {
+        writeFragment(fragments[0]);
+      }
+      if (!waitForDisconnect(budget.disconnectMs)) {
+        ESP_LOGW(TAG, "no disconnect event observed; forcing link teardown");
+        dropLink();
+      }
+      clearLink();
+    } else if (m_disconnectSeen) {
+      clearLink();
+    }
+    drainQueue();
+    return elapsedMs(start);
+  }
+
+  static int handleGap(struct ble_gap_event *event, void *arg) {
+    static_cast<Impl *>(arg)->onGapEvent(event);
+    return 0;
+  }
+  static int handleSvc(uint16_t connHandle, const struct ble_gatt_error *error, const struct ble_gatt_svc *svc,
+                       void *arg) {
+    static_cast<Impl *>(arg)->onDiscSvc(connHandle, error, svc);
+    return 0;
+  }
+  static int handleChr(uint16_t connHandle, const struct ble_gatt_error *error, const struct ble_gatt_chr *chr,
+                       void *arg) {
+    static_cast<Impl *>(arg)->onDiscChr(connHandle, error, chr);
+    return 0;
+  }
+  static int handleDsc(uint16_t connHandle, const struct ble_gatt_error *error, uint16_t chrValHandle,
+                       const struct ble_gatt_dsc *dsc, void *arg) {
+    static_cast<Impl *>(arg)->onDiscDsc(connHandle, error, chrValHandle, dsc);
+    return 0;
+  }
+  static int handleWrite(uint16_t connHandle, const struct ble_gatt_error *error, struct ble_gatt_attr *attr,
+                         void *arg) {
+    (void)attr;
+    static_cast<Impl *>(arg)->onWriteDone(connHandle, error);
+    return 0;
+  }
+
+  SemaphoreHandle_t m_jobMutex = nullptr;
+  SemaphoreHandle_t m_linkSem = nullptr;
+  SemaphoreHandle_t m_gattSem = nullptr;
+  QueueHandle_t m_rx = nullptr;
+
+  Session *m_session = nullptr;
+  Deframer *m_deframer = nullptr;
+  std::deque<Session::Event> m_events;
+  uint32_t m_acks = 0;
+
+  uint32_t m_generation = 0;
+  volatile uint16_t m_connHandle = BLE_HS_CONN_HANDLE_NONE;
+  uint16_t m_writeHandle = 0;
+  uint16_t m_notifyHandle = 0;
+  uint16_t m_cccdHandle = 0;
+  bool m_writeWithResponse = true;
+  struct ble_gatt_svc m_service {};
+  bool m_serviceFound = false;
+  bool m_disconnectSeen = false;
+  int m_connectStatus = 0;
+  int m_gattStatus = 0;
+  ErrorCode m_discoverError = ErrorCode::None;
+  ErrorCode m_subscribeError = ErrorCode::None;
+
+  bool m_scanning = false;
+  bool m_scanMatched = false;
+  bool m_scanComplete = false;
+  ble_addr_t m_peer {};
+
+  bool m_persistent = false;
+  uint8_t m_ownAddrType = 0xFF;
+};
+
+namespace {
+bool &hostUp() {
+  static bool up = false;
+  return up;
+}
+
+SemaphoreHandle_t &startMutex() {
+  static SemaphoreHandle_t mutex = xSemaphoreCreateMutex();
+  return mutex;
+}
+
+void onHostReset(int reason) {
+  hostUp() = false;
+  ESP_LOGE(TAG, "NimBLE host reset, reason=%d", reason);
+}
+
+void onHostSync(void) {
+  hostUp() = true;
+}
+
+void hostTask(void *param) {
+  (void)param;
+  while (true) {
+    ble_npl_eventq_get(nimble_port_get_dflt_eventq(), BLE_NPL_TIME_FOREVER);
+  }
+}
+}  // namespace
+
+Runner::Runner() : m_impl(new Impl()) {}
+
+Runner::~Runner() = default;
+
+bool Runner::startHost() {
+  SemaphoreHandle_t guard = startMutex();
+  if (guard == nullptr) {
+    return false;
+  }
+  xSemaphoreTake(guard, portMAX_DELAY);
+  if (hostUp()) {
+    xSemaphoreGive(guard);
+    return true;
+  }
+  if (nimble_port_init() != ESP_OK) {
+    ESP_LOGE(TAG, "nimble_port_init failed");
+    xSemaphoreGive(guard);
+    return false;
+  }
+  ble_hs_cfg.reset_cb = onHostReset;
+  ble_hs_cfg.sync_cb = onHostSync;
+  nimble_port_freertos_init(hostTask);
+  xSemaphoreGive(guard);
+  return true;
+}
+
+bool Runner::hostStarted() {
+  return hostUp();
+}
+
+Result Runner::run(const Address &address, Action action, const Credentials &credentials, const Budget &budget,
+                   const AesKey *cardKey, std::string_view userName, const AesKey *newUserKey) {
+  return m_impl->run(address, action, credentials, budget, cardKey, userName, newUserKey);
+}
+
+void Runner::setPersistentConnection(bool persistent) {
+  m_impl->setPersistent(persistent);
+}
+
+bool Runner::persistentConnection() const {
+  return m_impl->persistent();
+}
+
+bool Runner::linkUp() const {
+  return m_impl->linkUp();
+}
+
+void Runner::dropLink() {
+  m_impl->dropLink();
+}
+
+}  // namespace ble
+}  // namespace eqiva

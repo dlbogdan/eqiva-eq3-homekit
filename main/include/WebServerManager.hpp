@@ -18,6 +18,7 @@ class NvsCredentialStore;
 class SystemManager;
 class MqttManager;
 class NfcManager;
+class EqivaController;
 namespace loggable {
 class WebSocketLogSinker;
 }
@@ -69,6 +70,7 @@ public:
   bool basicAuth(httpd_req_t* req);
   void setMqttManager(MqttManager *mqttManager) { m_mqttManager = mqttManager; }
   void setNfcManager(NfcManager *nfcManager) { m_nfcManager = nfcManager; }
+  void setEqivaController(EqivaController *controller) { m_eqivaController = controller; }
   void broadcastWs(const uint8_t *payload, size_t len, httpd_ws_type_t type);
   void setWSBackLogSize(const uint16_t size);
 
@@ -143,6 +145,12 @@ private:
   static esp_err_t handleCertificateStatus(httpd_req_t *req);
   static esp_err_t handleCertificateDelete(httpd_req_t *req);
 
+  // EQIVA lock endpoints: registration, actuation and bench diagnostics.
+  static esp_err_t handleEqivaStatus(httpd_req_t *req);
+  static esp_err_t handleEqivaAction(httpd_req_t *req);
+  static esp_err_t handleEqivaPair(httpd_req_t *req);
+  static esp_err_t handleEqivaSettings(httpd_req_t *req);
+
   static void captivePortalSaveTask(void* pvParameters);
   static void captivePortalEthSaveTask(void* pvParameters);
   static esp_err_t handleCaptivePortal(httpd_req_t *req);
@@ -200,6 +208,7 @@ private:
   NvsCredentialStore &m_readerDataManager;
   MqttManager *m_mqttManager;
   NfcManager *m_nfcManager;
+  EqivaController *m_eqivaController = nullptr;
 
   // WebSocket infrastructure
   QueueHandle_t m_wsQueue;
