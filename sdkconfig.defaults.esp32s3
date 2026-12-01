@@ -1,0 +1,22 @@
+# Bench board: ESP32-S3-DevKitC-1-N16R8 (16 MB flash, 8 MB octal PSRAM).
+# The partition table stays upstream's 4 MB layout: it addresses the first 4 MB
+# only, so it works unchanged here and keeps OTA compatibility with existing
+# installs. Enlarging it is a separate decision.
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+# Upstream's 4 MB layout leaves 1% free in the app partition with Bluetooth
+# enabled; this board gets its own table. See with_ota_16mb.csv for the
+# OTA-compatibility caveat.
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="with_ota_16mb.csv"
+
+# PSRAM is enabled to give the NimBLE + Wi-Fi + HomeSpan combination headroom,
+# but with a deliberately conservative allocation policy: small allocations,
+# which is what BLE and Wi-Fi drivers ask for, stay in internal RAM. Which
+# allocations actually leave internal RAM is measured, not assumed
+# (docs/eqiva/BENCH.md).
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=n
