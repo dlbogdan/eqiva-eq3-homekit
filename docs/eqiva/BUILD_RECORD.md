@@ -68,8 +68,29 @@ cmake -S test/host -B build-host && cmake --build build-host
 | 2026-12-01 | `v0.9` unmodified, target `esp32s3`, IDF v5.5.4 | Fails: managed dependency solve rejects `idf >=5.5.5` |
 | 2026-12-01 | `v0.9` unmodified, target `esp32s3`, IDF v5.5.5 | Builds |
 | 2026-12-01 | `eqiva` protocol component, host vectors from the keyble reference | 177 checks, 0 failures |
+| 2026-12-01 | `eqiva` + `eqiva_ble` + controller/store/HTTP, target `esp32s3` | Builds: app `0x1d9a90` (1,940,112 B) in a 4 MB partition, 54% free |
+| 2026-12-01 | same, target `esp32` with upstream `with_ota.csv` | Builds but does not fit in practice: app `0x1dee50` (1,960,528 B) of a 1,966,080 B partition, 4,528 B free |
 
-Resolved configuration still carries upstream defaults that do not fit the
-ESP32-S3-DevKitC-1-N16R8: `CONFIG_ESPTOOLPY_FLASHSIZE="4MB"` and no
-`CONFIG_SPIRAM`. Those belong to the EQIVA configuration work, not to this
-baseline, and are tracked in `docs/eqiva/PLAN.md`.
+Image sizes matter here because enabling Bluetooth costs roughly the space the
+upstream 4 MB dual-OTA layout can spare, and it cannot spare much: the classic
+ESP32 build leaves under 5 KB. See `docs/eqiva/PLAN.md` for the layout options
+that follow from that.
+
+## Configuration as resolved for the bench target
+
+`sdkconfig.defaults` plus `sdkconfig.defaults.esp32s3` (both tracked) resolve to:
+
+```
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="with_ota_16mb.csv"
+CONFIG_SPIRAM=y, CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y, central only, MAX_CONNECTIONS=1
+CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
+CONFIG_FREERTOS_HZ=1000
+```
+
+`CONFIG_ESP_COEX_SW_COEXIST_ENABLE` is asserted explicitly in
+`sdkconfig.defaults` and confirmed in the resolved `sdkconfig` with Bluetooth
+enabled, as the architecture brief requires.
