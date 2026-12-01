@@ -177,8 +177,13 @@ void HomeKitLock::begin() {
         ESP_LOGW(TAG, "Could not acquire pin for the HomeSpan Status pin, error: %d", hsStatusPin.error());
       }
     }
+    // Upstream always hosts the captive portal when no Wi-Fi credentials are
+    // stored. Keep that unconditional: gating it on whether the serial buffer
+    // happens to hold bytes makes the setup AP depend on the console state at
+    // the moment of boot.
+    homeSpan.enableAutoStartAP();
     #ifdef CONFIG_INIT_ARDU_SERIAL_LOGGING
-    ESP_LOGI(TAG, "Press any key within 1 second for console access.");
+    Serial.println("Press W then Enter within 1 second for USB Wi-Fi setup.");
     vTaskDelay(pdMS_TO_TICKS(1000));
     if(Serial.available()){
       homeSpan.setLogLevel(0);
@@ -192,7 +197,6 @@ void HomeKitLock::begin() {
     #endif
     homeSpan.setStatusAutoOff(15);
     homeSpan.setSketchVersion(app_version);
-    homeSpan.enableAutoStartAP();
     homeSpan.enableOTA(miscConfig.otaPasswd.c_str());
     homeSpan.setPortNum(1201);
     uint8_t mac[6];
@@ -202,6 +206,10 @@ void HomeKitLock::begin() {
 
     initializeETH();
 
+    WiFi.onEvent([](arduino_event_t *event) {
+        const auto reason = static_cast<wifi_err_reason_t>(event->event_info.wifi_sta_disconnected.reason);
+        ESP_LOGW(TAG, "Wi-Fi disconnected: %u (%s)", unsigned(reason), WiFi.STA.disconnectReasonName(reason));
+    }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
     homeSpan.begin(Category::Locks, miscConfig.deviceName.c_str(), "HK-", "HomeKey-ESP32");
 
     new SpanAccessory();

@@ -295,12 +295,6 @@ void EqivaController::applyResult(const Job &job, const eqiva::ble::Result &resu
   m_last.jobsRun = m_jobsRun;
   m_last.jobsFailed = m_jobsFailed;
   m_last.jobsDropped = m_jobsDropped;
-  m_last.heapInternalFree = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-  m_last.heapInternalLargest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-  m_last.heapInternalLowWater = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
-  if (m_task != nullptr) {
-    m_last.workerStackFreeWords = uxTaskGetStackHighWaterMark(m_task);
-  }
   xSemaphoreGive(m_snapMutex);
 
   if (result.statusValid) {
@@ -367,6 +361,16 @@ EqivaController::Snapshot EqivaController::snapshot() const {
   copy.credentialSuspect = m_credentialSuspect.load();
   copy.pollIntervalSec = m_pollIntervalSec.load();
   copy.persistentLink = m_runner.persistentConnection();
+  // Sampled here rather than at job end: the bench needs heap and stack
+  // headroom from `/eqiva/status` before any BLE session has run, and
+  // `internalLowWater` is a since-boot minimum, so it already records the
+  // worst point of a session that has run.
+  copy.heapInternalFree = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+  copy.heapInternalLargest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+  copy.heapInternalLowWater = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+  if (m_task != nullptr) {
+    copy.workerStackFreeWords = uxTaskGetStackHighWaterMark(m_task);
+  }
   xSemaphoreGive(m_snapMutex);
   return copy;
 }

@@ -1,7 +1,9 @@
-# Bench board: ESP32-S3-DevKitC-1-N16R8 (16 MB flash, 8 MB octal PSRAM).
-# The partition table stays upstream's 4 MB layout: it addresses the first 4 MB
-# only, so it works unchanged here and keeps OTA compatibility with existing
-# installs. Enlarging it is a separate decision.
+# Bench board: Unexpected Maker ProS3 (bare ESP32-S3, 16 MB quad flash, 8 MB
+# quad PSRAM). Quad, not octal: Unexpected Maker's PSRAM reference lists the
+# ProS3's 8 MB PSRAM as Quad, and configuring it as octal aborts boot with
+# "octal_psram: PSRAM chip is not connected, or wrong PSRAM line mode" followed
+# by "Failed to init external RAM". GPIO35-37 are free on this board as a
+# result, unlike an octal-PSRAM module.
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
 # Upstream's 4 MB layout leaves 1% free in the app partition with Bluetooth
@@ -15,7 +17,7 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="with_ota_16mb.csv"
 # allocations actually leave internal RAM is measured, not assumed
 # (docs/eqiva/BENCH.md).
 CONFIG_SPIRAM=y
-CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_MODE_QUAD=y
 CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
 CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768

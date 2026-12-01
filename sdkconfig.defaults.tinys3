@@ -1,0 +1,17 @@
+# Bench board: Unexpected Maker TinyS3 (ESP32-S3FN8: 8 MB embedded flash,
+# 8 MB external quad PSRAM, native USB, 3D high-gain antenna).
+# Used as the control against the ProS3, which fails to associate with
+# Skynet-Machines (AUTH_EXPIRE at -76 dBm) where a classic ESP32 succeeds at
+# -56 dBm in the same spot.
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="8MB"
+# 3 MB app slots: the esp32s3 image with Bluetooth enabled is 1,940,560 bytes,
+# which would leave only 25 KB in upstream's 1,966,080-byte slots.
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="with_ota_8mb.csv"
+
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_QUAD=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=n

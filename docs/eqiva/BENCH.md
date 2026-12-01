@@ -7,7 +7,7 @@ purpose, and a cell is only filled with a number that came off the bench.
 
 | Item | Value |
 | --- | --- |
-| Board | ESP32-S3-DevKitC-1-N16R8 (not yet wired) |
+| Board | Unexpected Maker ProS3 (ESP32-S3, 16 MB quad flash, 8 MB **quad** PSRAM), powered from USB-C |
 | Lock 1 serial / firmware | not recorded |
 | Lock 2 serial / firmware | not recorded |
 | Lock firmware versions (`application_version` per lock) | not recorded |
@@ -19,22 +19,29 @@ purpose, and a cell is only filled with a number that came off the bench.
 ```sh
 idf.py -p /dev/cu.usbmodem* flash monitor
 
-# diagnostics (web credentials as configured)
-curl -u "$USER:$PASS" -k https://<board>/eqiva/status
+# The station-mode web server serves plain HTTP on port 443 when TLS is not
+# configured (httpd_ssl with INSECURE transport), and web auth is off by
+# default, so no -k/-u unless those are enabled in the portal.
+B=http://<board-ip>:443
+
+curl -s $B/eqiva/status | python3 -m json.tool
 
 # register a Key Card (pairing mode first: hold the lock's open button 5 s)
-curl -u "$USER:$PASS" -k -X POST -d '{"card":"M...K...NEQ...","name":"ESP_HOMEKIT"}' \
-     https://<board>/eqiva/pair
+curl -s -X POST -d '{"card":"M...K...NEQ...","name":"ESP_HOMEKIT"}' $B/eqiva/pair
 
 # actuation and reads
-curl -u "$USER:$PASS" -k -X POST -d '{"action":"lock"}'   https://<board>/eqiva/action
-curl -u "$USER:$PASS" -k -X POST -d '{"action":"unlock"}' https://<board>/eqiva/action
-curl -u "$USER:$PASS" -k -X POST -d '{"action":"status"}' https://<board>/eqiva/action
+curl -s -X POST -d '{"action":"lock"}'   $B/eqiva/action
+curl -s -X POST -d '{"action":"unlock"}' $B/eqiva/action
+curl -s -X POST -d '{"action":"status"}' $B/eqiva/action
 
 # poll interval (0 = command only) and the held-link diagnostic mode
-curl -u "$USER:$PASS" -k -X POST -d '{"pollIntervalSec":300}'  https://<board>/eqiva/settings
-curl -u "$USER:$PASS" -k -X POST -d '{"persistentLink":true}'  https://<board>/eqiva/settings
+curl -s -X POST -d '{"pollIntervalSec":300}'  $B/eqiva/settings
+curl -s -X POST -d '{"persistentLink":true}'  $B/eqiva/settings
 ```
+
+The boot log is the primary record: opening the serial port resets the chip and
+it prints the app's log from the start (see `BUILD_RECORD.md`). A capture script
+is enough; no monitor or buttons.
 
 Every session already logs one line with all stage timings, the RSSI pair and
 the outcome (`EqivaBle`), so the serial log is the primary record and

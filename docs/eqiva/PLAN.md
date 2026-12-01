@@ -32,7 +32,7 @@ confirmed in the resolved `sdkconfig` of an `esp32s3` build:
 | `CONFIG_BT_NIMBLE_SM_LEGACY` / `SM_SC` | n (EQIVA authenticates at the application layer) |
 | `CONFIG_ESP_COEX_SW_COEXIST_ENABLE` | y, asserted explicitly rather than trusted from its default |
 | `CONFIG_ESPTOOLPY_FLASHSIZE` | 16MB on S3, 4MB elsewhere |
-| `CONFIG_SPIRAM`, `CONFIG_SPIRAM_MODE_OCT` | y on S3, with `MALLOC_ALWAYSINTERNAL=4096` and 32 KB of internal RAM reserved |
+| `CONFIG_SPIRAM`, `CONFIG_SPIRAM_MODE_QUAD` | y on S3, quad mode, with `MALLOC_ALWAYSINTERNAL=4096` and 32 KB of internal RAM reserved |
 
 Still open: whether the classic ESP32 target keeps working with Bluetooth
 enabled. It compiles, but the app measures 1,960,528 B against upstream's

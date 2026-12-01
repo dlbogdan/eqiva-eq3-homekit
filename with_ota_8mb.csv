@@ -1,0 +1,12 @@
+# Name, Type, SubType, Offset, Size, Flags
+# 8 MB flash boards (ESP32-S3FN8, e.g. Unexpected Maker TinyS3).
+# Upstream's 4 MB table gives 1,966,080-byte app slots; the S3 app with
+# Bluetooth enabled is already 1,940,560 bytes, leaving 25 KB - not a margin.
+# This table spends the extra flash on 3 MB app slots instead.
+# Not OTA-compatible with with_ota.csv or with_ota_16mb.csv: reflashing is
+# required when switching layouts, never an OTA update.
+nvs,data,nvs,,0x10000,,
+otadata,data,ota,,0x2000,,
+app0,app,ota_0,,0x300000,,
+app1,app,ota_1,,0x300000,,
+spiffs,data,spiffs,,0x1C0000,,

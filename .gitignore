@@ -6,6 +6,7 @@
 compile_commands.json
 src/config.h
 sdkconfig*
+!sdkconfig.defaults*
 build/
 managed_components/
 .gemini/

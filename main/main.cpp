@@ -1,9 +1,12 @@
 #include <cstdint>
 #include <memory>
+// Keep Arduino startup from releasing the controller memory used by EQIVA's IDF NimBLE host.
+#include "esp32-hal-alloc-ble-mem.h"
 #include "ConsoleLogSinker.h"
 #include "HomeSpan.h"
 #include "config.hpp"
 #include <esp_event.h>
+#include <esp_wifi.h>
 #include "dns_server.h"
 #include "HomeKitLock.hpp"
 #include "LockManager.hpp"
@@ -58,6 +61,89 @@ static void dhcp_set_captiveportal_url(void) {
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_netif_dhcps_start(netif));
 }
 
+// Bench diagnostic: reports client joins and leaves on the setup access point.
+// The Wi-Fi driver does not log association failures at INFO level, and the
+// owner's phone listed the network but could not join it, so the join/leave
+// events and their reason codes are the evidence needed. Remove together with
+// report_setup_ap once the captive portal is verified end to end.
+static void setup_ap_event_handler(void *arg, esp_event_base_t base, int32_t id, void *event_data)
+{
+  if (base != WIFI_EVENT) {
+    return;
+  }
+  if (id == WIFI_EVENT_AP_STACONNECTED) {
+    const wifi_event_ap_staconnected_t *joined =
+        static_cast<const wifi_event_ap_staconnected_t *>(event_data);
+    ESP_LOGI("ApDiag", "client joined ap: %02x:%02x:%02x:%02x:%02x:%02x aid=%u",
+             joined->mac[0], joined->mac[1], joined->mac[2], joined->mac[3],
+             joined->mac[4], joined->mac[5], (unsigned)joined->aid);
+  } else if (id == WIFI_EVENT_AP_STADISCONNECTED) {
+    const wifi_event_ap_stadisconnected_t *left =
+        static_cast<const wifi_event_ap_stadisconnected_t *>(event_data);
+    ESP_LOGI("ApDiag", "client left ap: %02x:%02x:%02x:%02x:%02x:%02x reason=%d",
+             left->mac[0], left->mac[1], left->mac[2], left->mac[3], left->mac[4],
+             left->mac[5], (int)left->reason);
+  }
+}
+
+// Bench diagnostic, not a feature. The setup access point reported success on
+// two ESP32-S3 boards while neither a phone nor a Mac ever listed the SSID, so
+// the board now reports its own view of the access point: the channel it is on
+// and whether its own beacon comes back through a passive scan. That
+// distinguishes "the access point is not on air" from "it is on air and the
+// receiver is not showing it", which is the question the phone cannot answer
+// alone. Remove once the bench has settled the AP question.
+static void report_setup_ap(const char *ssid, const char *password)
+{
+  uint8_t primary = 0;
+  wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
+  if (esp_wifi_get_channel(&primary, &second) == ESP_OK) {
+    ESP_LOGI("ApDiag", "ap channel=%u second=%d", (unsigned)primary, (int)second);
+  } else {
+    ESP_LOGW("ApDiag", "could not read ap channel");
+  }
+
+  wifi_config_t cfg = {};
+  if (esp_wifi_get_config(WIFI_IF_AP, &cfg) == ESP_OK) {
+    ESP_LOGI("ApDiag", "ap ssid=%s authmode=%d beacon=%u dtim=%u hidden=%d max_conn=%d pmf=%d/%d",
+             (const char *)cfg.ap.ssid, (int)cfg.ap.authmode,
+             (unsigned)cfg.ap.beacon_interval, (unsigned)cfg.ap.dtim_period,
+             (int)cfg.ap.ssid_hidden, (int)cfg.ap.max_connection,
+             (int)cfg.ap.pmf_cfg.capable, (int)cfg.ap.pmf_cfg.required);
+  } else {
+    ESP_LOGW("ApDiag", "could not read ap config");
+  }
+  ESP_LOGI("ApDiag", "ap password length=%u (never logged itself)",
+           (unsigned)strlen(password));
+  uint8_t proto = 0;
+  if (esp_wifi_get_protocol(WIFI_IF_AP, &proto) == ESP_OK) {
+    // 1=11b 2=11g 4=11n
+    ESP_LOGI("ApDiag", "ap protocol bitmap=%u", (unsigned)proto);
+  }
+
+  // Passive scan, all channels, hidden networks included.
+  const int16_t found = WiFi.scanNetworks(false, true, true);
+  ESP_LOGI("ApDiag", "passive scan found %d networks", (int)found);
+  bool self_visible = false;
+  for (int16_t i = 0; i < found && i < 30; ++i) {
+    const String name = WiFi.SSID(i);
+    ESP_LOGI("ApDiag", "saw %-20s ch=%2u rssi=%4d auth=%d", name.c_str(),
+             (unsigned)WiFi.channel(i), (int)WiFi.RSSI(i), (int)WiFi.encryptionType(i));
+    if (name == ssid) {
+      self_visible = true;
+    }
+  }
+  if (self_visible) {
+    ESP_LOGI("ApDiag", "own beacon received by the station interface: %s is on air", ssid);
+  } else {
+    // Carries no information: the driver leaves the chip's own BSS out of scan
+    // results, and a station on the same chip cannot associate with its own
+    // soft-AP. Kept only as a cross-check that the receiver is working.
+    ESP_LOGI("ApDiag", "own ssid not in scan results (expected): %s", ssid);
+  }
+  WiFi.scanDelete();
+}
+
 static void start_captive_portal(void)
 {
     dhcp_set_captiveportal_url();
@@ -82,9 +168,31 @@ std::function<void(int)> lambda = [](int status) {
     esp_read_mac(mac, ESP_MAC_BT);
     const std::string macStr = fmt::format("HK_{:02X}{:02X}{:02X}{:02X}", mac[2], mac[3], mac[4], mac[5]);
     auto misc = configManager.getConfig<espConfig::misc_config_t>();
-    WiFi.softAP(macStr.c_str(), misc.accessPointPassword.c_str(), 11, false, 2, false, WIFI_AUTH_WPA2_WPA3_PSK, WIFI_CIPHER_TYPE_AES_CMAC128); 
+    // Deliberately the same call HomeSpan itself uses for its captive portal:
+    // WPA2-PSK, HT20, driver-chosen channel. The previous explicit form
+    // (channel 11, WPA2/WPA3-transitional, 40 MHz) was visible to a phone but
+    // the phone could not authenticate, and the board's own scan showed the
+    // UniFi network at -56 dBm on the very same channel.
+    if (!WiFi.softAP(macStr.c_str(), misc.accessPointPassword.c_str())) {
+      ESP_LOGE("Main", "Could not start setup access point %s", macStr.c_str());
+      return;
+    }
+    // Force HT20. Arduino leaves 802.11n enabled, which puts the soft-AP in a
+    // 40 MHz BSS in 2.4 GHz; every measurement here showed the ESP32's own
+    // beacon on a 40 MHz BSS overlapping a UniFi network at -57 dBm.
+    const esp_err_t proto = esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G);
+    if (proto != ESP_OK) {
+      ESP_LOGW("Main", "could not force ht20 on the setup ap: %s", esp_err_to_name(proto));
+    }
+    static bool ap_events_registered = false;
+    if (!ap_events_registered) {
+      ap_events_registered = esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                                        &setup_ap_event_handler, nullptr) == ESP_OK;
+    }
     start_captive_portal();
+    ESP_LOGI("Main", "Setup access point %s at %s", macStr.c_str(), WiFi.softAPIP().toString().c_str());
     webServerManager.begin();
+    report_setup_ap(macStr.c_str(), misc.accessPointPassword.c_str());
     while(true){
       vTaskDelay(pdMS_TO_TICKS(100));
     }
