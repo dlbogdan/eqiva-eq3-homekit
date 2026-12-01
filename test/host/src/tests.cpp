@@ -1,0 +1,458 @@
+// Host verification of the EQIVA protocol layer.
+//
+// Expectations come from test/host/gen_vectors.mjs, which transcribes the
+// arithmetic of the ISC-licensed keyble reference. Nothing here reuses the
+// firmware's own reasoning to produce expected bytes.
+
+#include <algorithm>
+#include <cstdio>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "eqiva/crypto.hpp"
+#include "eqiva/framing.hpp"
+#include "eqiva/key_card.hpp"
+#include "eqiva/message.hpp"
+#include "eqiva/session.hpp"
+#include "vectors.hpp"
+
+using namespace eqiva;
+
+namespace {
+
+int g_failures = 0;
+int g_checks = 0;
+
+void check(bool ok, const char *expr, const char *file, int line) {
+  ++g_checks;
+  if (!ok) {
+    ++g_failures;
+    std::printf("FAIL  %s:%d  %s\n", file, line, expr);
+  }
+}
+
+#define CHECK(expr) check(static_cast<bool>(expr), #expr, __FILE__, __LINE__)
+
+std::string hex(std::span<const uint8_t> bytes) {
+  static const char *kHex = "0123456789abcdef";
+  std::string out;
+  for (uint8_t byte : bytes) {
+    out.push_back(kHex[byte >> 4]);
+    out.push_back(kHex[byte & 0x0FU]);
+  }
+  return out;
+}
+
+bool bytesEqual(std::span<const uint8_t> got, const uint8_t *expected, size_t len) {
+  if (got.size() != len) {
+    return false;
+  }
+  for (size_t i = 0; i < len; ++i) {
+    if (got[i] != expected[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void checkBytes(std::span<const uint8_t> got, const uint8_t *expected, size_t len, const char *what, const char *file,
+                int line) {
+  ++g_checks;
+  if (!bytesEqual(got, expected, len)) {
+    ++g_failures;
+    std::printf("FAIL  %s:%d  %s\n        expected %s\n        got      %s\n", file, line, what,
+                hex(std::span<const uint8_t>(expected, len)).c_str(), hex(got).c_str());
+  }
+}
+
+#define CHECK_BYTES(got, expected, len, what) checkBytes((got), (expected), (len), (what), __FILE__, __LINE__)
+
+std::vector<uint8_t> spanOf(const uint8_t *data, size_t len) {
+  return std::vector<uint8_t>(data, data + len);
+}
+
+/** Short literal bodies; a std::span cannot be built from a braced list. */
+std::vector<uint8_t> v(std::initializer_list<int> bytes) {
+  std::vector<uint8_t> out;
+  out.reserve(bytes.size());
+  for (int byte : bytes) {
+    out.push_back(static_cast<uint8_t>(byte));
+  }
+  return out;
+}
+
+/** Concatenate framed fragments exactly as they would hit the wire. */
+std::vector<uint8_t> wireOf(const std::vector<std::vector<uint8_t>> &fragments) {
+  std::vector<uint8_t> out;
+  for (const auto &fragment : fragments) {
+    out.insert(out.end(), fragment.begin(), fragment.end());
+  }
+  return out;
+}
+
+/** Recover [messageId, body...] from framed fragments. */
+std::vector<uint8_t> messageOf(const std::vector<std::vector<uint8_t>> &fragments) {
+  std::vector<uint8_t> out;
+  for (const auto &fragment : fragments) {
+    out.insert(out.end(), fragment.begin() + 1, fragment.end());
+  }
+  return out;
+}
+
+void testAesKnownAnswer() {
+  // FIPS-197 appendix C.1, AES-128.
+  const std::vector<uint8_t> keyBytes = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                                         0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
+  const uint8_t plain[16] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                             0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+  const uint8_t expected[16] = {0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30,
+                                0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a};
+  AesKey key{};
+  std::copy(keyBytes.begin(), keyBytes.end(), key.begin());
+  uint8_t out[16] = {};
+  CHECK(aesEncryptBlock(key, plain, out));
+  CHECK_BYTES(std::span<const uint8_t>(out, 16), expected, 16, "AES-128 FIPS-197 C.1 block");
+}
+
+void testCryptoVectors() {
+  for (const auto &c : testvectors::kCrypto) {
+    const AesKey key = [] (const uint8_t* p) { AesKey k{}; std::copy(p, p + 16, k.begin()); return k; }(c.key);
+    const SessionNonce nonce = [] (const uint8_t* p) { SessionNonce n{}; std::copy(p, p + 8, n.begin()); return n; }(c.nonce);
+
+    const std::vector<uint8_t> nonceOut = computeNonce(c.messageId, nonce, c.counter);
+    CHECK_BYTES(nonceOut, c.nonceOut, c.nonceOutLen, "computeNonce");
+
+    const std::vector<uint8_t> padded = padSecureBody(spanOf(c.input, c.inputLen));
+    CHECK(padded.size() == c.paddedLen);
+
+    const std::vector<uint8_t> encrypted = cryptData(padded, c.messageId, nonce, c.counter, key);
+    CHECK_BYTES(encrypted, c.cryptOut, c.cryptOutLen, "cryptData");
+
+    const AuthValue auth = computeAuthenticationValue(padded, c.messageId, nonce, c.counter, key);
+    CHECK_BYTES(std::span<const uint8_t>(auth.data(), auth.size()), c.authOut, 4, "computeAuthenticationValue");
+
+    // Encryption is its own inverse for this keystream construction.
+    const std::vector<uint8_t> decrypted = cryptData(encrypted, c.messageId, nonce, c.counter, key);
+    CHECK(decrypted == padded);
+  }
+}
+
+void testPadLengthClasses() {
+  const std::pair<size_t, size_t> cases[] = {{0, 8}, {1, 8}, {8, 8}, {9, 23}, {23, 23}, {24, 38}, {38, 38}};
+  for (const auto &[len, expected] : cases) {
+    CHECK(padSecureBody(std::vector<uint8_t>(len)).size() == expected);
+    CHECK(isSecureBodyLength(expected));
+  }
+  CHECK(!isSecureBodyLength(9));
+  CHECK(!isSecureBodyLength(7));
+}
+
+void testFramingVectors() {
+  for (const auto &c : testvectors::kFragments) {
+    const std::vector<std::vector<uint8_t>> fragments = framing::fragmentMessage(c.messageId, spanOf(c.body, c.bodyLen));
+    CHECK(fragments.size() == c.fragmentCount);
+    CHECK_BYTES(wireOf(fragments), c.flat, c.flatLen, c.label);
+    for (const auto &fragment : fragments) {
+      CHECK(fragment.size() == framing::kFragmentSize);
+    }
+  }
+}
+
+void testFramingRules() {
+  CHECK(framing::statusByte(0, 3) == 0x82);
+  CHECK(framing::statusByte(1, 3) == 0x01);
+  CHECK(framing::statusByte(2, 3) == 0x00);
+
+  const auto fragments = framing::fragmentMessage(msg::kUserNameSet, std::vector<uint8_t>(29, 0x5a));
+  CHECK(fragments.size() == 2);
+  CHECK(framing::needsAck(fragments[0]));
+  CHECK(!framing::needsAck(fragments[1]));
+}
+
+void testDeframer() {
+  Deframer deframer;
+
+  // A two-fragment message must ask for an ack on the first fragment and
+  // reassemble exactly the payload bytes of both.
+  const std::vector<uint8_t> first = {0x81, 0x90, 0xaa, 0xbb};
+  const std::vector<uint8_t> second = {0x00, 0xcc, 0xdd};
+  auto r1 = deframer.feed(first);
+  CHECK(r1.kind == Deframer::Result::Kind::AckRequired);
+  CHECK(r1.statusByte == 0x81);
+  auto r2 = deframer.feed(second);
+  CHECK(r2.kind == Deframer::Result::Kind::Complete);
+  CHECK(r2.messageId == 0x90);
+  const std::vector<uint8_t> expectedData = {0xaa, 0xbb, 0xcc, 0xdd};
+  CHECK(r2.data == expectedData);
+  CHECK(!deframer.active());
+
+  // Continuation without a start, and a wrong remaining count, are framing
+  // errors and must not corrupt the next message.
+  auto bad = deframer.feed(second);
+  CHECK(bad.kind == Deframer::Result::Kind::Invalid);
+  deframer.feed(first);
+  bad = deframer.feed(v({0x05, 0x00}));
+  CHECK(bad.kind == Deframer::Result::Kind::Invalid);
+  CHECK(!deframer.active());
+
+  // A first fragment while another message is incomplete resets state; the
+  // stale buffer must never be spliced into the new message.
+  deframer.feed(v({0x82, 0x83, 0x01, 0x02}));
+  auto restart = deframer.feed(v({0x81, 0x83, 0x03}));
+  CHECK(restart.kind == Deframer::Result::Kind::Invalid);
+  CHECK(!deframer.active());
+}
+
+Session sessionFor(const uint8_t *key, uint8_t clientUserId, bool hasKey, uint8_t assignedUserId,
+                   const uint8_t *remoteNonce) {
+  Credentials credentials;
+  std::copy(key, key + 16, credentials.userKey.begin());
+  credentials.userId = clientUserId;
+  credentials.hasUserKey = hasKey;
+  Session session(credentials);
+  SessionNonce localNonce{};
+  std::copy(testvectors::kLocalNonce, testvectors::kLocalNonce + 8, localNonce.begin());
+  session.open(localNonce);
+
+  std::vector<uint8_t> connectionInfo;
+  connectionInfo.push_back(assignedUserId);
+  connectionInfo.insert(connectionInfo.end(), remoteNonce, remoteNonce + 8);
+  connectionInfo.insert(connectionInfo.end(), {0x00, 0x01, 0x07});
+  const auto event = session.onMessage(msg::kConnectionInfo, connectionInfo);
+  CHECK(event.kind == Session::Event::Kind::ConnectionInfo);
+  return session;
+}
+
+void testSecureWireVectors() {
+  for (const auto &c : testvectors::kSecure) {
+    Session session = sessionFor(c.key, 1, true, 1, c.nonce);
+
+    std::vector<std::vector<uint8_t>> fragments;
+    if (c.messageId == msg::kStatusRequest) {
+      fragments = session.requestStatus(DeviceTime{0x19, 0x0b, 0x01, 0x12, 0x34, 0x56});
+    } else if (c.messageId == msg::kCommand) {
+      fragments = session.sendCommand(c.plain[0] == 0 ? Command::Lock : Command::Unlock);
+    } else if (c.messageId == msg::kUserNameSet) {
+      fragments = session.setUserName("ESP_HOMEKIT");
+    }
+    CHECK(!fragments.empty());
+
+    const std::vector<uint8_t> message = messageOf(fragments);
+    CHECK(message.size() == 1 + c.wireLen);
+    CHECK(message.empty() || message[0] == c.messageId);
+    if (message.size() == 1 + c.wireLen) {
+      const std::span<const uint8_t> body(message.begin() + 1, message.end());
+      CHECK_BYTES(body, c.wire, c.wireLen, c.label);
+    }
+    CHECK(session.localCounter() == 2);
+  }
+}
+
+void testPairingVector() {
+  const auto &p = testvectors::kPairing;
+  Session session = sessionFor(testvectors::kUserKey, 255, false, 1, p.remoteNonce);
+  CHECK(session.assignedUserId() == 1);
+
+  AesKey cardKey{};
+  AesKey newKey{};
+  std::copy(p.cardKey, p.cardKey + 16, cardKey.begin());
+  std::copy(p.newKey, p.newKey + 16, newKey.begin());
+
+  const std::vector<std::vector<uint8_t>> fragments = session.pairWithCard(cardKey, newKey);
+  CHECK(fragments.size() == p.fragmentCount);
+  CHECK_BYTES(wireOf(fragments), p.flat, p.flatLen, "PAIRING_REQUEST framing");
+  // PAIRING_REQUEST is not a secure message id, so it must not consume a
+  // security counter; the next secure message reuses it.
+  CHECK(session.localCounter() == 1);
+}
+
+void testTranscripts() {
+  for (const auto &t : testvectors::kTranscripts) {
+    Credentials credentials;
+    std::copy(testvectors::kUserKey, testvectors::kUserKey + 16, credentials.userKey.begin());
+    credentials.userId = t.clientUserId;
+    credentials.hasUserKey = t.clientHasUserKey != 0;
+    Session session(credentials);
+
+    SessionNonce localNonce{};
+    std::copy(testvectors::kLocalNonce, testvectors::kLocalNonce + 8, localNonce.begin());
+    session.open(localNonce);
+
+    Deframer deframer;
+    std::vector<Session::Event> events;
+    size_t offset = 0;
+    for (size_t index = 0; index < t.fragmentCount; ++index) {
+      const size_t length = t.fragmentLengths[index];
+      const std::span<const uint8_t> notification(t.notifications + offset, length);
+      offset += length;
+
+      const auto result = deframer.feed(notification);
+      if (result.kind == Deframer::Result::Kind::AckRequired) {
+        CHECK(!session.acknowledgeFragment(result.statusByte).empty());
+        continue;
+      }
+      if (result.kind != Deframer::Result::Kind::Complete) {
+        check(false, result.detail.empty() ? "deframer failed" : result.detail.c_str(), __FILE__, __LINE__);
+        break;
+      }
+      events.push_back(session.onMessage(result.messageId, result.data));
+
+      if (t.clientPairs != 0 && result.messageId == msg::kConnectionInfo) {
+        AesKey cardKey{};
+        AesKey newKey{};
+        std::copy(testvectors::kCardKey, testvectors::kCardKey + 16, cardKey.begin());
+        std::copy(testvectors::kNewUserKey, testvectors::kNewUserKey + 16, newKey.begin());
+        CHECK_BYTES(wireOf(session.pairWithCard(cardKey, newKey)), testvectors::kPairing.flat,
+                    testvectors::kPairing.flatLen, "transcript PAIRING_REQUEST framing");
+      }
+    }
+
+    CHECK(offset == t.notificationsLen);
+    if (events.size() != t.expectCount) {
+      std::printf("FAIL  transcript %s produced %zu events, expected %zu\n", t.label, events.size(), t.expectCount);
+      ++g_failures;
+      continue;
+    }
+    for (size_t index = 0; index < t.expectCount; ++index) {
+      if (static_cast<uint8_t>(events[index].kind) != t.expectKinds[index]) {
+        std::printf("FAIL  transcript %s event %zu kind %d expected %d (%s)\n", t.label, index,
+                    static_cast<int>(events[index].kind), t.expectKinds[index], events[index].detail.c_str());
+        ++g_failures;
+      }
+      if (t.expectStatus[index] != 0 && static_cast<uint8_t>(events[index].status.status) != t.expectStatus[index]) {
+        std::printf("FAIL  transcript %s event %zu status %d expected %d\n", t.label, index,
+                    static_cast<int>(events[index].status.status), t.expectStatus[index]);
+        ++g_failures;
+      }
+      ++g_checks;
+    }
+
+    if (t.clientPairs != 0) {
+      // Registration is only durable once the lock answered with security.
+      CHECK(session.credentials().hasUserKey);
+      CHECK(session.credentials().userId == 1);
+      CHECK(std::equal(session.credentials().userKey.begin(), session.credentials().userKey.end(),
+                       testvectors::kNewUserKey));
+    }
+  }
+}
+
+void testStatusDecoding() {
+  // Locked, battery low, pairing not allowed, user right 3.
+  StatusInfo status{};
+  CHECK(message::parseStatusInfo(v({0x30, 0x81, 0x03}), status));
+  CHECK(status.status == LockStatus::Locked);
+  CHECK(status.batteryLow);
+  CHECK(status.pairingAllowed);
+  CHECK(status.userRightType == 3);
+
+  // Moving, no battery flag, pairing mode open.
+  CHECK(message::parseStatusInfo(v({0x00, 0x01, 0x01}), status));
+  CHECK(status.status == LockStatus::Moving);
+  CHECK(!status.batteryLow);
+  CHECK(status.pairingAllowed);
+
+  // A firmware that sets bits nobody has documented must still decode.
+  CHECK(message::parseStatusInfo(v({0xFF, 0xFE, 0xC3, 0x00, 0x05}), status));
+  CHECK(status.status == LockStatus::Locked);
+  CHECK(status.batteryLow);
+  CHECK(status.unknownBits != 0);
+
+  // A status value outside 0..4 stays unknown rather than being guessed.
+  CHECK(message::parseStatusInfo(v({0x00, 0x00, 0x07}), status));
+  CHECK(status.status == LockStatus::Unknown);
+
+  CHECK(!message::parseStatusInfo(std::span<const uint8_t>{}, status));
+}
+
+void testKeyCardParsing() {
+  auto full = parseKeyCard("M0123456789ABK0123456789ABCDEF0123456789ABCDEFNEQ1234567");
+  CHECK(full.ok);
+  CHECK(full.format == KeyCardFormat::FullPayload);
+  CHECK(full.card.hasAddress && full.card.hasCardKey && full.card.hasSerial);
+  // The reference README prints "01:23:56:..." for this payload, but the
+  // reference parser pairs the hex digits: 01:23:45:67:89:ab. The parser wins.
+  const uint8_t expectedAddress[6] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab};
+  CHECK_BYTES(full.card.address, expectedAddress, 6, "key card address");
+  CHECK(full.card.serial == "NEQ1234567");
+  CHECK(formatAddress(full.card.address) == "01:23:45:67:89:ab");
+  CHECK(hexLower(full.card.cardKey) == "0123456789abcdef0123456789abcdef");
+
+  auto spaced = parseKeyCard(" M0123456789AB K-0123456789ABCDEF0123456789ABCDEF NEQ1234567\n");
+  CHECK(spaced.ok);
+  CHECK(spaced.card.hasCardKey);
+
+  auto bare = parseKeyCard("0123456789ABCDEF0123456789ABCDEF");
+  CHECK(bare.ok);
+  CHECK(bare.format == KeyCardFormat::CardKeyOnly);
+  CHECK(!bare.card.hasAddress);
+
+  auto kPrefixed = parseKeyCard("K0123456789ABCDEF0123456789ABCDEF");
+  CHECK(kPrefixed.ok);
+  CHECK(kPrefixed.format == KeyCardFormat::CardKeyOnly);
+
+  CHECK(!parseKeyCard("").ok);
+  CHECK(!parseKeyCard("1234").ok);
+  auto shortSerial = parseKeyCard("M0123456789ABK0123456789ABCDEF0123456789ABCDEFNEQ123456");
+  CHECK(!shortSerial.ok);
+  auto badKey = parseKeyCard("M0123456789ABK0123456789ABCDEF0123456789ABCDEGNEQ1234567");
+  CHECK(!badKey.ok);
+}
+
+void testSessionGuards() {
+  Credentials credentials;
+  std::copy(testvectors::kUserKey, testvectors::kUserKey + 16, credentials.userKey.begin());
+  credentials.userId = 1;
+  credentials.hasUserKey = true;
+  Session session(credentials);
+
+  // Nothing may be encrypted before the session is initialised.
+  CHECK(session.requestStatus(DeviceTime{}).empty());
+  CHECK(session.sendCommand(Command::Lock).empty());
+  AesKey cardKey{};
+  std::copy(testvectors::kCardKey, testvectors::kCardKey + 16, cardKey.begin());
+  CHECK(session.pairWithCard(cardKey).empty());
+
+  auto stray = session.onMessage(msg::kStatusInfo, std::vector<uint8_t>(14, 0x11));
+  CHECK(stray.kind == Session::Event::Kind::SecurityFailure);
+
+  SessionNonce localNonce{};
+  std::copy(testvectors::kLocalNonce, testvectors::kLocalNonce + 8, localNonce.begin());
+  session.open(localNonce);
+  CHECK(!session.noncesExchanged());
+
+  std::vector<uint8_t> connectionInfo;
+  connectionInfo.push_back(1);
+  connectionInfo.insert(connectionInfo.end(), testvectors::kLocalNonce, testvectors::kLocalNonce + 8);
+  auto event = session.onMessage(msg::kConnectionInfo, connectionInfo);
+  CHECK(event.kind == Session::Event::Kind::ConnectionInfo);
+  CHECK(session.noncesExchanged());
+
+  // A client-only message coming back from the lock is evidence of a broken
+  // peer, not a state we should absorb silently.
+  CHECK(session.onMessage(msg::kConnectionRequest, std::vector<uint8_t>(9, 0)).kind == Session::Event::Kind::Unexpected);
+
+  CHECK(!session.sendCommand(Command::Unlock).empty());
+  CHECK(session.localCounter() == 2);
+}
+
+}  // namespace
+
+int main() {
+  testAesKnownAnswer();
+  testCryptoVectors();
+  testPadLengthClasses();
+  testFramingVectors();
+  testFramingRules();
+  testDeframer();
+  testSecureWireVectors();
+  testPairingVector();
+  testTranscripts();
+  testStatusDecoding();
+  testKeyCardParsing();
+  testSessionGuards();
+
+  std::printf("%d checks, %d failures\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}
