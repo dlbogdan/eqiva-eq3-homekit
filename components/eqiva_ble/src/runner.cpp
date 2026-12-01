@@ -744,11 +744,13 @@ private:
       // button has been held, so an unanswered request is reported as such and
       // the owner can retry with pairing mode confirmed.
       result.error = result.error == ErrorCode::None ? ErrorCode::PairingModeExpired : result.error;
+      result.timings.actionMs = elapsedMs(start);
       return Stage::Command;
     }
     if (answer.kind == Session::Event::Kind::PairingRejected) {
       ESP_LOGW(TAG, "lock refused pairing; raw answer byte=0x%02x", answer.pairAnswer.rawFirstByte);
       result.error = ErrorCode::PairingRejected;
+      result.timings.actionMs = elapsedMs(start);
       return Stage::Command;
     }
 
@@ -764,6 +766,7 @@ private:
 
     result.credentials = m_session->credentials();
     result.credentialsValid = result.credentials.hasUserKey;
+    result.timings.actionMs = elapsedMs(start);
     return Stage::None;
   }
 
