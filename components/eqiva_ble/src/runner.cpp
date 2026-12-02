@@ -8,12 +8,16 @@
 #include <deque>
 #include <vector>
 
+#include "esp_attr.h"
+#include "esp_bt.h"
+#include "esp_err.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 
 #include "eqiva/key_card.hpp"
 #include "host/ble_gap.h"
@@ -957,13 +961,16 @@ void onHostReset(int reason) {
 
 void onHostSync(void) {
   hostUp() = true;
+  ESP_LOGI(TAG, "NimBLE host synced with the controller");
 }
 
 void hostTask(void *param) {
   (void)param;
-  while (true) {
-    ble_npl_eventq_get(nimble_port_get_dflt_eventq(), BLE_NPL_TIME_FOREVER);
-  }
+  // nimble_port_run() is the whole point of this task: it dequeues an event and
+  // runs its callback. A loop that only dequeues silently drops every event the
+  // host produces, including the start event that syncs the host with the
+  // controller - the host then looks alive but never reaches Stage::Scan.
+  nimble_port_run();
 }
 }  // namespace
 
@@ -986,9 +993,31 @@ bool Runner::startHost() {
     xSemaphoreGive(guard);
     return false;
   }
+  // esp_bt_controller_status_t: 0 idle, 1 initialised, 2 enabled. The host can
+  // only sync once the controller answers HCI Reset, so this value says whether
+  // to look at the controller or at the host.
+  ESP_LOGI(TAG, "NimBLE port initialised, bt_controller_status=%d", (int)esp_bt_controller_get_status());
   ble_hs_cfg.reset_cb = onHostReset;
   ble_hs_cfg.sync_cb = onHostSync;
   nimble_port_freertos_init(hostTask);
+  // The host only becomes usable once it has synced with the controller, and a
+  // session that fails at Stage::Radio says nothing about why. Wait briefly for
+  // the sync callback and say out loud whether it arrived: this is boot-time
+  // code, and a few hundred milliseconds here is cheaper than an unexplained
+  // radio-unavailable on the first lock request.
+  for (int attempt = 0; attempt < 60 && !hostUp(); ++attempt) {
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+  if (!hostUp()) {
+    // The host is only usable once it has synced with the controller. If it
+    // never does, the controller status separates a radio problem from a host
+    // problem, so report it instead of leaving "radio-unavailable" as the only
+    // evidence.
+    ESP_LOGE(TAG, "NimBLE host started but never synced with the controller after 3000 ms; "
+                  "bt_controller_status=%d ble_hs_synced=%d nimble_host_task=%s",
+             (int)esp_bt_controller_get_status(), ble_hs_synced(),
+             xTaskGetHandle("nimble_host") != nullptr ? "present" : "absent");
+  }
   xSemaphoreGive(guard);
   return true;
 }
