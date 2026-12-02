@@ -2819,6 +2819,8 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
     response.addNumber("verifiedAgeMs", snap.verifiedAgeMs);
   }
   response.addNumber("pollIntervalSec", snap.pollIntervalSec);
+  // Safety-relevant: says whether a lock-layer target state can move the bolt.
+  response.addBool("autoActuation", snap.autoActuation);
   response.addBool("persistentLink", snap.persistentLink);
   response.addString("cccdMode", eqiva::ble::cccdModeName(static_cast<eqiva::ble::CccdMode>(snap.cccdMode)));
   if (snap.followUpInMs != 0) {
@@ -2828,7 +2830,7 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
   }
 
   response.withObject("lastJob", [&](JsonBuilder &job) {
-    job.addNumber("trigger", snap.lastAction);
+    job.addNumber("trigger", snap.lastTrigger);
     job.addString("stage", eqiva::stageName(static_cast<eqiva::Stage>(snap.lastStage)));
     job.addString("error", eqiva::errorName(static_cast<eqiva::ErrorCode>(snap.lastError)));
     job.addNumber("lockStatus", snap.lastLockStatus);
@@ -2973,8 +2975,22 @@ esp_err_t WebServerManager::handleEqivaSettings(httpd_req_t *req) {
       return sendJsonError(req, "cccdMode must be \"write\" or \"skip\"");
     }
   }
+  const cJSON *autoActuation = cJSON_GetObjectItemCaseSensitive(body.get(), "autoActuation");
+  if (cJSON_IsBool(autoActuation)) {
+    // Safety switch, and deliberately awkward to turn on: it decides whether a
+    // target state arriving from the lock layer (boot notification, momentary
+    // re-lock timer, NFC option, HomeKit) may move the bolt without anyone
+    // asking. Off is the shipped default.
+    const bool enable = cJSON_IsTrue(autoActuation);
+    if (enable) {
+      ESP_LOGW(TAG, "Auto-actuation being ENABLED over HTTP: the board may now lock the door on its own");
+    }
+    instance->m_eqivaController->setAutoActuation(enable);
+    changed = true;
+  }
   if (!changed) {
-    return sendJsonError(req, "Nothing to change: expected pollIntervalSec, persistentLink or cccdMode");
+    return sendJsonError(req,
+                         "Nothing to change: expected pollIntervalSec, persistentLink, cccdMode or autoActuation");
   }
 
   httpd_resp_set_type(req, "application/json");
@@ -2983,6 +2999,7 @@ esp_err_t WebServerManager::handleEqivaSettings(httpd_req_t *req) {
       JsonBuilder::object()
           .addBool("success", true)
           .addNumber("pollIntervalSec", instance->m_eqivaController->pollInterval())
+          .addBool("autoActuation", instance->m_eqivaController->autoActuation())
           .addString("cccdMode", eqiva::ble::cccdModeName(static_cast<eqiva::ble::CccdMode>(after.cccdMode)))
           .toStringUnformatted();
   httpd_resp_send(req, rendered.c_str(), rendered.length());

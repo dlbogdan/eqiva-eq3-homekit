@@ -99,7 +99,30 @@ public:
     uint32_t version = kVersion;
     /** Period between unsolicited status reads; 0 means command-only. */
     uint16_t pollIntervalSec = 300;
-    uint8_t reserved[2] = {};
+    /**
+     * Whether a target-state change coming from the lock layer itself may move
+     * the bolt. Off by default, and it must stay off unless an owner asks.
+     *
+     * The inherited LockManager is full of auto-lock by another name: it starts
+     * with targetState=LOCKED and publishes a hardware action carrying that from
+     * begin() at every boot, its momentary-unlock timer re-locks after a
+     * timeout, and an NFC tap with lockAlwaysLock sets LOCKED. Our subscriber
+     * used to turn any of those into a reconcile, which commands the bolt
+     * whenever a fresh read disagrees. The board restarts on a flash, on opening
+     * the serial console and on a watchdog, so that behaviour locked an unlocked
+     * door about twenty seconds after every reset - indistinguishable from the
+     * lock's own auto-lock feature. Measured on 2026-12-02: a boot reconcile read
+     * `unlocked` and the following session in the same job ran the motor for
+     * 7.6 s and reported `locked`.
+     * With this off those paths only read and publish what the lock says. An
+     * explicit lock/unlock arriving over /eqiva/action is unaffected.
+     *
+     * This byte used to be reserved and was zero, so records written by the
+     * previous firmware load it as off; kVersion stays 1 so pollIntervalSec
+     * survives the upgrade.
+     */
+    uint8_t autoActuation = 0;
+    uint8_t reserved[1] = {};
   };
 
   static constexpr size_t kMaxLocks = 4;

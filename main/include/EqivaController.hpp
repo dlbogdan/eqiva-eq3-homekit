@@ -58,9 +58,12 @@ public:
     int cccdMode = 1;
     /** ms until the mid-motion follow-up read, 0 = none scheduled. */
     uint32_t followUpInMs = 0;
+    /** Whether lock-layer target-state broadcasts are allowed to move the bolt. */
+    bool autoActuation = false;
 
     /** Last job, for the bench log and the diagnostics endpoint. */
-    int lastAction = -1;
+    /** Trigger of the last job: 0 = reconcile, 1 = status read, 2 = pair. */
+    int lastTrigger = -1;
     int lastStage = 0;
     int lastError = 0;
     int lastLockStatus = -1;
@@ -97,6 +100,15 @@ public:
 
   // --- Enqueue points. Safe from any task, never block on the radio. ---
   bool enqueueStatus();
+  /**
+   * @brief Read the lock and move the bolt if it is not at @p targetState.
+   *
+   * Only for requests that came from a named actor - the bench endpoint or,
+   * later, HomeKit. The lock layer's own target-state broadcasts go through
+   * enqueueStatus() unless Settings::autoActuation has been turned on by an
+   * owner, because those broadcasts include the boot notification (which carries
+   * targetState=LOCKED) and the momentary re-lock timer.
+   */
   bool enqueueReconcile(uint8_t targetState);
   /**
    * @brief Queue a Key Card registration.
@@ -108,6 +120,18 @@ public:
   /** 0 disables polling: commands only. */
   void setPollInterval(uint16_t seconds);
   uint16_t pollInterval() const;
+
+  /**
+   * @brief Allow or forbid the lock layer's own target-state broadcasts to move
+   *        the bolt.
+   *
+   * Ships off. Those broadcasts include the boot notification, which carries
+   * targetState=LOCKED, and the momentary-unlock re-lock timer, so obeying them
+   * locks an unlocked door about twenty seconds after every board reset. While
+   * off, such a broadcast only refreshes the published state. Persisted in NVS.
+   */
+  void setAutoActuation(bool enabled);
+  bool autoActuation() const;
 
   /**
    * @brief Erase every stored lock record and credential from NVS.
@@ -180,6 +204,8 @@ private:
   std::atomic<int> m_requestedState{LockManager::UNKNOWN};
   std::atomic<bool> m_credentialSuspect{false};
   std::atomic<uint16_t> m_pollIntervalSec{0};
+  /** See EqivaStore::Settings::autoActuation. Ships false. */
+  std::atomic<bool> m_autoActuation{false};
   /** Uptime ms at which to read the lock again after a mid-motion observation, 0 = never. */
   std::atomic<uint32_t> m_followUpDueMs {0};
   /** Follow-ups already scheduled for the current motion, reset by a terminal read. */

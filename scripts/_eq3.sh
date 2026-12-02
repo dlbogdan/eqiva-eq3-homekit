@@ -137,6 +137,16 @@ eq3_post_json() {
 # lastJob.lockStatus is what the lock itself reported (0 unknown, 1 moving,
 # 2 unlocked, 3 locked, 4 opened, -1 nothing read). Those two enums differ, so
 # printing bare numbers invites a wrong reading of a pass as a failure.
+# Name the controller trigger for one-off messages.
+eq3_trigger_name() {
+  case ${1:-} in
+    0) echo reconcile ;;
+    1) echo status read ;;
+    2) echo pairing ;;
+    *) echo "unknown($1)" ;;
+  esac
+}
+
 eq3_summary() {
   jq -r '
     def hk: {"-1":"never","0":"unlocked","1":"locked","2":"jammed","3":"unknown",
@@ -152,6 +162,7 @@ eq3_summary() {
       "low=\(.memory.internalLowWater)", "stack=\(.memory.workerStackFreeBytes)",
       "ble=\(.lastJob.bleRssi // "-")dBm", "wifi=\(.lastJob.wifiRssi // "-")dBm",
       "notify=\(.lastJob.notifyFragments // 0)", "cccd=\(.cccdMode // "-")",
+      "auto=\(if .autoActuation then "ON" else "off" end)",
       (if .followUpInMs then "next=\(.followUpInMs)ms" else empty end)
     ] | join(" ")' <<<"$1"
 }

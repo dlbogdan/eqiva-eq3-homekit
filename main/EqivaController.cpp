@@ -65,6 +65,24 @@ bool writeEventLockState(uint8_t currentState, uint8_t targetState, uint8_t sour
   return AppEventLoop::publish(LOCK_EVENT, LOCK_UPDATE_STATE, payload.data(), payload.size()) == ESP_OK;
 }
 
+/** HomeSpan's lockStates enum as words, so a refusal to actuate can be named. */
+const char *homeLockStateName(uint8_t state) {
+  switch (state) {
+    case LockManager::UNLOCKED:
+      return "unlocked";
+    case LockManager::LOCKED:
+      return "locked";
+    case LockManager::JAMMED:
+      return "jammed";
+    case LockManager::UNLOCKING:
+      return "unlocking";
+    case LockManager::LOCKING:
+      return "locking";
+    default:
+      return "unknown";
+  }
+}
+
 }  // namespace
 
 EqivaController::EqivaController(EqivaStore &store) : m_store(store) {}
@@ -82,6 +100,10 @@ bool EqivaController::begin() {
   }
 
   m_pollIntervalSec.store(m_store.settings().pollIntervalSec);
+  m_autoActuation.store(m_store.settings().autoActuation != 0U);
+  ESP_LOGW(TAG, "Auto-actuation is %s: a target state from the lock layer only refreshes what we report, "
+                "the board does not move the bolt on its own",
+           m_autoActuation.load() ? "ENABLED" : "OFF");
 
   if (!eqiva::ble::Runner::startHost()) {
     // Registration and diagnostics stay useful without the radio, and the
@@ -89,9 +111,12 @@ bool EqivaController::begin() {
     ESP_LOGE(TAG, "NimBLE host did not start; lock sessions will report RadioUnavailable");
   }
 
-  // Every consumer of a target-state change ends up here, so the EQIVA path
-  // sees the same requests a GPIO board would. Reconcile semantics keep the boot
-  // notification (target already where it should be) from actuating anything.
+  // Every consumer of a target-state change ends up here. Reading is always
+  // safe, so a broadcast always buys a fresh read of the truth; moving the bolt
+  // on someone else's target state is what auto-actuation gates, because the
+  // broadcasts include the boot notification (targetState=LOCKED) and the
+  // momentary-unlock timer, and this board restarts on every flash, on every
+  // serial-console open and on any watchdog.
   m_hw_action_event = AppEventLoop::subscribe(HW_EVENT, HW_ACTION, [&](const uint8_t *data, size_t size) {
     if (data == nullptr || size == 0) {
       return;
@@ -103,6 +128,14 @@ bool EqivaController::begin() {
       ESP_LOGE(TAG, "Failed to deserialize hardware action: %s", ec.message().c_str());
       return;
     }
+    if (!m_autoActuation.load()) {
+      ESP_LOGW(TAG, "Lock layer asked for %s; auto-actuation is off, so this is a read, not a command",
+               homeLockStateName(s.targetState));
+      enqueueStatus();
+      return;
+    }
+    ESP_LOGI(TAG, "Lock layer asked for %s and auto-actuation is on: reconciling toward it",
+             homeLockStateName(s.targetState));
     enqueueReconcile(s.targetState);
   });
 
@@ -309,7 +342,7 @@ void EqivaController::applyResult(const Job &job, const eqiva::ble::Result &resu
   }
 
   xSemaphoreTake(m_snapMutex, portMAX_DELAY);
-  m_last.lastAction = static_cast<int>(job.trigger);
+  m_last.lastTrigger = static_cast<int>(job.trigger);
   m_last.lastStage = static_cast<int>(result.stage);
   m_last.lastError = static_cast<int>(result.error);
   m_last.timings = result.timings;
@@ -341,11 +374,18 @@ void EqivaController::applyResult(const Job &job, const eqiva::ble::Result &resu
   // without a terminal position counts too, because the motor may have started
   // after the link went away and only a read says so. Bounded, so a lock that
   // reports motion forever cannot drive constant sessions.
+  //
+  // A session that never reached the lock is deliberately excluded. It says
+  // nothing about the bolt, and retrying it every few seconds against a lock that
+  // is asleep, out of range or unpowered just spends the radio: measured, two
+  // such retries cost 17.6 s each of scanning back to back.
   const bool terminal = result.statusValid && (result.status.status == eqiva::LockStatus::Locked ||
                                                result.status.status == eqiva::LockStatus::Unlocked ||
                                                result.status.status == eqiva::LockStatus::Opened);
   const bool moving = result.statusValid && result.status.status == eqiva::LockStatus::Moving;
-  const bool needsFollowUp = moving || (job.trigger == Trigger::Reconcile && !terminal);
+  const bool neverReachedLock = result.stage == eqiva::Stage::Radio || result.stage == eqiva::Stage::Scan ||
+                                result.stage == eqiva::Stage::Connect || result.stage == eqiva::Stage::Local;
+  const bool needsFollowUp = !neverReachedLock && (moving || (job.trigger == Trigger::Reconcile && !terminal));
   if (needsFollowUp) {
     const unsigned tries = m_followUpTries.load();
     if (tries < kFollowUpMaxTries) {
@@ -420,6 +460,7 @@ EqivaController::Snapshot EqivaController::snapshot() const {
   copy.verifiedAgeMs = at == 0 ? UINT32_MAX : uptimeMs() - at;
   copy.credentialSuspect = m_credentialSuspect.load();
   copy.pollIntervalSec = m_pollIntervalSec.load();
+  copy.autoActuation = m_autoActuation.load();
   copy.persistentLink = m_runner.persistentConnection();
   copy.cccdMode = static_cast<int>(m_runner.cccdMode());
   const uint32_t followUpAt = m_followUpDueMs.load();
@@ -511,6 +552,24 @@ void EqivaController::setPollInterval(uint16_t seconds) {
 
 uint16_t EqivaController::pollInterval() const {
   return m_pollIntervalSec.load();
+}
+
+void EqivaController::setAutoActuation(bool enabled) {
+  m_autoActuation.store(enabled);
+  EqivaStore::Settings settings = m_store.settings();
+  settings.autoActuation = enabled ? 1U : 0U;
+  if (!m_store.saveSettings(settings)) {
+    ESP_LOGW(TAG, "Auto-actuation kept in RAM only; NVS write failed");
+  }
+  // Loud, because this is the switch that decides whether the board moves the
+  // bolt without anyone asking.
+  ESP_LOGE(TAG, "Auto-actuation %s", enabled ? "ENABLED: lock-layer target states will now command the bolt"
+                                             : "off: lock-layer target states are read-only");
+  refreshSnapshotRecord();
+}
+
+bool EqivaController::autoActuation() const {
+  return m_autoActuation.load();
 }
 
 bool EqivaController::forgetLocks() {

@@ -108,7 +108,11 @@ posted=$(eq3_post_json "$host" /eqiva/action "{\"action\":\"$action\"}") || {
 echo "queued: $(jq -r '.queued' <<<"$posted" 2>/dev/null || printf '%s' "$posted")"
 eq3_record "action=$action host=$host cccd=${cccd:-unchanged} queued=$(jq -r '.queued' <<<"$posted" 2>/dev/null || echo '?')"
 
-deadline=$((SECONDS + ${EQ3_TIMEOUT:-$([ "$action" = status ] && echo 30 || echo 90)}))
+# A status read can now legitimately take ~28 s: up to 15 s of scan passes when
+# the lock is not advertising, plus a 12 s observation window. Give it room, or
+# the bench reports TIMEOUT for a job that was still working.
+deadline=$((SECONDS + ${EQ3_TIMEOUT:-$([ "$action" = status ] && echo 45 || echo 90)}))
+want_trigger=$([ "$action" = status ] && echo 1 || echo 0)
 json=$before
 while [ $SECONDS -lt $deadline ]; do
   sleep 2
@@ -116,6 +120,17 @@ while [ $SECONDS -lt $deadline ]; do
   eq3_archive "$host" "$json"
   printf '%s\n' "$(eq3_summary "$json")"
   [ "$(jq -r '.counters.jobsRun' <<<"$json")" = "$runs" ] && continue
+
+  # A verdict must come from the job we asked for. The board runs jobs of its own
+  # (the boot read, the poll, a mid-motion follow-up), and a single actuation job
+  # reports twice - the read, then the command - so a PASS taken from whatever
+  # lastJob happens to be current can describe someone else's work. Trigger 0 is a
+  # reconcile, 1 a status read, 2 a pairing.
+  trigger=$(jq -r '.lastJob.trigger // -1' <<<"$json")
+  if [ "$trigger" != "$want_trigger" ]; then
+    echo "   (job in progress is a $(eq3_trigger_name "$trigger"), not ours; still waiting)"
+    continue
+  fi
 
   stage=$(jq -r '.lastJob.stage' <<<"$json")
   error=$(jq -r '.lastJob.error' <<<"$json")
