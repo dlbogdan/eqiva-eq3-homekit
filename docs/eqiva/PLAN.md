@@ -105,11 +105,25 @@ RSSI come out of `/eqiva/status` and the per-session log line.
 
 Measured so far, on the TinyS3 bench board with a real lock: Key Card
 registration succeeded and the credential was confirmed (user id 4, also visible
-in the vendor app). Not measured yet: status reads, lock/unlock, the credential
-surviving a reboot, and the session timings - all of which are now runnable
-against that credential with `act-eq3.sh`. Results go in `docs/eqiva/BENCH.md`,
-which already carries the run commands, the acceptance checks and the empty
-tables.
+in the vendor app); the credential authenticates again after an unplug and after
+an app-only re-flash; status reads match the bolt; and both lock and unlock
+completed with a terminal status reported. BENCH checks 1, 2, 3, 7, 10 and 11
+pass. Not measured yet: the physical-button and rejected-credential cases, the
+timing and 100-session memory tables, and the persistent-link comparison. Results
+go in `docs/eqiva/BENCH.md`, which already carries the run commands, the
+acceptance checks and the tables.
+
+Prerequisite discovered the hard way on 2026-12-02: `EqivaStore::Settings
+::autoActuation`, off by default, is what stops the lock layer's own
+target-state broadcasts - including the boot notification, which carries
+`targetState=LOCKED` - from commanding the bolt. Before it existed, every board
+restart with the bolt unlocked locked the door about twenty seconds later, which
+happened twice for real. It has to stay off, or be split, before HomeKit control
+is wired up: `LockManager` labels the source of every published action
+`INTERNAL`, so HomeKit and the boot notification are indistinguishable today.
+Carrying the real source through `setTargetState`, so HomeKit may actuate while
+boot and the momentary re-lock timer stay read-only, is a milestone 2 task, not
+later polish.
 
 Open follow-up created by the first registration: the lock closed its link right
 after the pairing answer, so `USER_NAME_SET` never got its `USER_INFO`, and the
