@@ -129,17 +129,26 @@ void EqivaController::workerThunk(void *arg) {
 void EqivaController::workerLoop() {
   uint32_t lastJobAtMs = 0;
   while (true) {
-    TickType_t timeout = portMAX_DELAY;
+    uint32_t waitMs = UINT32_MAX;
     const uint16_t interval = m_pollIntervalSec.load();
     if (interval != 0 && m_last.registered) {
       const uint32_t periodMs = static_cast<uint32_t>(interval) * 1000U;
       const uint32_t elapsed = uptimeMs() - lastJobAtMs;
-      timeout = pdMS_TO_TICKS(periodMs > elapsed ? periodMs - elapsed : 1);
+      waitMs = periodMs > elapsed ? periodMs - elapsed : 1;
     }
+    // A mid-motion follow-up outranks the poll tick: the point is to catch up
+    // with a bolt that is moving now, not to wait for the next scheduled read.
+    const uint32_t followUpAt = m_followUpDueMs.load();
+    if (followUpAt != 0) {
+      const uint32_t now = uptimeMs();
+      const uint32_t untilFollowUp = followUpAt > now ? followUpAt - now : 1;
+      waitMs = untilFollowUp < waitMs ? untilFollowUp : waitMs;
+    }
+    const TickType_t timeout = waitMs == UINT32_MAX ? portMAX_DELAY : pdMS_TO_TICKS(waitMs);
 
     Job job{};
     if (xQueueReceive(m_queue, &job, timeout) != pdTRUE) {
-      // Poll tick.
+      // Poll tick, or the follow-up read scheduled after a mid-motion observation.
       job.trigger = Trigger::Status;
       job.enqueuedAtMs = uptimeMs();
     }
@@ -325,6 +334,35 @@ void EqivaController::applyResult(const Job &job, const eqiva::ble::Result &resu
   } else if (result.ok()) {
     markCredentialSuspect(false);
   }
+
+  // A bolt that was still travelling when the session ended is the one case where
+  // the next read must not wait for the poll interval: the published state is
+  // transitional and the truth is a few seconds away. A command that ended
+  // without a terminal position counts too, because the motor may have started
+  // after the link went away and only a read says so. Bounded, so a lock that
+  // reports motion forever cannot drive constant sessions.
+  const bool terminal = result.statusValid && (result.status.status == eqiva::LockStatus::Locked ||
+                                               result.status.status == eqiva::LockStatus::Unlocked ||
+                                               result.status.status == eqiva::LockStatus::Opened);
+  const bool moving = result.statusValid && result.status.status == eqiva::LockStatus::Moving;
+  const bool needsFollowUp = moving || (job.trigger == Trigger::Reconcile && !terminal);
+  if (needsFollowUp) {
+    const unsigned tries = m_followUpTries.load();
+    if (tries < kFollowUpMaxTries) {
+      m_followUpTries.store(static_cast<uint8_t>(tries + 1));
+      m_followUpDueMs.store(uptimeMs() + kFollowUpDelayMs);
+      ESP_LOGI(TAG, "Lock position unresolved after %s; reading again in %" PRIu32 " ms (follow-up %u of %u)",
+               moving ? "a mid-motion read" : eqiva::errorName(result.error), kFollowUpDelayMs, tries + 1,
+               static_cast<unsigned>(kFollowUpMaxTries));
+    } else {
+      m_followUpDueMs.store(0);
+      ESP_LOGW(TAG, "Lock position still unresolved after %u follow-ups; reporting that instead of polling forever",
+               static_cast<unsigned>(kFollowUpMaxTries));
+    }
+  } else {
+    m_followUpTries.store(0);
+    m_followUpDueMs.store(0);
+  }
 }
 
 void EqivaController::publishVerified(const eqiva::StatusInfo &status) {
@@ -384,6 +422,11 @@ EqivaController::Snapshot EqivaController::snapshot() const {
   copy.pollIntervalSec = m_pollIntervalSec.load();
   copy.persistentLink = m_runner.persistentConnection();
   copy.cccdMode = static_cast<int>(m_runner.cccdMode());
+  const uint32_t followUpAt = m_followUpDueMs.load();
+  if (followUpAt != 0) {
+    const uint32_t now = uptimeMs();
+    copy.followUpInMs = followUpAt > now ? followUpAt - now : 1;
+  }
   // Sampled here rather than at job end: the bench needs heap and stack
   // headroom from `/eqiva/status` before any BLE session has run, and
   // `internalLowWater` is a since-boot minimum, so it already records the

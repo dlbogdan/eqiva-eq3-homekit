@@ -55,7 +55,9 @@ public:
     uint16_t pollIntervalSec = 0;
     bool persistentLink = false;
     /** eqiva::ble::CccdMode value: 0 = write the CCCD, 1 = leave it alone. */
-    int cccdMode = 0;
+    int cccdMode = 1;
+    /** ms until the mid-motion follow-up read, 0 = none scheduled. */
+    uint32_t followUpInMs = 0;
 
     /** Last job, for the bench log and the diagnostics endpoint. */
     int lastAction = -1;
@@ -154,6 +156,14 @@ private:
 
   static const char *TAG;
   static constexpr uint32_t kCommandExpiryMs = 15000;
+  /**
+   * After an observation that leaves the lock mid-motion, read again this often.
+   * Without it a command that ends while the bolt is still travelling leaves the
+   * published state transitional until the next poll, which is minutes away.
+   */
+  static constexpr uint32_t kFollowUpDelayMs = 5000;
+  /** Bound on those follow-ups, so a lock stuck moving cannot drive constant polling. */
+  static constexpr uint8_t kFollowUpMaxTries = 6;
   static constexpr UBaseType_t kWorkerPriority = 4;
   static constexpr uint32_t kWorkerStackWords = 4096;
 
@@ -170,6 +180,10 @@ private:
   std::atomic<int> m_requestedState{LockManager::UNKNOWN};
   std::atomic<bool> m_credentialSuspect{false};
   std::atomic<uint16_t> m_pollIntervalSec{0};
+  /** Uptime ms at which to read the lock again after a mid-motion observation, 0 = never. */
+  std::atomic<uint32_t> m_followUpDueMs {0};
+  /** Follow-ups already scheduled for the current motion, reset by a terminal read. */
+  std::atomic<uint8_t> m_followUpTries {0};
 
   Snapshot m_last{};
   uint32_t m_jobsRun = 0;

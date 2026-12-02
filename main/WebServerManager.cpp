@@ -2821,6 +2821,11 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
   response.addNumber("pollIntervalSec", snap.pollIntervalSec);
   response.addBool("persistentLink", snap.persistentLink);
   response.addString("cccdMode", eqiva::ble::cccdModeName(static_cast<eqiva::ble::CccdMode>(snap.cccdMode)));
+  if (snap.followUpInMs != 0) {
+    // The worker already decided it needs to look at the lock again; showing the
+    // countdown is what tells a bench run why a job appeared on its own.
+    response.addNumber("followUpInMs", snap.followUpInMs);
+  }
 
   response.withObject("lastJob", [&](JsonBuilder &job) {
     job.addNumber("trigger", snap.lastAction);

@@ -538,26 +538,6 @@ public:
     xSemaphoreGive(m_gattSem);
   }
 
-  /** Captures the value of a diagnostic read; see probeReadableNotify(). */
-  void onReadDone(uint16_t connHandle, const struct ble_gatt_error *error, struct ble_gatt_attr *attr) {
-    if (connHandle != m_connHandle) {
-      return;
-    }
-    if (error->status == 0 && attr != nullptr && attr->om != nullptr) {
-      const size_t len = OS_MBUF_PKTLEN(attr->om);
-      m_readLen = static_cast<uint16_t>(std::min<size_t>(len, sizeof(m_read)));
-      if (m_readLen > 0 && os_mbuf_copydata(attr->om, 0, static_cast<int>(m_readLen), m_read) != 0) {
-        m_readLen = 0;
-      }
-      if (len > sizeof(m_read)) {
-        ESP_LOGW(TAG, "read value of %u bytes truncated to %u", static_cast<unsigned>(len),
-                 static_cast<unsigned>(sizeof(m_read)));
-      }
-    }
-    m_gattStatus = error->status;
-    xSemaphoreGive(m_gattSem);
-  }
-
 private:
   struct Received {
     uint16_t connHandle = 0;
@@ -760,10 +740,11 @@ private:
     m_notificationsConfirmed = false;
 
     if (m_cccdMode == CccdMode::Skip) {
-      // Diagnostic: no ATT traffic of our own beyond service/characteristic
-      // discovery, so any notification that arrives was sent unprompted.
-      ESP_LOGW(TAG, "CCCD mode=skip: not touching handle 0x2902, checking whether the lock notifies anyway");
-      probeReadableNotify();
+      // Measured on a real lock: it answers with plain ATT Handle Notifications
+      // whether or not the CCCD was ever written, and writing it is the one ATT
+      // operation that makes it hang up (ATT_INSUFFICIENT_AUTHEN, then GAP reason
+      // 0x20e). So this stage does nothing by default, and `notify=N` on the
+      // session line is what proves the replies still arrived.
       return true;
     }
 
@@ -836,37 +817,6 @@ private:
     return true;
   }
 
-  /**
-   * @brief Diagnostic: ask whether the notify characteristic can be read.
-   *
-   * Its properties say read is allowed (0x1a = read | write | notify). If the
-   * lock refuses to enable notifications but answers this with the message it
-   * wants to send, polling that value becomes a fallback for the whole protocol;
-   * if it answers empty or refuses, that possibility is closed off with
-   * evidence instead of speculation. Nothing depends on the result.
-   */
-  void probeReadableNotify() {
-    if (!linkUp()) {
-      return;
-    }
-    resetGattWait();
-    m_readLen = 0;
-    if (ble_gattc_read(m_connHandle, m_notifyHandle, handleRead, this) != 0) {
-      ESP_LOGW(TAG, "read of the notify characteristic (handle %u) not started", static_cast<unsigned>(m_notifyHandle));
-      return;
-    }
-    if (!waitGatt(1000)) {
-      ESP_LOGW(TAG, "read of the notify characteristic unanswered after 1000 ms; link_up=%d", linkUp() ? 1 : 0);
-      return;
-    }
-    if (m_gattStatus != 0) {
-      ESP_LOGW(TAG, "lock refused reading the notify characteristic: %s", attErrName(m_gattStatus));
-      return;
-    }
-    ESP_LOGI(TAG, "notify characteristic read returned %u bytes: %s", static_cast<unsigned>(m_readLen),
-             hexDump(m_read, m_readLen).c_str());
-  }
-
   bool writeFragment(const std::vector<uint8_t> &fragment) {
     if (m_connHandle == BLE_HS_CONN_HANDLE_NONE) {
       return false;
@@ -915,6 +865,7 @@ private:
     const auto event = m_session->onMessage(framed.messageId, framed.data);
     ESP_LOGI(TAG, "<- %s (0x%02x) %u byte(s)%s", messageName(framed.messageId), framed.messageId,
              static_cast<unsigned>(framed.data.size()), msg::isSecure(framed.messageId) ? " secure" : "");
+    ESP_LOGD(TAG, "   payload %s", hexDump(framed.data.data(), framed.data.size()).c_str());
     if (event.kind == Session::Event::Kind::SecurityFailure) {
       ESP_LOGW(TAG, "security failure: %s", event.detail.c_str());
       result.error = event.detail.find("counter") != std::string::npos ? ErrorCode::SecurityReplay
@@ -1098,24 +1049,35 @@ private:
       }
     }
 
-    // The COMMAND only starts the motor. Reconcile until the lock reports a
-    // terminal position or the budget runs out. A link failure stays a link
-    // failure: it is never converted into a mechanical fault here.
+    // The COMMAND only starts the motor, and this lock is slow: measured on
+    // 2026-12-02 the bolt may not start moving for 5-15 s after the command, and
+    // the whole cycle then runs past the old 25 s action budget. A quiet window
+    // is therefore not a failure - the lock does not volunteer a status while it
+    // works - so each window is closed by asking again, and the budget is spent
+    // observing rather than abandoned at the first silence. A link failure still
+    // stays a link failure and is never converted into a mechanical fault.
     const int64_t start = nowUs();
+    const uint32_t observeMs = action == Action::Status ? budget.statusMs : budget.actionMs;
     while (true) {
       const uint32_t spent = elapsedMs(start);
-      const uint32_t remaining = budget.actionMs > spent ? budget.actionMs - spent : 0;
+      const uint32_t remaining = observeMs > spent ? observeMs - spent : 0;
       if (remaining == 0) {
+        ESP_LOGW(TAG, "no terminal position within %" PRIu32 " ms of acting", observeMs);
         result.error = ErrorCode::Timeout;
         return Stage::Command;
       }
 
       Session::Event event;
       if (!waitEvent(anyStatusOrChange, std::min(remaining, static_cast<uint32_t>(budget.messageMs)), &event, result)) {
-        if (result.error == ErrorCode::None) {
-          result.error = ErrorCode::Timeout;
+        if (result.error != ErrorCode::None) {
+          // The link went away or the protocol broke: that is the verdict, not a
+          // slow motor.
+          return Stage::Command;
         }
-        return Stage::Command;
+        if (!sendFragments(m_session->requestStatus(currentDeviceTime()), result, budget)) {
+          return Stage::Write;
+        }
+        continue;
       }
       if (event.kind == Session::Event::Kind::StatusChanged) {
         if (!sendFragments(m_session->requestStatus(currentDeviceTime()), result, budget)) {
@@ -1221,11 +1183,6 @@ private:
     static_cast<Impl *>(arg)->onWriteDone(connHandle, error);
     return 0;
   }
-  static int handleRead(uint16_t connHandle, const struct ble_gatt_error *error, struct ble_gatt_attr *attr,
-                        void *arg) {
-    static_cast<Impl *>(arg)->onReadDone(connHandle, error, attr);
-    return 0;
-  }
 
   SemaphoreHandle_t m_jobMutex = nullptr;
   SemaphoreHandle_t m_linkSem = nullptr;
@@ -1259,12 +1216,9 @@ private:
   ble_addr_t m_peer {};
 
   bool m_persistent = false;
-  CccdMode m_cccdMode = CccdMode::Write;
+  CccdMode m_cccdMode = CccdMode::Skip;
   /** Fragments received on the current job; reset by beginJob(). */
   uint16_t m_notifyFragments = 0;
-  /** Value captured by the diagnostic read of the notify characteristic. */
-  uint8_t m_read[64] {};
-  uint16_t m_readLen = 0;
   uint8_t m_ownAddrType = 0xFF;
 };
 

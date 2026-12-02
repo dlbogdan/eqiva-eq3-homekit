@@ -31,7 +31,14 @@ struct Budget {
   uint16_t initMs = 6000;
   uint16_t fragmentAckMs = 2000;
   uint16_t messageMs = 6000;
-  uint16_t actionMs = 25000;
+  /** How long to keep observing after a status request that only asks. */
+  uint16_t statusMs = 12000;
+  /**
+   * How long to keep observing after starting the motor. Measured on a real
+   * lock: the bolt may not begin moving for 5-15 s after COMMAND, so the whole
+   * cycle needs more than the 25 s an earlier build allowed.
+   */
+  uint16_t actionMs = 60000;
   uint16_t disconnectMs = 3000;
 };
 
