@@ -95,34 +95,40 @@ printed line. `pair-eq3.sh` reads the clipboard itself.
 
 ## 2a. Pairing from the phone alone, no laptop
 
-Measured with an iPhone on 2026-12-02. The short version: **the portal page is for
-Wi-Fi. Pair the lock in Safari.**
+Measured with an iPhone on 2026-12-02, and rebuilt the same day so the portal hands
+the phone over by itself, the way a hotel portal does.
 
 1. Bring the **board** to the lock - the board does the Bluetooth, roughly a metre
-   or two away. The phone just needs to be talking to the board.
-2. Join the board's access point (`HK_…`). iOS opens the portal page in its own
-   **Captive Network Assistant** window. Leave that window where it is: it is not a
-   browser.
-3. Open **Safari** yourself and go to `http://192.168.4.1/eqiva` - or whatever
-   address the board answered on. The board serves that path while the access point
-   is up, and had to start: until 2026-12-02 every GET that was not explicitly
-   listed answered `302 -> /captive-portal`, so the pairing page was unreachable
-   from the access point whether typed or linked.
-4. Hold the lock's button until it signals registration mode (step 3 below).
-5. Tap **Scan Key Card**. The phone's own camera sheet opens. Fill the frame with
+   or two away. The phone only has to be talking to the board.
+2. Join the board's access point (`HK_…`). iOS opens its own portal window.
+3. If the board has no network yet: enter the home Wi-Fi credentials and save. The
+   board associates **before** it answers, so the page then navigates itself to
+   `http://<board-ip>/eqiva` and carries on there - it restarts the board, waits
+   for the board to answer again, and gets out of the way, leaving the pairing
+   card. Nothing to type, nothing to find.
+4. The board closes its own access point about twelve seconds after joining your
+   network, so the phone moves over to the home Wi-Fi on its own.
+5. If the board is already on your network, skip to Safari and open
+   `http://<board-ip>/eqiva` (on the access point that address is served too, so
+   the door-only path works with no home network at all).
+6. Hold the lock's button until it signals registration mode (step 3 below).
+7. Tap **Scan Key Card**. The phone's own camera sheet opens. Fill the frame with
    the QR, shoot. The page decodes it on the phone and shows the address and serial
    it is about to register.
-6. Tap **Register** and wait about ten seconds. The lock beeps; the card then
+8. Tap **Register** and wait about ten seconds. The lock beeps; the card then
    reports the user id the lock assigned.
 
-Why step 3 says Safari: pressing **Scan Key Card** inside the assistant window
-**closed that window and the phone rejoined the home access point immediately**, so
-the photo never reached the page. Doing exactly the same thing in Safari, on the
-same access point, worked first time. The mechanism is not established - the
-assistant cannot host the system camera sheet, and iOS leaves a network with no
-internet on its own initiative - but the rule is the same either way, and the
-portal page does not offer pairing at all now. It points at the Safari address
-instead.
+Two rules that came from measuring rather than guessing:
+
+- **Never pair inside the iOS portal window.** Pressing **Scan Key Card** there
+  closed the window and the phone rejoined the home access point immediately, so
+  the photo never reached the page; the same control in Safari, on the same access
+  point, worked first time. The mechanism is not established - that window cannot
+  host the system camera sheet, and iOS leaves an internet-less network on its own
+  - and the rule holds either way, which is why the portal page does Wi-Fi only.
+- The setup access point is not simply disabled after setup. It is what gets you
+  back into a board whose network stopped working, so it returns whenever the
+  station is down, and Misc -> **Start AP** raises it deliberately.
 
 Notes from the way the code is written:
 
@@ -134,11 +140,9 @@ Notes from the way the code is written:
   second registration costs a slot in the lock, which is a limited resource.
 - Everything on the page is read from the board, so a reload during the camera
   handover loses nothing: the page picks up the registration in progress.
-- After Wi-Fi onboarding the board reboots, the access point disappears and the
-  phone goes back to the home network. The pairing address becomes
-  `http://<the-ip-the-portal-printed>/eqiva`. If the address does not answer, the
-  DHCP lease moved: read it from the router, or start the access point again
-  (Misc -> **Start AP**).
+- If the page reports the board is not answering at its address, the router handed
+  out a different lease. Read the address from the router's client list, or start
+  the access point again (Misc -> **Start AP**) and reconnect.
 - Not yet measured: a registration completed from the access point, and Bluetooth
   while the access point is up (BENCH check 12). Expect the session to be at least
   as slow as the 10.8 s measured over the home network, and say so in `BENCH.md`

@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <atomic>
 #include <memory>
 // Keep Arduino startup from releasing the controller memory used by EQIVA's IDF NimBLE host.
 #include "esp32-hal-alloc-ble-mem.h"
@@ -61,8 +62,15 @@ static void dhcp_set_captiveportal_url(void) {
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_netif_dhcps_start(netif));
 }
 
+/** How long the setup access point stays up after the station associates. */
+static constexpr int SETUP_AP_GRACE_MS = 12000;
+static std::atomic<bool> apShutdownScheduled{false};
+
 static void start_captive_portal(void)
 {
+    // The access point is back, so the shutdown that a previous association
+    // scheduled must be allowed to run again on the next one.
+    apShutdownScheduled.store(false);
     dhcp_set_captiveportal_url();
 
     dns_server_config_t dns_config = DNS_SERVER_CONFIG_SINGLE("*", "WIFI_AP_DEF");
@@ -70,12 +78,67 @@ static void start_captive_portal(void)
     ESP_LOGI("Main", "DNS server started for captive portal");
 }
 
+/**
+ * @brief Turn the setup access point off once the board is on the home network.
+ *
+ * The setup AP exists to put credentials on a board that has no network. Once the
+ * station has associated it is a liability: a broadcast network called HK_XXXX,
+ * and phones that sit on it instead of the home network - which is also how the
+ * board ends up answering on two addresses at once. HomeSpan's Wi-Fi callback
+ * fires with status 1 exactly when the station is up, so that is where the AP is
+ * dismissed.
+ *
+ * Not instantly. The browser that just submitted the form is still associated
+ * with the access point and is being handed the board's LAN address; cutting the
+ * AP mid-navigation is how you get a "cannot connect" page and a retry. So there
+ * is a grace period, and the AP is only actually shut down if the station
+ * connection held when the grace period ends - otherwise the access point is the
+ * only way back into the board and it stays.
+ */
+static void dismiss_setup_ap(void)
+{
+  wifi_mode_t mode = WIFI_MODE_NULL;
+  if (esp_wifi_get_mode(&mode) != ESP_OK || (mode != WIFI_MODE_AP && mode != WIFI_MODE_APSTA)) {
+    return;   // no access point to dismiss
+  }
+  if (apShutdownScheduled.exchange(true)) {
+    return;   // already waiting
+  }
+  ESP_LOGI("Main", "Station is up: closing the setup access point in %d s", SETUP_AP_GRACE_MS / 1000);
+  auto off = [](void *) {
+    vTaskDelay(pdMS_TO_TICKS(SETUP_AP_GRACE_MS));
+    if (WiFi.status() != WL_CONNECTED) {
+      // The station dropped. The access point is the only way back in, so keep it
+      // and allow a later successful connection to schedule this again.
+      apShutdownScheduled.store(false);
+      ESP_LOGI("Main", "Setup access point kept: the station connection did not hold");
+      vTaskDelete(nullptr);
+      return;
+    }
+    if (dns_server != NULL) {
+      stop_dns_server(dns_server);
+      dns_server = NULL;
+      ESP_LOGI("Main", "Captive-portal DNS server stopped");
+    }
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_STA);
+    ESP_LOGI("Main", "Setup access point is off; the board is reachable at %s",
+             WiFi.localIP().toString().c_str());
+    vTaskDelete(nullptr);
+  };
+  if (xTaskCreate(off, "ap_off", 3072, nullptr, 2, nullptr) != pdPASS) {
+    ESP_LOGW("Main", "Could not schedule the setup access point shutdown");
+    apShutdownScheduled.store(false);
+  }
+}
+
 std::function<void(int)> lambda = [](int status) {
   if (status == 1) {
     char identifier[18];
     sprintf(identifier, "%.2s%.2s%.2s%.2s%.2s%.2s", HAPClient::accessory.ID, HAPClient::accessory.ID + 3, HAPClient::accessory.ID + 6, HAPClient::accessory.ID + 9, HAPClient::accessory.ID + 12, HAPClient::accessory.ID + 15);
     mqttManager->begin(std::string(identifier));
-    webServerManager.begin(); 
+    webServerManager.begin();
+    dismiss_setup_ap();
   } else if (status == 0){
     pollHS = false;
     mqttManager->end();

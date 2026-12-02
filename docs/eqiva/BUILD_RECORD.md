@@ -994,6 +994,79 @@ SPA has still never been seen rendering - no browser is available to this agent 
 and the route-table change is C++, so it needs the app partition, not just the web
 one.
 
+## The portal hands the phone over — 2026-12-02, and the access point closes behind it
+
+The owner pointed out that every hotel portal redirects to a page once the network
+join succeeds, and asked for that instead of instructions on screen. Correct, and
+the code already had the opening:
+
+```c
+bool connected = connectWiFi(ssid, password, 15000);   // joins the home network
+std::string ipAddr = WiFi.localIP().toString();        // has the LAN address
+httpd_resp_send(req, response...);                     // still serving, AP still up
+```
+
+The board associates **before** it answers the form, and the setup access point is
+still up, so for a few seconds it is reachable on both networks and the browser can
+be handed across. Hotels can always do this because their portal never changes
+network; here the board is the thing that moves, which is why the first attempt at
+this design (print the address, tell the owner to open Safari) was the weak
+version.
+
+Three changes:
+
+- **Portal:** on success, `window.location.assign('http://<ip>/eqiva?joined=1')`.
+  The old behaviour - a background `rebootDevice()` one second later - is what made
+  the handoff impossible: it dropped the access point under the navigation.
+- **`JoinedBoard.svelte`** at the landing page does the reboot instead, then polls
+  `/eqiva/status` until the board answers and clears itself, leaving the pairing
+  card. The `?joined=1` marker is stripped immediately with
+  `history.replaceState`, so reloading that page cannot reboot the board again. It
+  has to reboot: the web server chose its route table for access-point mode at
+  start-up and only picks the full one at boot.
+- **`dismiss_setup_ap()`** in `main.cpp`, called from HomeSpan's Wi-Fi callback on
+  status 1: stop the captive DNS server, `WiFi.softAPdisconnect(true)`,
+  `WiFi.mode(WIFI_STA)`. Not instantly - a **12 s grace period**, because the
+  browser that just submitted the form is still associated with that access point
+  and is being handed the other address; cutting it mid-navigation produces a failed
+  load. And the shutdown is re-checked when the grace expires: if the station
+  dropped, the AP stays, because it is the only way back into the board.
+  `start_captive_portal()` re-arms the flag, so the next association closes it
+  again.
+
+**Why there is no "keep the AP on" setting yet.** `WebServerManager::begin()` picks
+the route table from `isApMode`, which is true for `WIFI_MODE_APSTA`: while the
+access point is up, the board serves the **captive** table - no HTTPS, none of the
+normal endpoints - even to clients on the home network. So a flag that kept the AP
+up would degrade the board's own web UI, which is worse than the problem it solves.
+The ordering if anyone wants it: make the route table depend on *station up* rather
+than *AP present*, then add `keepSetupAp`. Note that `misc_config_t` is stored as a
+**binary blob with no version field**, so appending a field risks resetting stored
+settings; Wi-Fi credentials are HomeSpan's own NVS keys and survive.
+
+**Build failure, recorded because the guard earned its keep.** The first
+flash attempt failed: the grace-period constant and its `std::atomic` flag ended up
+defined twice after a move edit.
+
+```
+main.cpp:98:22: error: redefinition of 'constexpr const int SETUP_AP_GRACE_MS'
+main.cpp:99:26: error: redefinition of 'std::atomic<bool> apShutdownScheduled'
+build failed, nothing flashed
+```
+
+Verified cold after the fix, both sides, without touching the board: the app image
+contains `Setup access point is off`, `Station is up: closing the setup access
+point` and `Captive-portal DNS server stopped`; the filesystem image, extracted and
+gunzipped, contains `joined=1` in the bundle. What is **not** verified is any of it
+running: the boot after flashing went straight to station, so there was no access
+point to close and the new path never executed. That needs a real portal session -
+BENCH check 17.
+
+Side note from the same boot log: the owner had set the reader to none, and it
+behaves - `NFC reader type: none (3)`, `NFC disabled: no reader, no reader pins, no
+polling task. HomeKit control only.`, and no PN532 errors. BENCH check 13 closed on
+the firmware side.
+
 ## Configuration as resolved for the bench target
 
 `sdkconfig.defaults` plus `sdkconfig.defaults.esp32s3` (both tracked) resolve to:

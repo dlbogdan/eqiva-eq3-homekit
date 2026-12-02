@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { route } from 'sv-router/generated';
-	import { saveCaptivePortalConfig, rebootDevice, scanWiFi } from '$lib/services/api';
+	import { saveCaptivePortalConfig, scanWiFi } from '$lib/services/api';
 	import type { CaptivePortalConfig, WiFiNetwork, EthConfig, NfcGpioPinsPreset } from '$lib/types/api';
 	import HardwareConfig from '$lib/components/HardwareConfig.svelte';
     import { diff } from '$lib/utils/objDiff';
@@ -206,10 +206,17 @@
 				acquiredIP = result.data.ip_addr;
 				saveMessage = result.message;
 				saved = true;
-				// Trigger reboot after short delay
-				setTimeout(async () => {
-					await rebootDevice();
-				}, 1000);
+				// Hand the browser to the board's address on the home network, the way a
+				// hotel portal does, and let the page that lands do the reboot. It has to
+				// be that way round: the board associated with the network before it
+				// answered, and its setup access point stays up for a short grace period
+				// after that, so this navigation has somewhere to land. Rebooting from
+				// here would drop the access point mid-navigation and the browser would
+				// show a failed load - which is what the old 1-second background
+				// rebootDevice() did.
+				if (acquiredIP && acquiredIP !== '0.0.0.0') {
+					setTimeout(() => window.location.assign(`http://${acquiredIP}/eqiva?joined=1`), 300);
+				}
 			} else {
 				error = result.error || 'Failed to save configuration';
 			}
@@ -238,17 +245,18 @@
 		</div>
 		<div class="alert alert-info mb-4">
 			<div>
-				<span class="font-bold">Next, pair the lock from Safari.</span>
+				<span class="font-bold">Taking you to the board…</span>
 				<div class="text-sm mt-1">
-					The board reboots now: its access point disappears and this phone goes back
-					to your home Wi-Fi. That is expected.
+					The board reboots shortly and its access point closes. If this page did
+					not move on its own, open <span class="font-semibold">Safari</span> and go to
+					<span class="font-mono select-all">http://{acquiredIP}/eqiva</span>.
 				</div>
-				<div class="text-sm mt-2">
-					Open <span class="font-semibold">Safari</span> and go to
-					<span class="font-mono select-all">http://{acquiredIP}/eqiva</span>
-					to register the Key Card. This window cannot hand a page to Safari, and it
-					cannot open the camera for a photo, which is why pairing is not offered here.
-				</div>
+				{#if !acquiredIP || acquiredIP === '0.0.0.0'}
+					<div class="text-sm mt-2">
+						No address was assigned, so there is nothing to redirect to. Check the
+						network name and password, then try again.
+					</div>
+				{/if}
 			</div>
 		</div>
 		{:else}
