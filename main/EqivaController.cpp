@@ -365,6 +365,7 @@ void EqivaController::refreshSnapshotRecord() {
   }
   m_last.pollIntervalSec = m_pollIntervalSec.load();
   m_last.persistentLink = m_runner.persistentConnection();
+  m_last.cccdMode = static_cast<int>(m_runner.cccdMode());
   m_last.verifiedState = m_verifiedState.load();
   const uint32_t at = m_verifiedAtMs.load();
   m_last.verifiedAgeMs = at == 0 ? UINT32_MAX : uptimeMs() - at;
@@ -382,6 +383,7 @@ EqivaController::Snapshot EqivaController::snapshot() const {
   copy.credentialSuspect = m_credentialSuspect.load();
   copy.pollIntervalSec = m_pollIntervalSec.load();
   copy.persistentLink = m_runner.persistentConnection();
+  copy.cccdMode = static_cast<int>(m_runner.cccdMode());
   // Sampled here rather than at job end: the bench needs heap and stack
   // headroom from `/eqiva/status` before any BLE session has run, and
   // `internalLowWater` is a since-boot minimum, so it already records the
@@ -487,5 +489,11 @@ bool EqivaController::forgetLocks() {
 
 void EqivaController::setPersistentConnection(bool persistent) {
   m_runner.setPersistentConnection(persistent);
+  refreshSnapshotRecord();
+}
+
+void EqivaController::setCccdMode(eqiva::ble::CccdMode mode) {
+  m_runner.setCccdMode(mode);
+  ESP_LOGI(TAG, "EQIVA CCCD mode set to %s", eqiva::ble::cccdModeName(mode));
   refreshSnapshotRecord();
 }

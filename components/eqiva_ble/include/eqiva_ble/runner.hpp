@@ -47,6 +47,8 @@ struct Timings {
   uint32_t actionMs = 0;
   uint32_t closeMs = 0;
   uint32_t totalMs = 0;
+  /** Characteristic-value fragments received during this session. */
+  uint16_t notifyFragments = 0;
   /** BLE RSSI of the lock during the session. */
   int16_t rssi = kRssiUnknown;
   /** Wi-Fi RSSI at job start, reported alongside BLE to correlate coex effects. */
@@ -62,6 +64,26 @@ enum class Action : uint8_t {
 };
 
 const char *actionName(Action action);
+
+/**
+ * @brief How a session enables characteristic notifications.
+ *
+ * Diagnostic switch, because the lock's answer to a CCCD write was measured and
+ * is not what a normal peripheral does: a GATT Write Request to the client
+ * config descriptor of the notify characteristic is answered
+ * ATT_INSUFFICIENT_AUTHEN, and the link is then dropped with HCI reason 0x0e
+ * (connection rejected for security reasons). Whether the lock notifies without
+ * that write, or only after some other step, decides how the central must
+ * behave, so both variants have to be runnable against the same build.
+ */
+enum class CccdMode : uint8_t {
+  /** Write 0x0001 to the CCCD; if refused, continue anyway. Default. */
+  Write,
+  /** Never touch the CCCD; see whether the lock notifies regardless. */
+  Skip,
+};
+
+const char *cccdModeName(CccdMode mode);
 
 /**
  * @brief Outcome of one lock session.
@@ -130,6 +152,10 @@ public:
   /** Diagnostic mode: keep the link between jobs to measure the difference. */
   void setPersistentConnection(bool persistent);
   bool persistentConnection() const;
+
+  /** Diagnostic mode: whether a session writes the notify characteristic's CCCD. */
+  void setCccdMode(CccdMode mode);
+  CccdMode cccdMode() const;
 
   /** True when a link and its subscription are still usable. */
   bool linkUp() const;

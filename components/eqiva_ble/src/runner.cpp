@@ -126,6 +126,74 @@ const char *hsErrName(int rc) {
   }
 }
 
+/**
+ * @brief Short label for an ATT/GATT status, as the GATT client reports it.
+ *
+ * The lock answers GATT operations with 0x100 plus the ATT error code, and the
+ * distinction matters a lot here: 0x105 (insufficient authentication) means the
+ * attribute is protected, while 0x103 (write not permitted) means it simply
+ * does not accept a write. Named, so the bench log can be searched.
+ */
+const char *attErrName(int status) {
+  // GATT completion callbacks report ATT errors as 0x100 + code, while discovery
+  // terminators report the bare ATT code, so normalise before naming.
+  const int code = status >= 0x100 ? status - 0x100 : status;
+  switch (code) {
+    case 0:
+      return "ok";
+    case 0x01:
+      return "ATT_INVALID_HANDLE";
+    case 0x02:
+      return "ATT_READ_NOT_PERMITTED";
+    case 0x03:
+      return "ATT_WRITE_NOT_PERMITTED";
+    case 0x04:
+      return "ATT_INVALID_PDU";
+    case 0x05:
+      return "ATT_INSUFFICIENT_AUTHEN";
+    case 0x06:
+      return "ATT_REQ_NOT_SUPPORTED";
+    case 0x07:
+      return "ATT_INVALID_OFFSET";
+    case 0x08:
+      return "ATT_INSUFFICIENT_AUTHOR";
+    case 0x09:
+      return "ATT_PREPARE_QUEUE_FULL";
+    case 0x0a:
+      return "ATT_ATTR_NOT_FOUND";
+    case 0x0b:
+      return "ATT_ATTR_NOT_LONG";
+    case 0x0c:
+      return "ATT_INSUFFICIENT_KEY_SIZE";
+    case 0x0d:
+      return "ATT_INVALID_ATTR_VALUE_LEN";
+    case 0x0e:
+      return "ATT_UNLIKELY";
+    case 0x0f:
+      return "ATT_INSUFFICIENT_ENC";
+    case 0x10:
+      return "ATT_UNSUPPORTED_GROUP";
+    case 0x11:
+      return "ATT_INSUFFICIENT_RES";
+    default:
+      return "ATT_unknown";
+  }
+}
+
+std::string hexDump(const uint8_t *data, size_t len) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(len * 3);
+  for (size_t i = 0; i < len; ++i) {
+    if (i != 0) {
+      out.push_back(' ');
+    }
+    out.push_back(kHex[data[i] >> 4]);
+    out.push_back(kHex[data[i] & 0x0FU]);
+  }
+  return out;
+}
+
 bool isTerminal(LockStatus status) {
   return status == LockStatus::Unlocked || status == LockStatus::Locked || status == LockStatus::Opened;
 }
@@ -144,6 +212,52 @@ const char *actionName(Action action) {
       return "pair";
     default:
       return "unknown";
+  }
+}
+
+const char *cccdModeName(CccdMode mode) {
+  switch (mode) {
+    case CccdMode::Skip:
+      return "skip";
+    case CccdMode::Write:
+    default:
+      return "write";
+  }
+}
+
+/**
+ * @brief Short label for an HCI/GAP disconnect reason.
+ *
+ * The reason is what distinguishes "the lock hung up because of what we just
+ * wrote" from "the link timed out", and the interesting ones here are host-level
+ * codes (0x200 + HCI error), not the plain 0x13 a peer normally sends.
+ */
+const char *disconnectReasonName(int reason) {
+  switch (reason) {
+    case 0x0013:  // BLE_ERR_REM_USER_CONN_TERM
+      return "remote terminated";
+    case 0x0014:  // BLE_ERR_RD_CONN_TERM_RESRCS
+      return "remote terminated, resources";
+    case 0x0015:  // BLE_ERR_RD_CONN_TERM_PWROFF
+      return "remote terminated, power off";
+    case 0x0016:  // BLE_ERR_CONN_TERM_LOCAL
+      return "local terminated";
+    case 0x0008:  // BLE_ERR_CONN_SPVN_TMO
+      return "supervision timeout";
+    case 0x0200:  // BLE_HS_HCI_ERR(BLE_ERR_SUCCESS)
+      return "unspecified";
+    case 0x020a:  // BLE_ERR_CONN_LIMIT
+      return "connection limit";
+    case 0x020c:  // BLE_ERR_CMD_DISALLOWED
+      return "command disallowed";
+    case 0x020d:  // BLE_ERR_CONN_REJ_RESOURCES
+      return "rejected, resources";
+    case 0x020e:  // BLE_ERR_CONN_REJ_SECURITY
+      return "rejected for security reasons";
+    case 0x0216:  // BLE_ERR_CONN_TERM_LOCAL
+      return "terminated locally";
+    default:
+      return "other reason";
   }
 }
 
@@ -237,6 +351,7 @@ public:
 
     result.timings.closeMs = teardown(budget);
     result.timings.totalMs = elapsedMs(jobStart);
+    result.timings.notifyFragments = m_notifyFragments;
 
     if (failure != Stage::None) {
       result.stage = failure;
@@ -245,12 +360,14 @@ public:
       result.error = ErrorCode::None;
     }
 
-    ESP_LOGI(TAG, "%s %s -> %s/%s total=%" PRIu32 "ms scan=%" PRIu32 "ms connect=%" PRIu32 "ms discover=%" PRIu32
-                 "ms sub=%" PRIu32 "ms init=%" PRIu32 "ms action=%" PRIu32 "ms rssi=%d",
+    ESP_LOGI(TAG,
+             "%s %s -> %s/%s total=%" PRIu32 "ms scan=%" PRIu32 "ms connect=%" PRIu32 "ms discover=%" PRIu32
+             "ms sub=%" PRIu32 "ms init=%" PRIu32 "ms action=%" PRIu32 "ms rssi=%d notify=%u cccd=%s",
              actionName(action), formatAddress(address.bytes).c_str(), stageName(result.stage), errorName(result.error),
              result.timings.totalMs, result.timings.scanMs, result.timings.connectMs, result.timings.discoverMs,
              result.timings.subscribeMs, result.timings.initMs, result.timings.actionMs,
-             static_cast<int>(result.timings.rssi));
+             static_cast<int>(result.timings.rssi), static_cast<unsigned>(result.timings.notifyFragments),
+             cccdModeName(m_cccdMode));
 
     xSemaphoreGive(m_jobMutex);
     return result;
@@ -265,6 +382,14 @@ public:
 
   bool persistent() const {
     return m_persistent;
+  }
+
+  void setCccdMode(CccdMode mode) {
+    m_cccdMode = mode;
+  }
+
+  CccdMode cccdMode() const {
+    return m_cccdMode;
   }
 
   bool linkUp() const {
@@ -307,9 +432,11 @@ public:
         if (event->disconnect.conn.conn_handle == m_connHandle) {
           m_disconnectSeen = true;
           // One line per session is cheap and it is the only place the lock's
-          // own reason for hanging up is visible: "the lock terminated the link"
-          // and "we timed out waiting" look identical in the stage/error pair.
-          ESP_LOGI(TAG, "link closed, reason=%u (0x%02x)", event->disconnect.reason, event->disconnect.reason);
+          // own reason for hanging up is visible: "the lock terminated the link
+          // because of what we just wrote" and "we timed out waiting" look
+          // identical in the stage/error pair.
+          ESP_LOGI(TAG, "link closed, reason=%u (0x%03x %s)", event->disconnect.reason, event->disconnect.reason,
+                   disconnectReasonName(event->disconnect.reason));
           xSemaphoreGive(m_linkSem);
         }
         break;
@@ -376,6 +503,26 @@ public:
     xSemaphoreGive(m_gattSem);
   }
 
+  /** Captures the value of a diagnostic read; see probeReadableNotify(). */
+  void onReadDone(uint16_t connHandle, const struct ble_gatt_error *error, struct ble_gatt_attr *attr) {
+    if (connHandle != m_connHandle) {
+      return;
+    }
+    if (error->status == 0 && attr != nullptr && attr->om != nullptr) {
+      const size_t len = OS_MBUF_PKTLEN(attr->om);
+      m_readLen = static_cast<uint16_t>(std::min<size_t>(len, sizeof(m_read)));
+      if (m_readLen > 0 && os_mbuf_copydata(attr->om, 0, static_cast<int>(m_readLen), m_read) != 0) {
+        m_readLen = 0;
+      }
+      if (len > sizeof(m_read)) {
+        ESP_LOGW(TAG, "read value of %u bytes truncated to %u", static_cast<unsigned>(len),
+                 static_cast<unsigned>(sizeof(m_read)));
+      }
+    }
+    m_gattStatus = error->status;
+    xSemaphoreGive(m_gattSem);
+  }
+
 private:
   struct Received {
     uint16_t connHandle = 0;
@@ -389,6 +536,7 @@ private:
     ++m_generation;
     m_events.clear();
     m_acks = 0;
+    m_notifyFragments = 0;
     m_disconnectSeen = false;
     m_connectStatus = 0;
     drainQueue();
@@ -427,6 +575,11 @@ private:
     if (len > kMaxFragment) {
       ESP_LOGW(TAG, "notification of %u bytes exceeds a fragment", len);
     }
+    // Counted per session and logged as it arrives: whether any notification
+    // comes at all, and how many, is the question the CCCD experiment answers.
+    ++m_notifyFragments;
+    ESP_LOGI(TAG, "notify +%u bytes, status=0x%02x, total=%u", static_cast<unsigned>(item.len), item.data[0],
+             static_cast<unsigned>(m_notifyFragments));
     // NimBLE frees the mbuf after the callback returns; only the copy is ours.
     // This runs on the NimBLE host task, not an ISR.
     if (xQueueSend(m_rx, &item, 0) != pdTRUE) {
@@ -546,9 +699,38 @@ private:
     return true;
   }
 
+  /**
+   * @brief Enable notifications, without treating a refused CCCD as fatal.
+   *
+   * Measured on a real lock (2026-12-02): the notify characteristic
+   * (val 1057, props 0x1a) does have a CCCD, 0x2902 at handle 1072, and a GATT
+   * Write Request to it is answered ATT_INSUFFICIENT_AUTHEN; the lock then
+   * closes the link with its own reason 0x20e. Two facts make that survivable:
+   * - The ESP-IDF NimBLE host delivers an incoming ATT Handle Notification to
+   *   the application without any prior local registration, and without
+   *   encryption while BLE_SM_LVL is 0 (ble_att_svr.c:ble_att_svr_rx_notify ->
+   *   ble_gap_notify_rx_event). ble_gattc_register_for_notification() is only a
+   *   convenience that discovers descriptors and writes the CCCD for you.
+   * - The working ESPHome reference calls esp_ble_gattc_register_for_notify()
+   *   and starts the session immediately without waiting for or examining the
+   *   result (eqiva_key_ble.cpp, ESP_GATTC_SEARCH_CMPL_EVT); it never even logs
+   *   that callback, because its handler labels the case SEARCH_RES_EVT.
+   * So a refusal is logged and survived, and the session stage decides the real
+   * question - whether the lock notifies anyway. If it does not, that shows up
+   * as session-init/timeout with notify=unconfirmed, not as a swallowed CCCD.
+   */
   bool subscribe(const Budget &budget) {
     m_subscribeError = ErrorCode::None;
     m_cccdHandle = 0;
+    m_notificationsConfirmed = false;
+
+    if (m_cccdMode == CccdMode::Skip) {
+      // Diagnostic: no ATT traffic of our own beyond service/characteristic
+      // discovery, so any notification that arrives was sent unprompted.
+      ESP_LOGW(TAG, "CCCD mode=skip: not touching handle 0x2902, checking whether the lock notifies anyway");
+      probeReadableNotify();
+      return true;
+    }
 
     resetGattWait();
     const int dscRc = ble_gattc_disc_all_dscs(m_connHandle, m_notifyHandle, m_service.end_handle, handleDsc, this);
@@ -566,46 +748,88 @@ private:
       return false;
     }
     if (m_gattStatus != 0) {
-      ESP_LOGW(TAG, "descriptor discovery ended with GATT status %d; assuming no CCCD", m_gattStatus);
+      // Discovery ends with ATT_ATTR_NOT_FOUND on some stacks even when the
+      // descriptors were delivered; the dump above is the evidence, not this.
+      ESP_LOGD(TAG, "descriptor discovery terminated with %s", attErrName(m_gattStatus));
     }
-
-    if (m_cccdHandle != 0) {
-      const uint8_t notifyOn[2] = {0x01, 0x00};
-      resetGattWait();
-      const int rc = ble_gattc_write_flat(m_connHandle, m_cccdHandle, notifyOn, sizeof(notifyOn), handleWrite, this);
-      if (rc != 0) {
-        ESP_LOGW(TAG, "CCCD write at handle %u not started: rc=%s link_up=%d", static_cast<unsigned>(m_cccdHandle),
-                 hsErrName(rc), linkUp() ? 1 : 0);
-        m_subscribeError = ErrorCode::SubscribeFailed;
-        return false;
-      }
-      if (!waitGatt(budget.subscribeMs)) {
-        ESP_LOGW(TAG, "CCCD write at handle %u unanswered after %" PRIu16 " ms; link_up=%d",
-                 static_cast<unsigned>(m_cccdHandle), budget.subscribeMs, linkUp() ? 1 : 0);
-        m_subscribeError = ErrorCode::Timeout;
-        return false;
-      }
-      if (m_gattStatus != 0) {
-        ESP_LOGW(TAG, "lock refused the CCCD write at handle %u: GATT status %d", static_cast<unsigned>(m_cccdHandle),
-                 m_gattStatus);
-        m_subscribeError = ErrorCode::SubscribeFailed;
-        return false;
-      }
-      ESP_LOGI(TAG, "notifications enabled through CCCD handle %u", static_cast<unsigned>(m_cccdHandle));
+    if (m_cccdHandle == 0) {
+      ESP_LOGW(TAG, "no CCCD below the notify characteristic (val=%u service=%u..%u); the lock probably "
+                    "notifies without one",
+               static_cast<unsigned>(m_notifyHandle), static_cast<unsigned>(m_service.start_handle),
+               static_cast<unsigned>(m_service.end_handle));
       return true;
     }
 
-    // No client-config descriptor found: let NimBLE locate one itself so an
-    // unusual descriptor layout still produces a measurable outcome.
-    ESP_LOGW(TAG, "no CCCD below the notify characteristic (val=%u service=%u..%u); asking NimBLE to find one",
-             static_cast<unsigned>(m_notifyHandle), static_cast<unsigned>(m_service.start_handle),
-             static_cast<unsigned>(m_service.end_handle));
-    if (ble_gattc_register_for_notification(m_connHandle, m_notifyHandle) != 0) {
-      ESP_LOGW(TAG, "NimBLE could not register for notification either; link_up=%d", linkUp() ? 1 : 0);
+    const uint8_t notifyOn[2] = {0x01, 0x00};
+    resetGattWait();
+    const int rc = ble_gattc_write_flat(m_connHandle, m_cccdHandle, notifyOn, sizeof(notifyOn), handleWrite, this);
+    if (rc == 0) {
+      if (waitGatt(budget.subscribeMs)) {
+        if (m_gattStatus == 0) {
+          m_notificationsConfirmed = true;
+          ESP_LOGI(TAG, "notifications enabled through CCCD handle %u", static_cast<unsigned>(m_cccdHandle));
+          return true;
+        }
+        ESP_LOGW(TAG, "lock refused the CCCD write at handle %u: %s", static_cast<unsigned>(m_cccdHandle),
+                 attErrName(m_gattStatus));
+      } else {
+        ESP_LOGW(TAG, "CCCD write at handle %u unanswered after %" PRIu16 " ms; link_up=%d",
+                 static_cast<unsigned>(m_cccdHandle), budget.subscribeMs, linkUp() ? 1 : 0);
+      }
+    } else {
+      ESP_LOGW(TAG, "CCCD write at handle %u not started: rc=%s link_up=%d", static_cast<unsigned>(m_cccdHandle),
+               hsErrName(rc), linkUp() ? 1 : 0);
+    }
+
+    // A lock that refuses the CCCD often hangs up right afterwards. Give that
+    // frame a moment to arrive, so "the lock dropped the link over this" and
+    // "the lock let us go but will not notify" stay two different verdicts.
+    vTaskDelay(pdMS_TO_TICKS(150));
+    if (!linkUp()) {
+      ESP_LOGW(TAG, "lock dropped the link right after the CCCD attempt (handle %u)",
+               static_cast<unsigned>(m_cccdHandle));
       m_subscribeError = ErrorCode::SubscribeFailed;
       return false;
     }
+
+    // The reference's shape: try a notification enable nobody waits for, then go
+    // straight into the session.
+    const int nrc = ble_gattc_write_no_rsp_flat(m_connHandle, m_cccdHandle, notifyOn, sizeof(notifyOn));
+    ESP_LOGW(TAG, "notifications unconfirmed (write command rc=%s); continuing into the session, which proves "
+                  "whether the lock notifies anyway",
+             hsErrName(nrc));
     return true;
+  }
+
+  /**
+   * @brief Diagnostic: ask whether the notify characteristic can be read.
+   *
+   * Its properties say read is allowed (0x1a = read | write | notify). If the
+   * lock refuses to enable notifications but answers this with the message it
+   * wants to send, polling that value becomes a fallback for the whole protocol;
+   * if it answers empty or refuses, that possibility is closed off with
+   * evidence instead of speculation. Nothing depends on the result.
+   */
+  void probeReadableNotify() {
+    if (!linkUp()) {
+      return;
+    }
+    resetGattWait();
+    m_readLen = 0;
+    if (ble_gattc_read(m_connHandle, m_notifyHandle, handleRead, this) != 0) {
+      ESP_LOGW(TAG, "read of the notify characteristic (handle %u) not started", static_cast<unsigned>(m_notifyHandle));
+      return;
+    }
+    if (!waitGatt(1000)) {
+      ESP_LOGW(TAG, "read of the notify characteristic unanswered after 1000 ms; link_up=%d", linkUp() ? 1 : 0);
+      return;
+    }
+    if (m_gattStatus != 0) {
+      ESP_LOGW(TAG, "lock refused reading the notify characteristic: %s", attErrName(m_gattStatus));
+      return;
+    }
+    ESP_LOGI(TAG, "notify characteristic read returned %u bytes: %s", static_cast<unsigned>(m_readLen),
+             hexDump(m_read, m_readLen).c_str());
   }
 
   bool writeFragment(const std::vector<uint8_t> &fragment) {
@@ -945,6 +1169,11 @@ private:
     static_cast<Impl *>(arg)->onWriteDone(connHandle, error);
     return 0;
   }
+  static int handleRead(uint16_t connHandle, const struct ble_gatt_error *error, struct ble_gatt_attr *attr,
+                        void *arg) {
+    static_cast<Impl *>(arg)->onReadDone(connHandle, error, attr);
+    return 0;
+  }
 
   SemaphoreHandle_t m_jobMutex = nullptr;
   SemaphoreHandle_t m_linkSem = nullptr;
@@ -969,6 +1198,8 @@ private:
   int m_gattStatus = 0;
   ErrorCode m_discoverError = ErrorCode::None;
   ErrorCode m_subscribeError = ErrorCode::None;
+  /** True only when the lock accepted the CCCD write; see subscribe(). */
+  bool m_notificationsConfirmed = false;
 
   bool m_scanning = false;
   bool m_scanMatched = false;
@@ -976,6 +1207,12 @@ private:
   ble_addr_t m_peer {};
 
   bool m_persistent = false;
+  CccdMode m_cccdMode = CccdMode::Write;
+  /** Fragments received on the current job; reset by beginJob(). */
+  uint16_t m_notifyFragments = 0;
+  /** Value captured by the diagnostic read of the notify characteristic. */
+  uint8_t m_read[64] {};
+  uint16_t m_readLen = 0;
   uint8_t m_ownAddrType = 0xFF;
 };
 
@@ -1073,6 +1310,14 @@ void Runner::setPersistentConnection(bool persistent) {
 
 bool Runner::persistentConnection() const {
   return m_impl->persistent();
+}
+
+void Runner::setCccdMode(CccdMode mode) {
+  m_impl->setCccdMode(mode);
+}
+
+CccdMode Runner::cccdMode() const {
+  return m_impl->cccdMode();
 }
 
 bool Runner::linkUp() const {

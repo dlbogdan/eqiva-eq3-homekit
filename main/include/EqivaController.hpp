@@ -54,6 +54,8 @@ public:
 
     uint16_t pollIntervalSec = 0;
     bool persistentLink = false;
+    /** eqiva::ble::CccdMode value: 0 = write the CCCD, 1 = leave it alone. */
+    int cccdMode = 0;
 
     /** Last job, for the bench log and the diagnostics endpoint. */
     int lastAction = -1;
@@ -116,6 +118,9 @@ public:
 
   /** Diagnostic mode for the milestone-1 comparison runs. */
   void setPersistentConnection(bool persistent);
+
+  /** Diagnostic mode: whether a session writes the notify CCCD (see eqiva::ble). */
+  void setCccdMode(eqiva::ble::CccdMode mode);
 
   Snapshot snapshot() const;
 

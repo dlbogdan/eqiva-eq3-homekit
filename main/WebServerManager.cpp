@@ -2820,6 +2820,7 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
   }
   response.addNumber("pollIntervalSec", snap.pollIntervalSec);
   response.addBool("persistentLink", snap.persistentLink);
+  response.addString("cccdMode", eqiva::ble::cccdModeName(static_cast<eqiva::ble::CccdMode>(snap.cccdMode)));
 
   response.withObject("lastJob", [&](JsonBuilder &job) {
     job.addNumber("trigger", snap.lastAction);
@@ -2836,6 +2837,7 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
       ms.addNumber("action", snap.timings.actionMs);
       ms.addNumber("close", snap.timings.closeMs);
     });
+    job.addNumber("notifyFragments", snap.timings.notifyFragments);
     if (snap.timings.rssi != eqiva::ble::Timings::kRssiUnknown) {
       job.addNumber("bleRssi", snap.timings.rssi);
     }
@@ -2951,13 +2953,33 @@ esp_err_t WebServerManager::handleEqivaSettings(httpd_req_t *req) {
     instance->m_eqivaController->setPersistentConnection(cJSON_IsTrue(persistent));
     changed = true;
   }
+  const cJSON *cccd = cJSON_GetObjectItemCaseSensitive(body.get(), "cccdMode");
+  if (cJSON_IsString(cccd)) {
+    // Diagnostic-only switch: "write" enables notifications the normal way,
+    // "skip" leaves the client config descriptor alone. See eqiva::ble.
+    const std::string_view mode = cccd->valuestring;
+    if (mode == "write") {
+      instance->m_eqivaController->setCccdMode(eqiva::ble::CccdMode::Write);
+      changed = true;
+    } else if (mode == "skip") {
+      instance->m_eqivaController->setCccdMode(eqiva::ble::CccdMode::Skip);
+      changed = true;
+    } else {
+      return sendJsonError(req, "cccdMode must be \"write\" or \"skip\"");
+    }
+  }
   if (!changed) {
-    return sendJsonError(req, "Nothing to change: expected pollIntervalSec or persistentLink");
+    return sendJsonError(req, "Nothing to change: expected pollIntervalSec, persistentLink or cccdMode");
   }
 
   httpd_resp_set_type(req, "application/json");
+  const EqivaController::Snapshot after = instance->m_eqivaController->snapshot();
   const std::string rendered =
-      JsonBuilder::object().addBool("success", true).addNumber("pollIntervalSec", instance->m_eqivaController->pollInterval()).toStringUnformatted();
+      JsonBuilder::object()
+          .addBool("success", true)
+          .addNumber("pollIntervalSec", instance->m_eqivaController->pollInterval())
+          .addString("cccdMode", eqiva::ble::cccdModeName(static_cast<eqiva::ble::CccdMode>(after.cccdMode)))
+          .toStringUnformatted();
   httpd_resp_send(req, rendered.c_str(), rendered.length());
   return ESP_OK;
 }
