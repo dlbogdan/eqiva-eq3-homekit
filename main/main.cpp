@@ -228,6 +228,41 @@ static void ap_state_watchdog(void *)
 }
 
 /**
+ * @brief Is a handoff waiting for the phone to arrive at the home-network address?
+ *
+ * Set when the handoff page is sent, cleared by the first request that reaches the
+ * board over its station interface (WebServerManager.cpp, closeSetupApIfReachedOnLan).
+ * ap_off_task watches it after closing the access point and re-raises that access
+ * point if it is still set after HANDOFF_ARRIVAL_WAIT_MS.
+ */
+static std::atomic<bool> handoffAwaited{false};
+
+// Guards against two access-point bring-ups running at once. Declared here because
+// ap_off_task clears it before re-raising the access point after a lost handoff.
+static std::atomic<bool> apStartInProgress{false};
+
+void handoff_expected()
+{
+  if (handoffAwaited.exchange(true)) {
+    return;   // already waiting; the first report wins and its log stands
+  }
+  ESP_LOGI("Main", "Handoff started: waiting up to %d s for the browser to reach %s",
+           HANDOFF_ARRIVAL_WAIT_MS / 1000, WiFi.localIP().toString().c_str());
+}
+
+void handoff_arrived()
+{
+  if (handoffAwaited.exchange(false)) {
+    ESP_LOGI("Main", "Handoff confirmed: a request reached the board at %s",
+             WiFi.localIP().toString().c_str());
+  }
+}
+
+// Defined below with the access-point bring-up; ap_off_task uses it to recover a
+// handoff nobody arrived on.
+static void start_setup_ap(void *);
+
+/**
  * @brief Waits out the hold, then closes the setup access point.
  *
  * Waits in one-second ticks rather than one long sleep so that
@@ -275,6 +310,42 @@ static void ap_off_task(void *arg)
   vTaskDelay(pdMS_TO_TICKS(2000));
   webServerManager.end();
   webServerManager.begin();
+
+  // The hold has run its course, so a later access-point bring-up must be able to arm
+  // its own. Left set, these say a shutdown is still pending forever and
+  // dismiss_setup_ap() refuses to schedule a new one.
+  apShutdownScheduled.store(false);
+  apOffRequested.store(false);
+
+  // A handoff that was started and never landed. The countdown page was served by the
+  // access point that has just gone away, and the browser then has to leave it,
+  // associate with the home network and come back to the address above. If nobody
+  // arrives, the person is left looking at a page that cannot load with no way back
+  // in, so the access point is raised again: iOS rejoins a network it already knows,
+  // and that opens the portal once more. Bounded - this happens once per handoff, and
+  // the access point that comes back is dismissed again by the station-up callback.
+  if (handoffAwaited.load()) {
+    int waited = 0;
+    while (waited < HANDOFF_ARRIVAL_WAIT_MS && handoffAwaited.load()) {
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      waited += 1000;
+    }
+    if (!handoffAwaited.load()) {
+      ESP_LOGI("Main", "Handoff completed %d s after the access point closed",
+               waited / 1000);
+      vTaskDelete(nullptr);
+      return;
+    }
+    ESP_LOGW("Main",
+             "Nobody reached the board at %s within %d s: raising the setup access "
+             "point again so the phone has a way back in",
+             WiFi.localIP().toString().c_str(), HANDOFF_ARRIVAL_WAIT_MS / 1000);
+    handoffAwaited.store(false);
+    apStartInProgress.store(false);
+    if (xTaskCreate(start_setup_ap, "ap_start", 8192, nullptr, 2, nullptr) != pdPASS) {
+      ESP_LOGE("Main", "Could not raise the setup access point again");
+    }
+  }
   vTaskDelete(nullptr);
 }
 
@@ -317,13 +388,14 @@ void dismiss_setup_ap(int holdMs)
   }
 }
 
-void close_setup_ap_now(const char *reason)
+bool close_setup_ap_now(const char *reason)
 {
   if (!apShutdownScheduled.load()) {
-    return;   // nothing was waiting: no access point to hurry along
+    return false;   // nothing was waiting: no access point to hurry along
   }
   apOffRequested.store(true);
   ESP_LOGI("Main", "Setup access point closing now: %s", reason);
+  return true;
 }
 
 /**
@@ -340,8 +412,6 @@ void close_setup_ap_now(const char *reason)
  * `Rebooting...` - the access point came up and then the board reset, which is also the
  * shape of "Start AP sometimes does nothing".
  */
-static std::atomic<bool> apStartInProgress{false};
-
 static void start_setup_ap(void *)
 {
   pollHS = false;

@@ -87,6 +87,25 @@
 			: '/join'
 	);
 
+	// Tell the board the moment the button is pressed. This is the earliest it can know
+	// the person is moving, and it is what starts the clock that brings the access
+	// point back if the page never lands - the failure measured on the bench
+	// (2026-12-02): a press that closed the access point and never showed anything.
+	// Relative, so it goes to the board through the same name the portal page was
+	// served under. keepalive so it survives the app switch as long as the browser
+	// lets it; a lost request is not fatal, because the handoff page arms the same
+	// clock itself.
+	let pressReported = false;
+	function announceHandoffPress() {
+		if (pressReported) return;
+		pressReported = true;
+		try {
+			fetch('/join/starting', { cache: 'no-store', keepalive: true });
+		} catch (e) {
+			// Nothing to recover: /join reports the same thing when the page loads.
+		}
+	}
+
 	// Derived values for NFC/Ethernet presets
 	let nfcPresets : NfcGpioPinsPreset = $derived(route.meta.captivePortalData?.nfcPresets ?? { presets: [] });
 	let ethConfig : EthConfig = $derived(route.meta.captivePortalData?.ethConfig ?? { boardPresets: [], supportedChips: [], numSpiBuses: 1, ethEnabled: false });
@@ -314,7 +333,8 @@
 					     `http://captive.apple.com/join` - measured on the bench (2026-12-02).
 					     No target attribute: `target="_blank"` and `target="_system"` both keep
 					     a link inside iOS's window. -->
-					<a class="btn btn-primary" href={joinUrl}>Open the board in Safari</a>
+					<a class="btn btn-primary" href={joinUrl} onpointerdown={announceHandoffPress}
+						onclick={announceHandoffPress}>Open the board in Safari</a>
 					<div class="text-sm">
 						That closes the board&rsquo;s access point, so your phone goes back to
 						your own network, and the page then moves to

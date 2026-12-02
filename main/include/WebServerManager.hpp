@@ -156,6 +156,8 @@ private:
   static void captivePortalEthSaveTask(void* pvParameters);
   static esp_err_t handleCaptivePortal(httpd_req_t *req);
   static esp_err_t handleHandoff(httpd_req_t *req);
+  static esp_err_t handleHandoffStarting(httpd_req_t *req);
+  static esp_err_t handleHandoffReady(httpd_req_t *req);
   static esp_err_t handleGetCaptivePortalConfig(httpd_req_t *req);
   static esp_err_t handleSaveCaptivePortalConfig(httpd_req_t *req);
   static esp_err_t handleWifiScan(httpd_req_t *req);

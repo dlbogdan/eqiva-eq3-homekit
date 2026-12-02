@@ -656,6 +656,8 @@ void WebServerManager::setupCaptivePortalRoutes() {
       // its interfaces, so the home-network address cannot be), and the visit is the
       // signal that the person is ready to leave the access point: the handler tells
       // the browser where the board really is and ends the access point's hold.
+      {"/join/starting", HTTP_GET, handleHandoffStarting, this},
+      {"/join/ready", HTTP_GET, handleHandoffReady, this},
       {"/join", HTTP_GET, handleHandoff, this},
 
       // Catch-all redirect to captive portal (must be last)
@@ -1555,6 +1557,10 @@ static void closeSetupApIfReachedOnLan(httpd_req_t *req) {
 
   const std::string h(host);
   if (h == lan || (h.size() > lan.size() && h.compare(0, lan.size(), lan) == 0 && h[lan.size()] == ':')) {
+    // This is the arrival the handoff is waiting for, and it is proof rather than
+    // inference: the board does not forward between its interfaces, so a request
+    // carrying the home-network address can only have come from the home network.
+    handoff_arrived();
     close_setup_ap_now("the phone reached the board on its home-network address");
   }
 }
@@ -1619,6 +1625,9 @@ iOS opens for a network login.</p>
   var lab = document.getElementById('countlab');
   var go = document.getElementById('go');
   go.style.display = 'none';
+  // Note for the log that this page is rendered and its script runs. The access point
+  // was already taken down by then, by the press or by the request for this page.
+  try { fetch('/join/ready', {cache:'no-store'}); } catch (e) {}
   function letThrough() {
     num.textContent = '0';
     lab.textContent = 'The board is not answering yet - open it yourself:';
@@ -1649,13 +1658,38 @@ iOS opens for a network login.</p>
   substitute(page, "@@SECS@@", std::to_string(kHandoffCountdownSec));
   substitute(page, "@@TARGET@@", target);
 
+  // The answer is out. Nothing is closed here when the portal's button already
+  // reported the press (the normal case); this is the fallback arming, for the case
+  // where that fetch was lost with the webview.
   const esp_err_t sent = httpd_resp_sendstr(req, page.c_str());
+  if (close_setup_ap_now("the handoff page was requested")) {
+    handoff_expected();
+  }
+  return sent;
+}
 
-  // After the answer, deliberately: the page above is what the person is reading while
-  // the access point goes away. close_setup_ap_now() only shortens a hold that is
-  // already running, so a /join pasted into Safari on a board with no pending hold
-  // changes nothing but the log.
-  close_setup_ap_now("the person asked to be handed to the board's address");
+esp_err_t WebServerManager::handleHandoffReady(httpd_req_t *req) {
+  // Diagnostic only: reaching here proves the counter page is rendered and its script
+  // is running. The closing and the waiting are armed earlier, by the portal's button
+  // (handleHandoffStarting) or by this page's own request for /join.
+  ESP_LOGI("Main", "Handoff page is on screen in the browser");
+  return httpd_resp_sendstr(req, "{\"success\":true}");
+}
+
+esp_err_t WebServerManager::handleHandoffStarting(httpd_req_t *req) {
+  // Reported by the portal's own button, at the moment it is pressed. This is as close
+  // to "the person tapped" as the board ever gets, and it is the earliest moment the
+  // phone can be told to move: closing the access point here is what pushes the phone
+  // onto the home network while iOS is opening Safari, and the countdown page then
+  // lands on an address that answers.
+  //
+  // A fetch issued at the same instant iOS switches apps can be lost with the webview,
+  // so /join arms the same thing if this never arrives. If neither arrives, nothing was
+  // closed and the access point keeps working - the safe failure.
+  const esp_err_t sent = httpd_resp_sendstr(req, "{\"success\":true}");
+  if (close_setup_ap_now("the person pressed the handoff button")) {
+    handoff_expected();
+  }
   return sent;
 }
 

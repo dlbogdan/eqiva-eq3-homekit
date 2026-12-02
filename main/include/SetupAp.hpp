@@ -39,5 +39,42 @@ void dismiss_setup_ap(int holdMs);
  * the lock-status endpoint on the LAN too. `reason` goes into the log, because the
  * question "why did the access point disappear" is asked from the phone, and the
  * answer is only ever here.
+ *
+ * @return true if a shutdown was pending and has now been requested, false if there
+ *         was nothing to hurry along. Callers that expect something to happen as a
+ *         result - the handoff page, which wants the phone to move to the
+ *         home-network address - use that to decide whether to wait for it.
  */
-void close_setup_ap_now(const char *reason);
+bool close_setup_ap_now(const char *reason);
+
+/**
+ * @brief How long to wait, after the handoff page is served, for the phone to reach
+ * the board on its home-network address.
+ *
+ * The phone has to leave the setup access point, associate with the home network and
+ * then make the request the countdown page issues. Measured on 2026-12-02 the whole
+ * sequence landed about 7-10 s after the page was served, so this is that with
+ * generous room.
+ */
+inline constexpr int HANDOFF_ARRIVAL_WAIT_MS = 20000;
+
+/**
+ * @brief Note that a handoff has just been handed to the browser.
+ *
+ * Called when the handoff page has been sent, which is as close to "the person is
+ * looking at it" as HTTP gets: the board cannot see the page render. If nothing then
+ * arrives at the home-network address within HANDOFF_ARRIVAL_WAIT_MS, main.cpp raises
+ * the setup access point again, because a phone sitting on a page it cannot load has
+ * no way back otherwise.
+ */
+void handoff_expected();
+
+/**
+ * @brief Note that a request reached the board over its station interface.
+ *
+ * Clears the wait above. Called from the web server for any request whose `Host`
+ * header is the board's home-network address, which cannot be reached from the setup
+ * access point at all (no forwarding between the two interfaces), so such a request
+ * is proof the phone made the move.
+ */
+void handoff_arrived();
