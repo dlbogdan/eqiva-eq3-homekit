@@ -1574,27 +1574,80 @@ esp_err_t WebServerManager::handleHandoff(httpd_req_t *req) {
   }
 
   const std::string target = "http://" + lan + "/eqiva";
-  std::string page =
-      "<!doctype html><html><head><meta charset=utf-8>"
-      "<meta name=viewport content=\"width=device-width, initial-scale=1\">"
-      "<title>Handing you to the board</title>"
-      "<style>body{font-family:-apple-system,sans-serif;margin:2rem auto;max-width:34rem;"
-      "padding:0 1rem;line-height:1.5}"
-      "a{display:inline-block;padding:.6rem 1.1rem;border-radius:.6rem;background:#0a84ff;"
-      "color:#fff;text-decoration:none;font-weight:600}"
-      "code{background:#f2f2f7;padding:.1rem .3rem;border-radius:.3rem}</style>"
-      "<script>setTimeout(function () { location.replace('" + target + "'); }, 6000);</script>"
-      "</head><body>"
-      "<h1>Handing you to the board</h1>"
-      "<p>The board&rsquo;s access point is closing, so your phone goes back to your own "
-      "network. That takes a couple of seconds; this page opens the board on its own as "
-      "soon as it can.</p>"
-      "<p><a href=\"" + target + "\">Open the board</a></p>"
-      "<p>If it does not load, wait a second and tap it again.</p>"
-      "<p>Or copy this address into Safari: <code>" + target + "</code></p>"
-      "<p style=\"opacity:.7\">The camera that reads the Key Card QR works in Safari, not "
-      "inside the window iOS opens for a network login.</p>"
-      "</body></html>";
+
+  // How long the page waits before it moves on its own. Not decoration: the phone has
+  // to leave the access point, associate with the home network and get an address
+  // there before the address below answers at all. Jumping straight away is the blank
+  // "waiting to respond" page seen on the bench (2026-12-02).
+  constexpr int kHandoffCountdownSec = 6;
+
+  // Placeholders substituted by hand rather than fmt::format, because this is CSS and
+  // JavaScript and full of braces. The countdown is visible, and when it runs out the
+  // number is replaced by a button BEFORE the automatic jump: if the board does not
+  // answer in time (the phone is still roaming), Safari shows its own error page and
+  // going Back restores this one - with something to press, instead of a page whose
+  // only action had already been spent.
+  static const char *const PAGE = R"HTML(<!doctype html><html><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width, initial-scale=1">
+<title>Handing you to the board</title>
+<style>
+body{font-family:-apple-system,sans-serif;margin:2rem auto;max-width:34rem;padding:0 1rem;
+line-height:1.5}
+h1{font-size:1.4rem}
+#count{font-size:3rem;font-weight:700;font-variant-numeric:tabular-nums;line-height:1.1}
+#countlab{opacity:.65;margin-bottom:1rem}
+a{display:inline-block;padding:.6rem 1.1rem;border-radius:.6rem;background:#0a84ff;color:#fff;
+text-decoration:none;font-weight:600}
+code{background:#f2f2f7;padding:.1rem .3rem;border-radius:.3rem;word-break:break-all}
+.dim{opacity:.7;font-size:.9rem}
+</style>
+</head><body>
+<h1>Handing you to the board</h1>
+<p>The board&rsquo;s access point is closing, so your phone goes back to your own network.
+That takes a few seconds; this page opens the board as soon as it can.</p>
+<div id=count>@@SECS@@</div>
+<div id=countlab>seconds, then this page opens the board on its own</div>
+<p><a id=go href="@@TARGET@@">Open the board now</a></p>
+<p class=dim>Or copy this address into Safari: <code>@@TARGET@@</code></p>
+<p class=dim>The camera that reads the Key Card QR works in Safari, not inside the window
+iOS opens for a network login.</p>
+<script>
+(function () {
+  var target = "@@TARGET@@";
+  var left = @@SECS@@;
+  var num = document.getElementById('count');
+  var lab = document.getElementById('countlab');
+  var go = document.getElementById('go');
+  go.style.display = 'none';
+  function letThrough() {
+    num.textContent = '0';
+    lab.textContent = 'The board is not answering yet - open it yourself:';
+    go.style.display = 'inline-block';
+    location.replace(target);
+  }
+  var tick = setInterval(function () {
+    left -= 1;
+    if (left <= 0) {
+      clearInterval(tick);
+      letThrough();
+      return;
+    }
+    num.textContent = String(left);
+  }, 1000);
+})();
+</script>
+</body></html>)HTML";
+
+  std::string page(PAGE);
+  const auto substitute = [](std::string &s, const char *token, const std::string &value) {
+    const std::string::size_type tokenLen = std::string(token).size();
+    for (std::string::size_type pos = 0; (pos = s.find(token, pos)) != std::string::npos;
+         pos += value.size()) {
+      s.replace(pos, tokenLen, value);
+    }
+  };
+  substitute(page, "@@SECS@@", std::to_string(kHandoffCountdownSec));
+  substitute(page, "@@TARGET@@", target);
 
   const esp_err_t sent = httpd_resp_sendstr(req, page.c_str());
 
