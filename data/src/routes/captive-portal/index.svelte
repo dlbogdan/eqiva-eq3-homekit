@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { route } from 'sv-router/generated';
+	import qrcode from 'qrcode-generator';
 	import { saveCaptivePortalConfig, scanWiFi } from '$lib/services/api';
 	import type { CaptivePortalConfig, WiFiNetwork, EthConfig, NfcGpioPinsPreset } from '$lib/types/api';
 	import HardwareConfig from '$lib/components/HardwareConfig.svelte';
@@ -35,7 +36,19 @@
 	// svelte-ignore state_referenced_locally
 	let config = $state<CaptivePortalConfig>($state.snapshot(config_initial));
 	let loading = $state(false);
-	let saved = $state(false);
+
+	// The board's address on the home network, after a successful save. It travels
+	// in the URL because the page reloads itself exactly once after saving - see
+	// handleSubmit() - and a reload loses everything held in state.
+	const handoff =
+		typeof window === 'undefined' ? null : new URLSearchParams(window.location.search);
+	let acquiredIP = $state(
+		handoff?.get('joined') === '1' ? (handoff.get('ip') ?? '') : ''
+	);
+	// Both deliberately read the value from the URL once: they say whether this page
+	// load is the one that follows a successful save, which cannot change later.
+	// svelte-ignore state_referenced_locally
+	let saved = $state(acquiredIP !== '' && acquiredIP !== '0.0.0.0');
 	// Whoever served this page. The access point's address while the board is in
 	// configuration mode, the board's own LAN address afterwards; hard-coding
 	// 192.168.4.1 would be a lie the moment the board has joined a network.
@@ -45,8 +58,25 @@
 	let scanning = $state(false);
 	let showNetworkList = $state(false);
 	let activeTab = $state<'wifi' | 'hardware' | 'network'>('wifi');
-	let acquiredIP = $state("");
-	let saveMessage = $state("");
+	// svelte-ignore state_referenced_locally
+	let saveMessage = $state(saved ? 'Configuration saved successfully.' : '');
+
+	// Fallback for when the automatic handoff does not happen, and the only path
+	// that survives the access point closing underneath the phone: the board's
+	// address on the home network as something the Camera app can read.
+	const boardUrl = $derived(
+		acquiredIP && acquiredIP !== '0.0.0.0' ? `http://${acquiredIP}/eqiva` : ''
+	);
+	const boardQr = $derived(
+		boardUrl
+			? (() => {
+					const qr = qrcode(0, 'M');
+					qr.addData(boardUrl);
+					qr.make();
+					return qr.createSvgTag({ cellSize: 4, margin: 4, scalable: true });
+				})()
+			: null
+	);
 
 	// Derived values for NFC/Ethernet presets
 	let nfcPresets : NfcGpioPinsPreset = $derived(route.meta.captivePortalData?.nfcPresets ?? { presets: [] });
@@ -206,16 +236,22 @@
 				acquiredIP = result.data.ip_addr;
 				saveMessage = result.message;
 				saved = true;
-				// Hand the browser to the board's address on the home network, the way a
-				// hotel portal does, and let the page that lands do the reboot. It has to
-				// be that way round: the board associated with the network before it
-				// answered, and its setup access point stays up for a short grace period
-				// after that, so this navigation has somewhere to land. Rebooting from
-				// here would drop the access point mid-navigation and the browser would
-				// show a failed load - which is what the old 1-second background
-				// rebootDevice() did.
+				// Reload this page, on the same origin, carrying the address along. Two
+				// reasons it is a reload and not a jump to the board's new address:
+				//
+				//  - The board does not forward between its access point interface and
+				//    its station interface (`CONFIG_LWIP_IP_FORWARD is not set`), so while
+				//    the phone is still associated with the setup access point the LAN
+				//    address cannot be reached from it at all. Jumping there is the blank
+				//    "waiting to respond" page seen on the bench (2026-12-02).
+				//  - The request this reload makes is what prompts iOS to send its
+				//    connectivity probe again. The board answers that as connected now
+				//    (WebServerManager.cpp, handleCaptivePortal), which turns the portal
+				//    window's Cancel into Done - and only then does a link leave the
+				//    window for Safari.
 				if (acquiredIP && acquiredIP !== '0.0.0.0') {
-					setTimeout(() => window.location.assign(`http://${acquiredIP}/eqiva?joined=1`), 300);
+					const next = `${window.location.pathname}?joined=1&ip=${encodeURIComponent(acquiredIP)}`;
+					setTimeout(() => window.location.replace(next), 300);
 				}
 			} else {
 				error = result.error || 'Failed to save configuration';
@@ -244,17 +280,43 @@
 			</div>
 		</div>
 		<div class="alert alert-info mb-4">
-			<div>
-				<span class="font-bold">Taking you to the board…</span>
-				<div class="text-sm mt-1">
-					The board reboots shortly and its access point closes. If this page did
-					not move on its own, open <span class="font-semibold">Safari</span> and go to
-					<span class="font-mono select-all">http://{acquiredIP}/eqiva</span>.
+			<div class="flex flex-col gap-3">
+				<div>
+					<span class="font-bold">The board is on your network at {acquiredIP}</span>
+					<div class="text-sm mt-1">
+						Its access point closes shortly. Register the lock on the board's own
+						page, in <span class="font-semibold">Safari</span>: that is the only
+						place the camera for the QR code works.
+					</div>
 				</div>
-				{#if !acquiredIP || acquiredIP === '0.0.0.0'}
-					<div class="text-sm mt-2">
-						No address was assigned, so there is nothing to redirect to. Check the
-						network name and password, then try again.
+				{#if acquiredIP && acquiredIP !== '0.0.0.0'}
+					<!-- Relative, and no target attribute, both deliberately. Relative
+					     because while the phone is still on the setup access point this is
+					     the only address it can reach: the board does not forward between
+					     its access point interface and its station interface
+					     (CONFIG_LWIP_IP_FORWARD is not set), so the LAN address in the line
+					     above is unreachable from here - that is the blank page seen on the
+					     bench (2026-12-02). No target because `target="_blank"` and
+					     `target="_system"` both keep the link inside iOS's portal window;
+					     a plain link is what leaves that window for Safari, once the board
+					     answers the connectivity probe as connected. -->
+					<a class="btn btn-primary" href={`/eqiva?joined=1&lan=${encodeURIComponent(acquiredIP)}`}>
+						Continue to the board
+					</a>
+					<div class="text-sm">
+						If this window has already closed, scan this with the camera instead.
+						It works from your own network, without the access point.
+					</div>
+					{#if boardQr}
+						<div class="bg-white p-2 rounded-lg w-40 h-40 self-start [&>svg]:w-full [&>svg]:h-full">
+							{@html boardQr}
+						</div>
+						<div class="text-xs opacity-70 font-mono select-all">{boardUrl}</div>
+					{/if}
+				{:else}
+					<div class="text-sm">
+						No address was assigned, so there is nothing to open. Check the network
+						name and password, then try again.
 					</div>
 				{/if}
 			</div>

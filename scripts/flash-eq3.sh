@@ -91,6 +91,31 @@ verify_image() {
     return 1
   fi
 
+  # 1b. Freshness of the bundle that goes into the image, not just of the image.
+  #     This is the hole CI=1 opens: the `webui` build target is the thing that runs
+  #     `bun install && bun run build`, CI=1 skips that target (it hangs on this
+  #     machine), and the littlefs image is regenerated anyway - from whatever
+  #     data/dist happens to hold. Measured 2026-12-02: a CI=1 flash wrote the
+  #     previous UI to the board, and every check below still passed - the image and
+  #     data/dist were stale together, so their names and their bytes agreed.
+  local stale_bundle
+  # The build writes the page gzipped: data/dist holds index.html.gz, never a plain
+  # index.html, and the littlefs image carries the same .gz names - which is what the
+  # name and byte comparisons below rely on.
+  local dist_page=data/dist/index.html.gz
+  if [ ! -f "$dist_page" ]; then
+    echo "no $dist_page: build the web UI first" >&2
+    echo "  cd data && bun install && bun run build" >&2
+    return 1
+  fi
+  stale_bundle=$(find data/src data/package.json -type f -newer "$dist_page" 2>/dev/null | head -3)
+  if [ -n "$stale_bundle" ]; then
+    echo "STALE BUNDLE: data/dist is older than these web sources:" >&2
+    printf '  %s\n' $stale_bundle >&2
+    echo "rebuild it: cd data && bun install && bun run build" >&2
+    return 1
+  fi
+
   # 2. Extract the image and read it as the device will see it.
   local tmp
   tmp=$(mktemp -d)
@@ -113,6 +138,22 @@ verify_image() {
     echo "  in dist:  $(printf '%s ' $in_dist)" >&2
     return 1
   fi
+
+  # 3b. Bytes, not just names. Same file name in the image and in data/dist is not
+  #     the same file: compare them. This is the check that catches a stale bundle
+  #     when the names cannot (see 1b).
+  local content_mismatch=0
+  for img in "$tmp"/assets/*.gz; do
+    base=$(basename "$img")
+    if [ ! -f "data/dist/assets/$base" ]; then
+      echo "NOT IN DIST: the image holds $base, data/dist/assets does not" >&2
+      content_mismatch=1
+    elif ! cmp -s "$img" "data/dist/assets/$base"; then
+      echo "IMAGE/DIST CONTENT MISMATCH: $base differs from data/dist/assets/$base" >&2
+      content_mismatch=1
+    fi
+  done
+  [ "$content_mismatch" = 0 ] || return 1
 
   # 4. Internal consistency: the index.html inside the image must reference only
   #    assets that are inside the image. A page pointing at a file that is not

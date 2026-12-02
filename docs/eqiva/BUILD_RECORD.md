@@ -994,6 +994,147 @@ SPA has still never been seen rendering - no browser is available to this agent 
 and the route-table change is C++, so it needs the app partition, not just the web
 one.
 
+## Why the handoff could not reach Safari: the portal window rule, and a routing hole — 2026-12-02
+
+The owner's report: the portal page shows a link, tapping it gives a white "waiting to
+respond" page, and nothing ever asks *"open in Safari?"* — unlike a hotel portal. Two
+separate causes, both ours, both now fixed.
+
+**1. iOS's Captive Network Assistant keeps every link to itself until the network
+answers its probe as connected.** The mechanism is documented in the long-standing
+answer at [stackoverflow.com/q/23281552](https://stackoverflow.com/q/23281552) and it
+is the whole difference between a hotel portal and ours:
+
+> While the request is answered with anything other than Apple's `Success` body, the
+> CNA thinks you are not connected… **Every link will open inside the CNA and not in a
+> Safari window, no matter what you do.** … When your server finally answers `Success`
+> to a wispr request, the CNA will mark as `connected`… At this stage, any link to an
+> external url will close the CNA and open in Safari.
+
+That is why `target="_blank"` did nothing, and `target="_system"` would not either
+(comment on that thread: *"Neither `_system` nor `_blank` trigger Safari in iOS 9 CNA"*).
+The old panel was fighting the container. What the board now does instead:
+
+- the catch-all handler still answers Apple's probe with the 302 to `/captive-portal`
+  **until a portal save has succeeded** — that 302 is what makes the portal window
+  appear in the first place;
+- once the board is on the home network, `handleCaptivePortal()` answers
+  `/hotspot-detect.html` (and `/library/test/success.html`) with Apple's own body,
+  byte for byte: `<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>`;
+- the portal page reloads **itself** after saving, and that request is what makes iOS
+  send the probe again — every HTTP request in the CNA window triggers a re-check, plus
+  a periodic one about every 40 s;
+- the panel's button is now a plain relative link with no `target`, which is the form
+  that leaves the window for Safari once the window reads *Done*.
+
+**2. The board does not route between its own two interfaces, so its LAN address is
+unreachable from its access point.** `sdkconfig` has `CONFIG_LWIP_IP_FORWARD is not
+set`, and lwIP only treats a packet as local when it matches the *receiving* interface's
+address. A phone associated with `HK_FA4F9B6A` therefore cannot open
+`http://10.9.30.x/…` at all — it can only reach `192.168.4.1`. That is the white page,
+exactly: the old panel redirected the phone to the LAN address while the phone was still
+on the access point. Consequences now encoded in the UI:
+
+- the success panel's primary action is **relative** (`/eqiva?joined=1&lan=<ip>`), so it
+  uses the address the phone can actually reach at that moment;
+- `JoinedBoard.svelte` takes the LAN address as `?lan=`, polls both origins
+  (`mode: 'no-cors'`, because the board sends no CORS headers and reachability is all it
+  needs to know), and when the LAN address answers it moves the page there with
+  `location.replace()`. Without that, the reboot it triggers kills the access point, the
+  phone roams home, and every poll from the old origin fails — the page would have ended
+  at *"not answering"* for no good reason. This is why the component had never been seen
+  to work: nobody had run it end to end.
+- the panel also prints a **QR of `http://<lan-ip>/eqiva`** (`qrcode-generator` was
+  already a dependency for the HomeKit pairing QR). It is the path that survives the
+  access point disappearing: the Camera app opens Safari, and by then the phone is home.
+
+**3. The grace period was too short for a human.** `SETUP_AP_GRACE_MS` was 12 s. The
+handoff now needs a tap on a button someone has to find and read first, so it is 45 s,
+with the reason in the comment next to it.
+
+Not done, deliberately: **no IP forwarding.** Turning the board into a NAT router between
+the setup access point and the home LAN would make the LAN address reachable from the
+access point, and that is exactly the kind of hole a lock controller should not open for
+as long as its open network is up. The handoff is sequenced so it is never needed.
+Also not available: a Bonjour name. `hk-fa4f9b6a.local` (and the other candidates) do not
+resolve on this network — checked with `dns-sd -G`, `dns-sd -Q` and
+`socket.gethostbyname` — while the HomeKit service is advertised (`_hap._tcp` shows the
+instance). A stable `.local` address would make this whole dance unnecessary; worth
+looking at separately.
+
+**What is still unmeasured:** that the board now answers the probe correctly is a code
+fact; that iOS then flips its window to *Done* on this network is the thread's claim, not
+a bench observation yet. Two things to watch on the next run, both visible without
+looking at the phone: the board logs `Connectivity probe answered as connected…` the first
+time it serves the success body, so the capture shows whether iOS re-probed at all. If it
+never re-probes, the likely reason is that iOS also checks the same path over HTTPS, where
+the board's self-signed certificate fails — and then the QR on the panel is the path that
+works, by design.
+
+## Onboarding handoff: the AP stays on, and a scan while it is up — 2026-12-02
+
+Two things the owner hit while testing the portal handoff, and both were ours.
+
+**1. A scan on a running soft-AP breaks the portal on Apple devices.** The diagnostic
+build was scanning five seconds after the access point started, to see what the band
+looked like:
+
+```
+[12297][I][Main] RF scan (at 5 s): 11 networks heard
+   1: Skynet-Café  ch=11 rssi=-53   …
+```
+
+That is a self-inflicted version of a well-known ESP32 pitfall: `WiFi.scanNetworks()`
+takes the single radio away from the soft-AP for the duration of the scan, so clients
+lose the network exactly while the portal page is loading or being submitted - the
+"Hotspot login could not open the page" family. Removed. The only scan that stays is
+the one **before** `WiFi.softAP()` in `pick_setup_ap_channel()`, which is the safe place.
+
+**2. The setup access point stayed up after a successful join, so the phone never came
+back to the home network.** Measured, from the board's own WebSocket metrics, while the
+owner's phone was still sitting on the board's AP:
+
+```
+{"type":"sysinfo","deviceName":"HK-FA4F9B6A","wifi_ssid":"Skynet-Machines",…}
+{"type":"metrics","wifi_rssi":-59,…}
+```
+
+The board was on Skynet-Machines at -59 dBm and the setup AP was still beaconing, which
+is the whole reason a handoff like this feels broken: the phone has no reason to leave a
+network that is still there. That is also why every ESP32 provisioning design tears the
+AP down on success - Espressif's own provisioning service "will be stopped (and BLE /
+SoftAP turned off) automatically" once the credentials work.
+
+The hook was wrong, not the idea: `dismiss_setup_ap()` was only called from HomeSpan's
+connection callback (`setConnectionCallback`, which reports connectivity HomeSpan
+established itself). A join started by the portal is not something that callback can be
+relied on to have noticed. Now the portal save path calls it directly, right after it has
+answered the browser (`WebServerManager.cpp`, `captivePortalSaveTask`), with the grace
+period and the "did the station connection hold" re-check that live inside
+`dismiss_setup_ap()`. The declaration moved to `main/include/SetupAp.hpp` for that reason.
+
+Not touched deliberately: **Misc → Start AP** does *not* auto-close. That button is an
+operator asking for the access point; auto-closing it 12 s later would be a trap. The path
+is worth knowing, because it is easy to misread: the button hits `/start_config_ap`, which
+runs `homeSpan.processSerialCommand("A")` - HomeSpan's own "start access point" command -
+and HomeSpan calls the function registered with `setApFunction(apStarted)`, which is
+`HomeKitLock::apStarted()` → `conn_cb(0)` → the status-0 branch in `main.cpp`. So the AP
+that button raises is ours: `HK_<BT-mac>`, channel picked by scan, 15 dBm, captive routes.
+
+Tooling that came out of this and is worth keeping: **the board's log backlog over
+WebSocket**, no serial port and therefore no board reset -
+
+```sh
+bun /tmp/eqiva/wslog.mjs ws://10.9.30.144/ws 9000
+```
+
+- `/ws` pushes a backlog to a new client (`m_wsBroadcastBuffer`), but `backlog_max_size`
+  was **0** on this board, so a fresh connection only sees new lines. Live monitoring over
+  the LAN works; historical replay needs that backlog raised first.
+- The `sysinfo` frame carries the running build (`version: v0.9-39-g2f2dcdc-dirty`), the
+  network the station is on, and the log level; `metrics` carries RSSI, heap and the NFC
+  reader type. Useful for checking a board's state without touching it.
+
 ## The setup access point went inaudible — 2026-12-02, and it was a transmit-power coupling
 
 Symptom, from the owner: after **Reset Lock** and **Reset Wi-Fi** in the UI, the phone

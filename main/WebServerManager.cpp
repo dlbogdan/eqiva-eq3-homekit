@@ -18,6 +18,7 @@
 #include "MqttManager.hpp"
 #include "NfcManager.hpp"
 #include "ReaderDataManager.hpp"
+#include "SetupAp.hpp"
 #include "cJSON.h"
 #include "config.hpp"
 #include "esp_chip_info.h"
@@ -36,6 +37,7 @@
 #include <LittleFS.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -556,8 +558,22 @@ void WebServerManager::setupRoutes() {
 // Captive Portal Route Setup
 // ============================================================================
 
+/**
+ * @brief Whether the captive portal has already put the board on the home network.
+ *
+ * Set by the portal's save path, cleared whenever the captive route table is put
+ * up again (every time the setup access point starts). It is what lets the
+ * catch-all handler tell the two states apart: before a save, the Apple
+ * connectivity probe has to be answered with the 302 to the portal - that is what
+ * makes the portal window appear at all - and after a save it has to be answered
+ * with Apple's own success body, which is what makes iOS hand links over to
+ * Safari. See handleCaptivePortal().
+ */
+static std::atomic<bool> captiveHandoffDone{false};
+
 void WebServerManager::setupCaptivePortalRoutes() {
   ESP_LOGI(TAG, "Setting up captive portal routes...");
+  captiveHandoffDone.store(false);
 
   struct RouteConfig {
     const char *uri;
@@ -1440,7 +1456,50 @@ esp_err_t WebServerManager::handleStartConfigAP(httpd_req_t *req) {
 // Captive Portal
 // ============================================================================
 
+/**
+ * @brief Apple's own connectivity-probe answer, byte for byte.
+ *
+ * iOS asks for `http://captive.apple.com/hotspot-detect.html` (and the older
+ * `/library/test/success.html`) whenever it joins a network, whenever the page in
+ * its Captive Network Assistant window makes a request, and about every 40 s. If
+ * the answer is not exactly this body, iOS decides the network is captive and
+ * opens that CNA window.
+ *
+ * The part that matters for onboarding, and the reason this is not just a 302
+ * forever: while the CNA thinks the network is still captive, **every** link the
+ * user taps opens inside the CNA, whatever the markup says - `target="_blank"` and
+ * `target="_system"` both stay in the CNA, which is why the previous "Open the
+ * board" button loaded a blank page in that window instead of Safari. Once the
+ * probe is answered with this body, the window's button flips to *Done* and a
+ * plain link then leaves the CNA and opens Safari - the "would you like to open
+ * this page in Safari?" step hotels have. Documented that way in the long-standing
+ * answer at stackoverflow.com/q/23281552, and reproduced here.
+ */
+static constexpr char APPLE_PROBE_SUCCESS[] =
+    "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>";
+
+static bool isConnectivityProbe(const char *uri) {
+  return strcmp(uri, "/hotspot-detect.html") == 0 ||
+         strcmp(uri, "/library/test/success.html") == 0 ||
+         strcmp(uri, "/success_page.html") == 0;
+}
+
 esp_err_t WebServerManager::handleCaptivePortal(httpd_req_t *req) {
+  // The access point is still up and the person's phone is still on it, but the
+  // board is now on the home network too. Say so, so iOS stops treating the
+  // network as captive and hands links over to Safari.
+  if (captiveHandoffDone.load() && isConnectivityProbe(req->uri)) {
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      ESP_LOGI(TAG, "Connectivity probe answered as connected: iOS now leaves the "
+                    "portal window for Safari on the next link");
+    }
+    httpd_resp_set_type(req, "text/html");
+    httpd_resp_send(req, APPLE_PROBE_SUCCESS, HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
+  }
+
   httpd_resp_set_status(req, "302 Found");
   httpd_resp_set_hdr(req, "Location", "/captive-portal");
   httpd_resp_send(req, NULL, 0);
@@ -1648,6 +1707,13 @@ void WebServerManager::captivePortalSaveTask(void *pvParameters) {
 
     std::string ipAddr = WiFi.localIP().toString().c_str();
 
+    // From here the board is on the home network, so the access point's job is
+    // done and the Apple connectivity probe is answered as "connected" (see
+    // handleCaptivePortal). Set before the answer is sent: the portal page reloads
+    // itself as soon as it has this answer, and that reload is what makes iOS
+    // re-probe, so the flag has to be visible already.
+    captiveHandoffDone.store(true);
+
     httpd_resp_set_type(params->req, "application/json");
     JsonBuilder res = JsonBuilder::object();
     res.addBool("success", true);
@@ -1660,6 +1726,18 @@ void WebServerManager::captivePortalSaveTask(void *pvParameters) {
     httpd_resp_send(params->req, response.c_str(), HTTPD_RESP_USE_STRLEN);
 
     httpd_req_async_handler_complete(params->req);
+
+    // The answer is out, so the access point has done its job - and for as long as
+    // it keeps beaconing the phone stays on it instead of going back to the
+    // network the board has just joined, which is what makes the handoff look
+    // broken. Close it; the grace period and the "did the station connection
+    // hold" re-check live inside dismiss_setup_ap(). This is called here as well
+    // as from the Wi-Fi callback because a join that this path started is not
+    // something the callback can be relied upon to have noticed - measured on the
+    // bench (2026-12-02) after a portal save: the board was on Skynet-Machines at
+    // `wifi_rssi:-59` in its own metrics while the setup access point was still
+    // up and the phone had not moved over.
+    dismiss_setup_ap();
 
     delete params;
   } else {

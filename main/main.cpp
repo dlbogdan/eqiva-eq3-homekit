@@ -29,6 +29,7 @@
 #include "nvs_flash.h"
 #include "EqivaController.hpp"
 #include "EqivaStore.hpp"
+#include "SetupAp.hpp"
 
 std::unique_ptr<LockManager> lockManager;
 NvsCredentialStore readerDataManager;
@@ -63,8 +64,18 @@ static void dhcp_set_captiveportal_url(void) {
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_netif_dhcps_start(netif));
 }
 
-/** How long the setup access point stays up after the station associates. */
-static constexpr int SETUP_AP_GRACE_MS = 12000;
+/**
+ * How long the setup access point stays up after the station associates.
+ *
+ * It has to cover a person, not a browser. Once the portal has saved the
+ * credentials, the phone is asked to leave the portal window for Safari (iOS does
+ * that itself once the board answers its connectivity probe as connected), and that
+ * is a tap someone has to find and make. Twelve seconds was measured to be too
+ * short for it: the access point vanished before the tap, the phone went back to
+ * the home network on its own, and the portal page - the only thing that knew the
+ * board's new address - was gone with it.
+ */
+static constexpr int SETUP_AP_GRACE_MS = 45000;
 static std::atomic<bool> apShutdownScheduled{false};
 
 static void start_captive_portal(void)
@@ -120,6 +131,13 @@ static void apply_wifi_tx_power_limit(void)
  *
  * Never below 6: on this board family, low channels are a hardware problem of
  * their own, per apply_wifi_tx_power_limit().
+ *
+ * The scan happens BEFORE `WiFi.softAP()` and never after it. A scan on a running
+ * soft-AP takes the radio away from the access point for its duration, and on
+ * Apple devices that is the classic "Hotspot login could not open the page"
+ * failure: the phone loses the network exactly while the portal is being loaded
+ * or submitted. A diagnostic build of ours that scanned five seconds after AP
+ * start produced that symptom on the bench (2026-12-02) and the scan was removed.
  */
 static uint8_t pick_setup_ap_channel(void)
 {
@@ -196,31 +214,9 @@ static void log_setup_ap_state(const char *when)
   }
 }
 
-/**
- * @brief Listen for a moment and report what the radio can actually hear.
- *
- * Paired with log_setup_ap_state(): that says what we told the driver, this says
- * whether the antenna hears anything at all, and what the 2.4 GHz band looks like
- * around the board - which matters, because the setup access point is pinned to
- * one channel and, until now, to 802.11b/g rates.
- */
-static void log_rf_neighbours(const char *when)
-{
-  const int found = WiFi.scanNetworks(false, true, false, false);
-  ESP_LOGI("Main", "RF scan (%s): %d networks heard", when, found);
-  for (int i = 0; i < found && i < 12; i++) {
-    ESP_LOGI("Main", "  %2d: %-24s ch=%-2d rssi=%d", i + 1, WiFi.SSID(i).c_str(),
-             WiFi.channel(i), WiFi.RSSI(i));
-  }
-  WiFi.scanDelete();
-}
-
 static void ap_state_watchdog(void *)
 {
-  vTaskDelay(pdMS_TO_TICKS(5000));
-  log_rf_neighbours("at 5 s");
-  log_setup_ap_state("later");
-  for (int waitMs : {15000, 40000}) {
+  for (int waitMs : {5000, 15000, 40000}) {
     vTaskDelay(pdMS_TO_TICKS(waitMs));
     log_setup_ap_state("later");
   }
@@ -244,7 +240,7 @@ static void ap_state_watchdog(void *)
  * connection held when the grace period ends - otherwise the access point is the
  * only way back into the board and it stays.
  */
-static void dismiss_setup_ap(void)
+void dismiss_setup_ap(void)
 {
   wifi_mode_t mode = WIFI_MODE_NULL;
   if (esp_wifi_get_mode(&mode) != ESP_OK || (mode != WIFI_MODE_AP && mode != WIFI_MODE_APSTA)) {
