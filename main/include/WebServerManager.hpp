@@ -150,6 +150,7 @@ private:
   static esp_err_t handleEqivaAction(httpd_req_t *req);
   static esp_err_t handleEqivaPair(httpd_req_t *req);
   static esp_err_t handleEqivaSettings(httpd_req_t *req);
+  static esp_err_t handleEqivaForget(httpd_req_t *req);
 
   static void captivePortalSaveTask(void* pvParameters);
   static void captivePortalEthSaveTask(void* pvParameters);

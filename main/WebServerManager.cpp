@@ -270,7 +270,7 @@ void WebServerManager::begin() {
   bool isHttpsActive = !isApMode && shouldEnableHttps();
 
   httpd_ssl_config_t ssl_config = HTTPD_SSL_CONFIG_DEFAULT();
-  // 17 upstream routes + the 4 EQIVA endpoints, with headroom: a full route
+  // 17 upstream routes + the 5 EQIVA endpoints, with headroom: a full route
   // table makes httpd_register_uri_handler fail silently in the log only.
   ssl_config.httpd.max_uri_handlers = 32;
   ssl_config.httpd.max_open_sockets = 4;
@@ -522,6 +522,7 @@ void WebServerManager::setupRoutes() {
       {"/eqiva/action", HTTP_POST, handleEqivaAction, this},
       {"/eqiva/pair", HTTP_POST, handleEqivaPair, this},
       {"/eqiva/settings", HTTP_POST, handleEqivaSettings, this},
+      {"/eqiva/forget", HTTP_POST, handleEqivaForget, this},
 
       // Catch-all (must be last)
       {"/*", HTTP_GET, handleRootOrHash, this}};
@@ -2957,6 +2958,37 @@ esp_err_t WebServerManager::handleEqivaSettings(httpd_req_t *req) {
   httpd_resp_set_type(req, "application/json");
   const std::string rendered =
       JsonBuilder::object().addBool("success", true).addNumber("pollIntervalSec", instance->m_eqivaController->pollInterval()).toStringUnformatted();
+  httpd_resp_send(req, rendered.c_str(), rendered.length());
+  return ESP_OK;
+}
+
+esp_err_t WebServerManager::handleEqivaForget(httpd_req_t *req) {
+  WebServerManager *instance = getInstance(req);
+  if (!instance->basicAuth(req)) {
+    return sendAuthFailure(req);
+  }
+  if (!instance->m_eqivaController) {
+    return sendJsonError(req, "EQIVA controller is not running", "503 Service Unavailable");
+  }
+
+  const char *parseError = nullptr;
+  JsonGuard body = parseJsonBody(req, parseError);
+  if (!body) {
+    return sendJsonError(req, parseError);
+  }
+  const cJSON *confirm = cJSON_GetObjectItemCaseSensitive(body.get(), "confirm");
+  if (confirm == nullptr || !cJSON_IsTrue(confirm)) {
+    // Erasing the credential un-pairs the door and cannot be undone from this
+    // device, so a stray POST or a browser prefetch must not do it.
+    return sendJsonError(req, "Pass \"confirm\":true to erase the stored lock credential");
+  }
+
+  const bool forgotten = instance->m_eqivaController->forgetLocks();
+  JsonBuilder response = JsonBuilder::object();
+  response.addBool("success", forgotten);
+  response.addBool("registered", instance->m_eqivaController->snapshot().registered);
+  httpd_resp_set_type(req, "application/json");
+  const std::string rendered = response.toStringUnformatted();
   httpd_resp_send(req, rendered.c_str(), rendered.length());
   return ESP_OK;
 }

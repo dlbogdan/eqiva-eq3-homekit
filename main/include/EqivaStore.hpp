@@ -59,6 +59,26 @@ public:
     bool valid() const {
       return magic == kMagic && version == kVersion;
     }
+    /**
+     * @brief Make the record unusable, keeping the key material from lingering.
+     *
+     * A plain `LockRecord{}` does not invalidate anything: the default member
+     * initialisers write the magic and version back, and valid() tests only
+     * those two fields. Every removal therefore has to call this, or the slot
+     * still reads as a stored lock after discard(), remove() and compaction.
+     */
+    LockRecord &clear() {
+      magic = 0;
+      version = 0;
+      address.fill(0);
+      userKey.fill(0);
+      serial.fill(0);
+      name.fill(0);
+      userId = 255;
+      flags = 0;
+      reserved = 0;
+      return *this;
+    }
     bool hasAddress() const {
       return (flags & HasAddress) != 0U;
     }

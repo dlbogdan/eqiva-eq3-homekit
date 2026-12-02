@@ -106,6 +106,12 @@ bool EqivaController::begin() {
     enqueueReconcile(s.targetState);
   });
 
+  // The snapshot drives two things the bench reads: /eqiva/status and the poll
+  // interval gate in workerLoop(). Without this, a board that has a credential
+  // in NVS reports registered=false after every reboot and never polls, because
+  // m_last is only ever refreshed by a pairing.
+  refreshSnapshotRecord();
+
   if (xTaskCreate(workerThunk, "eqiva_ble", kWorkerStackWords * 4, this, kWorkerPriority, &m_task) != pdPASS) {
     ESP_LOGE(TAG, "Failed to create BLE worker task");
     m_task = nullptr;
@@ -146,6 +152,10 @@ void EqivaController::workerLoop() {
       continue;
     }
     handleJob(job);
+    // A job can change what is stored - a confirmed pairing, a discarded one -
+    // so the record fields of the snapshot are refreshed with it. The heap and
+    // stack figures in snapshot() are sampled per call; these belong to the lock.
+    refreshSnapshotRecord();
     lastJobAtMs = uptimeMs();
   }
 }
@@ -199,6 +209,10 @@ void EqivaController::handleJob(const Job &job) {
       ESP_LOGE(TAG, "Could not persist the pending credential; refusing to pair");
       return;
     }
+    // Refresh now, not only at the end of the session: while the request is in
+    // flight, /eqiva/status has to say that a pairing is pending, because that
+    // is what tells an observer to read the state rather than pair again.
+    refreshSnapshotRecord();
     record = staged;
     action = eqiva::ble::Action::Pair;
   } else {
@@ -341,6 +355,13 @@ void EqivaController::refreshSnapshotRecord() {
     m_last.userId = record.userId;
     m_last.credentialConfirmed = record.hasUserKey() && !record.pending();
     m_last.pendingPairing = record.pending();
+  } else {
+    // Nothing is registered: the pairing fields have to say so rather than
+    // keep whatever the last confirmed or discarded record left behind.
+    m_last.address = {};
+    m_last.userId = 255;
+    m_last.credentialConfirmed = false;
+    m_last.pendingPairing = false;
   }
   m_last.pollIntervalSec = m_pollIntervalSec.load();
   m_last.persistentLink = m_runner.persistentConnection();
@@ -442,6 +463,26 @@ void EqivaController::setPollInterval(uint16_t seconds) {
 
 uint16_t EqivaController::pollInterval() const {
   return m_pollIntervalSec.load();
+}
+
+bool EqivaController::forgetLocks() {
+  const size_t attempted = m_store.lockCount();
+  bool removed = true;
+  // remove() compacts the store, so the records shift under a walking index:
+  // clear slot 0 until the store reports empty instead.
+  for (size_t attempt = 0; attempt < attempted + 1 && m_store.lockCount() > 0; ++attempt) {
+    removed = m_store.remove(0) && removed;
+  }
+  m_credentialSuspect.store(false);
+  // Without a credential every remembered bolt position is worthless; report
+  // unknown rather than the last state we proved for a lock we no longer hold.
+  m_verifiedState.store(LockManager::UNKNOWN);
+  m_verifiedAtMs.store(0);
+  writeEventLockState(LockManager::UNKNOWN, LockManager::UNKNOWN, LockManager::INTERNAL);
+  refreshSnapshotRecord();
+  ESP_LOGW(TAG, "Forget requested: %zu record(s) held, %zu left after clearing NVS", attempted,
+           m_store.lockCount());
+  return removed && m_store.lockCount() == 0;
 }
 
 void EqivaController::setPersistentConnection(bool persistent) {

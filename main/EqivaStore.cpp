@@ -83,7 +83,7 @@ bool EqivaStore::loadLocked() {
   }
 
   m_count = 0;
-  m_records.fill(LockRecord{});
+  m_records.fill(LockRecord{}.clear());
 
   uint8_t storedCount = 0;
   if (nvs_get_u8(m_handle, kCountKey, &storedCount) == ESP_OK) {
@@ -161,7 +161,7 @@ void EqivaStore::compactLocked() {
     }
     if (kept != index) {
       m_records[kept] = m_records[index];
-      m_records[index] = LockRecord{};
+      m_records[index] = LockRecord{}.clear();
       nvs_set_blob(m_handle, slotKey(kept).c_str(), &m_records[kept], sizeof(LockRecord));
       nvs_erase_key(m_handle, slotKey(index).c_str());
     }
@@ -335,7 +335,7 @@ bool EqivaStore::discard(size_t index) {
     if (index >= m_count || !openIfNeeded()) {
       break;
     }
-    m_records[index] = LockRecord{};
+    m_records[index] = LockRecord{}.clear();
     compactLocked();
     if (!writeCountLocked()) {
       break;
@@ -358,7 +358,7 @@ bool EqivaStore::remove(size_t index) {
       break;
     }
     ESP_LOGW(TAG, "Forgetting lock %u including its credential", static_cast<unsigned>(index));
-    m_records[index] = LockRecord{};
+    m_records[index] = LockRecord{}.clear();
     compactLocked();
     if (!writeCountLocked()) {
       break;

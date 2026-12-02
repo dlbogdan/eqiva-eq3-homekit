@@ -105,6 +105,15 @@ public:
   void setPollInterval(uint16_t seconds);
   uint16_t pollInterval() const;
 
+  /**
+   * @brief Erase every stored lock record and credential from NVS.
+   *
+   * Needed on the bench: a registration interrupted by a board reset after the
+   * pending credential was staged leaves a record that would otherwise steer
+   * every later poll and command at a lock nobody paired.
+   */
+  bool forgetLocks();
+
   /** Diagnostic mode for the milestone-1 comparison runs. */
   void setPersistentConnection(bool persistent);
 
