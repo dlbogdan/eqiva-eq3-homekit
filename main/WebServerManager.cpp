@@ -2863,7 +2863,7 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
     memory.addNumber("internalFree", snap.heapInternalFree);
     memory.addNumber("internalLargestBlock", snap.heapInternalLargest);
     memory.addNumber("internalLowWater", snap.heapInternalLowWater);
-    memory.addNumber("workerStackFreeWords", snap.workerStackFreeWords);
+    memory.addNumber("workerStackFreeBytes", snap.workerStackFreeBytes);
   });
 
   response.addBool("success", true);

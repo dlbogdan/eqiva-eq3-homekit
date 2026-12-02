@@ -72,7 +72,7 @@ public:
     uint32_t heapInternalFree = 0;
     uint32_t heapInternalLargest = 0;
     uint32_t heapInternalLowWater = 0;
-    uint32_t workerStackFreeWords = 0;
+    uint32_t workerStackFreeBytes = 0;
   };
 
   enum class Trigger : uint8_t {

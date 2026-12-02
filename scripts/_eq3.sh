@@ -149,8 +149,9 @@ eq3_summary() {
       "stage=\(.lastJob.stage)", "err=\(.lastJob.error)", "lock=\(.lastJob.lockStatus|eq)",
       "total=\(.lastJob.timingsMs.total)ms", "jobs=\(.counters.jobsRun)/\(.counters.jobsFailed)/\(.counters.jobsDropped)",
       "heap=\(.memory.internalFree)/\(.memory.internalLargestBlock)",
-      "low=\(.memory.internalLowWater)", "stack=\(.memory.workerStackFreeWords)",
+      "low=\(.memory.internalLowWater)", "stack=\(.memory.workerStackFreeBytes)",
       "ble=\(.lastJob.bleRssi // "-")dBm", "wifi=\(.lastJob.wifiRssi // "-")dBm",
-      "notify=\(.lastJob.notifyFragments // 0)", "cccd=\(.cccdMode // "-")"
+      "notify=\(.lastJob.notifyFragments // 0)", "cccd=\(.cccdMode // "-")",
+      (if .followUpInMs then "next=\(.followUpInMs)ms" else empty end)
     ] | join(" ")' <<<"$1"
 }
