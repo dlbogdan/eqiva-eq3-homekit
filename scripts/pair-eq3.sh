@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Register an EQIVA Key Card against the lock in front of you, then watch the
+# BLE worker until it reports a verdict.
+#
+#   pair-eq3.sh                 read the Key Card from the clipboard (pbpaste)
+#   pair-eq3.sh 'M1234567890ABK…'   pass it directly
+#   pair-eq3.sh -f card.txt     read it from a file
+#   pair-eq3.sh -y              send without the confirmation enter
+#
+# The Key Card is the whole payload from the eQ-3 app / QR code:
+# M<12 hex address>K<32 hex card key><optional 10 char serial>. Separators are
+# ignored by the board. A bare 32-hex card key is refused on purpose: without
+# the address the board cannot know which lock it is registering.
+#
+# Nothing here needs much typing on purpose - the payload comes from the
+# clipboard and the only keystroke before the request is Enter.
+set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/_eq3.sh"
+eq3_need curl
+eq3_need jq
+command -v pbpaste >/dev/null 2>&1 || true
+
+card=''
+card_file=''
+assume_yes=0
+while getopts "f:yh" opt; do
+  case $opt in
+    f) card_file=$OPTARG ;;
+    y) assume_yes=1 ;;
+    h) sed -n '2,18p' "$0"; exit 0 ;;
+    *) exit 2 ;;
+  esac
+done
+shift $((OPTIND - 1))
+[ $# -gt 0 ] && card=$1
+
+if [ -z "$card" ] && [ -n "$card_file" ]; then
+  card=$(cat "$card_file")
+fi
+if [ -z "$card" ] && command -v pbpaste >/dev/null 2>&1; then
+  card=$(pbpaste || true)
+fi
+card=${card//$'\r'/}
+card=${card//$'\n'/}
+if [ -z "$card" ]; then
+  echo "no Key Card: copy the payload from the eQ-3 app, then run pair-eq3.sh" >&2
+  echo "(or pair-eq3.sh 'M...K...' / pair-eq3.sh -f card.txt)" >&2
+  exit 2
+fi
+
+# Same split the firmware does: 'M' + 12 hex address + 'K' + exactly 32 hex
+# card key + an optional 10 character serial from [0-9A-Z]. The serial is not
+# hex - real eQ-3 payloads start it with "NEQ" - so the 32-hex field boundary
+# is fixed by position, and the regex follows the firmware rather than guessing.
+flat=$(printf '%s' "$card" | tr -d '[:space:]-_.:' | tr '[:lower:]' '[:upper:]')
+if [[ $flat =~ ^M[0-9A-F]{12}K[0-9A-F]{32}[0-9A-Z]{10}$ ]]; then
+  echo "parsed: address=${flat:1:12}  card key=${flat:14:32}  serial=${flat:46:10}"
+elif [[ $flat =~ ^M[0-9A-F]{12}K[0-9A-F]{32}$ ]]; then
+  echo "parsed: address=${flat:1:12}  card key=${flat:14:32}  serial=-"
+elif [[ $flat =~ ^[0-9A-F]{32}$ ]]; then
+  echo "that is a bare card key with no lock address; the board will refuse it." >&2
+  echo "use the full payload from the QR code: M<12 hex>K<32 hex><serial>" >&2
+  exit 2
+else
+  echo "does not look like a Key Card payload (want M<12 hex>K<32 hex>[serial])" >&2
+  echo "first characters: ${flat:0:12}…  length=${#flat}" >&2
+  exit 2
+fi
+
+host=$(eq3_host) || exit 1
+before=$(eq3_get_status "$host") || {
+  echo "board $host not answering" >&2
+  rm -f "$EQ3_HOST_FILE"
+  exit 1
+}
+echo "board $host  registered=$(jq -r '.registered' <<<"$before")  pending=$(jq -r '.pendingPairing' <<<"$before")"
+
+echo
+echo "Put the lock in pairing mode: hold its open button about 5 s until it signals."
+if [ "$assume_yes" != 1 ]; then
+  read -r -p "Then press Enter to send the registration (Ctrl-C to abandon): " _
+fi
+
+# The endpoint parses the body as JSON (cJSON), not as a form: a form-encoded
+# --data-urlencode is rejected with 400 "Failed to parse JSON body", and that
+# looks like a card problem when it is only a content problem. jq builds the
+# body, so a payload with odd characters still arrives intact.
+body=$(jq -Rn --arg card "$card" --arg name "${EQ3_USER:-ESP_HOMEKIT}" \
+  '{card:$card,name:$name}')
+posted=$(eq3_post_json "$host" /eqiva/pair "$body") || {
+  echo "FAIL the board refused the request before queuing (message above)" >&2
+  eq3_record "pair result=http-refused payload=${flat:1:12}"
+  exit 1
+}
+queued=$(jq -r '.queued' <<<"$posted" 2>/dev/null || printf '%s' "$posted")
+echo "queued: $queued"
+eq3_record "pair host=$host queued=$queued addr=${flat:1:12} serial=${flat:46:10}"
+[ "$queued" = true ] || {
+  echo "FAIL the board refused the payload before queuing (see its console log)" >&2
+  exit 1
+}
+
+deadline=$((SECONDS + ${EQ3_TIMEOUT:-180}))
+while [ $SECONDS -lt $deadline ]; do
+  sleep 2
+  json=$(eq3_get_status "$host") || continue
+  eq3_archive "$host" "$json"
+  printf '%s\n' "$(eq3_summary "$json")"
+  if [ "$(jq -r '.credentialConfirmed' <<<"$json")" = true ]; then
+    echo "PASS credential confirmed: user=$(jq -r '.userId' <<<"$json") total=$(jq -r '.lastJob.timingsMs.total' <<<"$json")ms"
+    echo "     check the eQ-3 app for a new user named ${EQ3_USER:-ESP_HOMEKIT}"
+    eq3_record "pair result=confirmed"
+    exit 0
+  fi
+  error=$(jq -r '.lastJob.error' <<<"$json")
+  stage=$(jq -r '.lastJob.stage' <<<"$json")
+  if [ "$error" != ok ] && [ "$(jq -r '.pendingPairing' <<<"$json")" != true ]; then
+    echo "FAIL registration failed at stage=$stage error=$error"
+    echo "     nothing was stored; the lock was not left with a half-used slot"
+    eq3_record "pair result=failed stage=$stage error=$error"
+    exit 1
+  fi
+  if [ "$(jq -r '.pendingPairing' <<<"$json")" = true ] && [ "$error" != ok ]; then
+    echo "UNKNOWN the request reached the lock ($stage, $error) and the credential is kept pending." >&2
+    echo "     do not pair again yet: a status read proves whether the slot was taken." >&2
+    echo "     run: act-eq3.sh s" >&2
+    eq3_record "pair result=unknown stage=$stage error=$error"
+    exit 1
+  fi
+done
+
+echo "TIMEOUT no verdict within ${EQ3_TIMEOUT:-180}s; last state above. Do not re-pair: read status first."
+eq3_record "pair result=timeout"
+exit 1

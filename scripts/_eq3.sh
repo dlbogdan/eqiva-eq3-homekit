@@ -1,0 +1,155 @@
+# shellcheck shell=bash
+# Shared helpers for the eq3-* bench scripts. Sourced, not run.
+#
+# Why a library: all three entry points need the same "find the board, talk to
+# it, log what happened" behaviour, and while carrying a laptop and a lock the
+# last thing wanted is typing an IP address.
+
+EQ3_LOG_DIR=${EQ3_LOG_DIR:-/tmp/eqiva}
+EQ3_HOST_FILE=${EQ3_HOST_FILE:-$HOME/.eq3host}
+EQ3_BOOT_LOG=${EQ3_BOOT_LOG:-$EQ3_LOG_DIR/tinys3_boot.log}
+EQ3_CALL_LOG=$EQ3_LOG_DIR/eq3_cli.log
+EQ3_STATUS_LOG=$EQ3_LOG_DIR/eq3_status.jsonl
+
+eq3_need() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "missing dependency: $1" >&2
+    return 1
+  }
+}
+
+# Prints the candidate board addresses, best guess first:
+#   1. EQ3_HOST, for when you already know it
+#   2. the address that last answered, kept in ~/.eq3host
+#   3. the lease the board reported in its own boot log
+eq3_candidates() {
+  local seen=' '
+  local host
+  for host in "${EQ3_HOST:-}" "$(cat "$EQ3_HOST_FILE" 2>/dev/null || true)" \
+              "$(sed 's/\x1b\[[0-9;]*m//g' "$EQ3_BOOT_LOG" 2>/dev/null \
+                  | tr -d '\r' | grep -a 'sta ip: ' \
+                  | sed -n 's/.*sta ip: \([0-9.]*\).*/\1/p' | tail -1)"; do
+    [ -n "$host" ] || continue
+    case $seen in *" $host "*) continue ;; esac
+    seen="$seen$host "
+    printf '%s\n' "$host"
+  done
+}
+
+# A GET on /eqiva/status is the cheapest proof that a candidate is the board:
+# the answer is JSON and only this firmware serves that path.
+eq3_probe() {
+  curl -fsS --max-time "${1:-2}" "http://${2}/eqiva/status" 2>/dev/null |
+    grep -q '"success"'
+}
+
+# Resolves and remembers the board address. EQ3_HOST is honoured exactly: if
+# you typed an address, a different board must not be substituted behind your
+# back. Only when nothing was specified does it use the cache, the address from
+# the board's own boot log, and then one /24 scan, because the lease changes on
+# every restart and a scan needs no typing.
+eq3_host() {
+  if [ -n "${EQ3_HOST:-}" ]; then
+    if eq3_probe 3 "$EQ3_HOST"; then
+      printf '%s\n' "$EQ3_HOST" >"$EQ3_HOST_FILE"
+      printf '%s\n' "$EQ3_HOST"
+      return 0
+    fi
+    echo "EQ3_HOST=$EQ3_HOST is not answering on /eqiva/status" >&2
+    return 1
+  fi
+
+  local host
+  while read -r host; do
+    [ -n "$host" ] || continue
+    if eq3_probe 2 "$host"; then
+      printf '%s\n' "$host" >"$EQ3_HOST_FILE"
+      printf '%s\n' "$host"
+      return 0
+    fi
+  done < <(eq3_candidates)
+
+  local prefix
+  prefix=$(eq3_candidates | head -1 | sed -n 's/^\([0-9]*\.[0-9]*\.[0-9]*\.\).*/\1/p')
+  [ -n "$prefix" ] || prefix=$(ipconfig getifaddr en0 2>/dev/null | sed -n 's/^\([0-9]*\.[0-9]*\.[0-9]*\.\).*/\1/p')
+  [ -n "$prefix" ] || {
+    echo "no board found: set EQ3_HOST=10.9.30.x or plug the board in and boot it" >&2
+    return 1
+  }
+  echo "probing ${prefix}1-254 for the board..." >&2
+  seq 1 254 | xargs -P 40 -I{} sh -c \
+    "curl -fsS --max-time 1 'http://$prefix{}/eqiva/status' 2>/dev/null | grep -q '\"success\"' && echo $prefix{}" |
+    head -1 | while read -r host; do
+      printf '%s\n' "$host" >"$EQ3_HOST_FILE"
+      printf '%s\n' "$host"
+    done
+}
+
+# One line per command, always, so the bench has a record of what was asked and
+# what the board said, even when the terminal was closed straight after.
+eq3_record() {
+  mkdir -p "$EQ3_LOG_DIR"
+  printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >>"$EQ3_CALL_LOG"
+}
+
+# Archive every status snapshot: the timing and memory tables in BENCH.md are
+# built out of this file, not out of what was on screen at the time.
+eq3_archive() {
+  mkdir -p "$EQ3_LOG_DIR"
+  printf '{"at":"%s","host":"%s","status":%s}\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$1" "$2" >>"$EQ3_STATUS_LOG"
+}
+
+eq3_get_status() {
+  curl -fsS --max-time 3 "http://$1/eqiva/status"
+}
+
+# Name the lock's own status code (eqiva enum) for one-off messages.
+eq3_lock_name() {
+  case ${1:-} in
+    -1) echo none ;; 0) echo unknown ;; 1) echo moving ;;
+    2) echo unlocked ;; 3) echo locked ;; 4) echo opened ;;
+    *) echo "$1" ;;
+  esac
+}
+
+# POST a JSON body and show the board's own answer. The endpoints answer with a
+# JSON error message even on 4xx, and plain `curl -f` throws that away, which
+# leaves "curl: (22) 400" as the only clue when the real reason is on the board.
+eq3_post_json() {
+  local host=$1 path=$2 json=$3 out http
+  out=$(curl -sS --max-time 5 -X POST -H 'Content-Type: application/json' \
+        --data-binary "$json" -w $'\n%{http_code}' "http://$host$path" 2>&1) || {
+    echo "request to $path failed: $out" >&2
+    return 1
+  }
+  http=${out##*$'\n'}
+  out=${out%$'\n'*}
+  if [ "${http:0:1}" != 2 ]; then
+    echo "HTTP $http from $path: $(jq -r '.error // .message // "no message"' <<<"$out" 2>/dev/null || printf '%s' "$out")" >&2
+    return 1
+  fi
+  printf '%s\n' "$out"
+}
+
+# Compact single-line form of a status snapshot, for watching while walking.
+# Both state numbers are spelled out: verifiedState is HomeKit's (0 unlocked,
+# 1 locked, 2 jammed, 3 unknown, 4/5 in motion, -1 never verified) and
+# lastJob.lockStatus is what the lock itself reported (0 unknown, 1 moving,
+# 2 unlocked, 3 locked, 4 opened, -1 nothing read). Those two enums differ, so
+# printing bare numbers invites a wrong reading of a pass as a failure.
+eq3_summary() {
+  jq -r '
+    def hk: {"-1":"never","0":"unlocked","1":"locked","2":"jammed","3":"unknown",
+             "4":"unlocking","5":"locking"}[.|tostring] // (.|tostring);
+    def eq: {"-1":"none","0":"unknown","1":"moving","2":"unlocked","3":"locked",
+             "4":"opened"}[.|tostring] // (.|tostring);
+    [
+      "reg=\(.registered)", "conf=\(.credentialConfirmed)", "pend=\(.pendingPairing)",
+      "state=\(.verifiedState|hk)", "addr=\(.address // "-")", "user=\(.userId // "-")",
+      "stage=\(.lastJob.stage)", "err=\(.lastJob.error)", "lock=\(.lastJob.lockStatus|eq)",
+      "total=\(.lastJob.timingsMs.total)ms", "jobs=\(.counters.jobsRun)/\(.counters.jobsFailed)/\(.counters.jobsDropped)",
+      "heap=\(.memory.internalFree)/\(.memory.internalLargestBlock)",
+      "low=\(.memory.internalLowWater)", "stack=\(.memory.workerStackFreeWords)",
+      "ble=\(.lastJob.bleRssi // "-")dBm", "wifi=\(.lastJob.wifiRssi // "-")dBm"
+    ] | join(" ")' <<<"$1"
+}

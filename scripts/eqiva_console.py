@@ -41,18 +41,20 @@ def main() -> int:
             if not ports:
                 time.sleep(0.3)
                 continue
-            with serial.Serial(ports[0], 115200, timeout=0.2) as s:
+            opened += 1
+            with serial.Serial(ports[0], 115200, timeout=0.5) as s:
                 # IO0 must be released before any reset edge, or the ROM wins.
                 s.dtr = False
                 s.rts = False
-                opened += 1
                 if args.reset:
                     s.rts = True
                     time.sleep(0.2)
                     s.rts = False
                 print(f"\n=== {ports[0]} (open #{opened}) ===", flush=True)
-                stop = min(time.time() + 20.0, end)
-                while time.time() < stop:
+                # One handle for the whole run. Closing and reopening every
+                # twenty seconds puts another reset edge on EN, which reboots
+                # the chip in the middle of whatever the run is measuring.
+                while time.time() < end:
                     chunk = s.read(4096)
                     if chunk:
                         sys.stdout.write(chunk.decode("utf-8", errors="replace"))
