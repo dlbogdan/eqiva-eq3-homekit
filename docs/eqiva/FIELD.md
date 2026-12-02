@@ -95,22 +95,30 @@ printed line. `pair-eq3.sh` reads the clipboard itself.
 
 ## 2a. Pairing from the phone alone, no laptop
 
-Measured with an iPhone on 2026-12-02, and rebuilt the same day so the portal hands
-the phone over by itself, the way a hotel portal does.
+Measured with an iPhone on 2026-12-02, end to end, on the build that hands the phone
+over by itself. What the phone sees, in order:
 
 1. Bring the **board** to the lock - the board does the Bluetooth, roughly a metre
    or two away. The phone only has to be talking to the board.
-2. Join the board's access point (`HK_…`). iOS opens its own portal window.
+2. Join the board's access point (`HK_…`, password from **Misc** if you changed it).
+   iOS opens its own portal window.
 3. If the board has no network yet: enter the home Wi-Fi credentials and save. The
-   board associates **before** it answers, so the page then navigates itself to
-   `http://<board-ip>/eqiva` and carries on there - it restarts the board, waits
-   for the board to answer again, and gets out of the way, leaving the pairing
-   card. Nothing to type, nothing to find.
-4. The board closes its own access point about twelve seconds after joining your
-   network, so the phone moves over to the home Wi-Fi on its own.
-5. If the board is already on your network, skip to Safari and open
-   `http://<board-ip>/eqiva` (on the access point that address is served too, so
-   the door-only path works with no home network at all).
+   board associates **before** it answers, then the page reloads and shows the
+   address it took on your network and one button, **Open the board in Safari**.
+   The access point does not close yet: it holds for up to 5 minutes, or until you
+   tap that button, or until the lock is registered - whichever comes first.
+4. Tap it. iOS offers to open the link in Safari (measured: it did so straight
+   away, no copy-paste needed). Safari loads `http://192.168.4.1/join` - the
+   **access point's** address, deliberately: while the phone is still on that
+   access point your home-network address cannot be reached, because the board does
+   not forward between its two interfaces. That visit closes the access point, so
+   the phone goes back to your own network, and the page counts down and then moves
+   to `http://<board-ip>/eqiva`. If the count runs out before the board answers,
+   the page has already put **Open the board now** on screen - tap it.
+5. Door-only path, no home network involved at all: join `HK_…` and open
+   `http://192.168.4.1/eqiva` in Safari. **Not** `http://<board-ip>`: raising the
+   access point drops the board's own Wi-Fi connection (BENCH check 19), so while
+   it is up the home-network address answers nothing.
 6. Hold the lock's button until it signals registration mode (step 3 below).
 7. Tap **Scan Key Card**. The phone's own camera sheet opens. Fill the frame with
    the QR, shoot. The page decodes it on the phone and shows the address and serial
@@ -120,15 +128,20 @@ the phone over by itself, the way a hotel portal does.
 
 Two rules that came from measuring rather than guessing:
 
-- **Never pair inside the iOS portal window.** Pressing **Scan Key Card** there
-  closed the window and the phone rejoined the home access point immediately, so
-  the photo never reached the page; the same control in Safari, on the same access
-  point, worked first time. The mechanism is not established - that window cannot
-  host the system camera sheet, and iOS leaves an internet-less network on its own
-  - and the rule holds either way, which is why the portal page does Wi-Fi only.
+- **Do the pairing in Safari, never inside the iOS portal window.** Pressing **Scan
+  Key Card** there closed the window and the phone rejoined the home access point
+  immediately, so the photo never reached the page; the same control in Safari, on
+  the same access point, worked first time. The mechanism is not established - that
+  window cannot host the system camera sheet - and the rule holds either way, which
+  is why the portal page does Wi-Fi only and hands over to Safari before anything
+  else. Links with `target="_blank"` or `target="_system"` do **not** escape that
+  window; the hand-off that does work is the board answering Apple's connectivity
+  probe as connected, which is what the success panel triggers.
 - The setup access point is not simply disabled after setup. It is what gets you
   back into a board whose network stopped working, so it returns whenever the
-  station is down, and Misc -> **Start AP** raises it deliberately.
+  station is down, and Misc -> **Start AP** raises it deliberately. Note what that
+  costs while it is up: the station interface is dropped, so the board is only at
+  `192.168.4.1` (BENCH check 19).
 
 Notes from the way the code is written:
 
