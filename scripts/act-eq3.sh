@@ -27,16 +27,39 @@ eq3_need curl
 eq3_need jq
 
 cccd=${EQ3_CCCD:-}
-if [ "${1:-}" = "-c" ]; then
-  cccd=${2:-}
-  if [ "$cccd" != write ] && [ "$cccd" != skip ]; then
-    echo "usage: act-eq3.sh [-c write|skip] s|u|l" >&2
-    exit 2
-  fi
-  shift 2
+what=''
+# Options accepted anywhere: `-c` after the verb is the natural thing to type,
+# and a silently ignored flag would mean the log says write while the run was a
+# skip, or the other way round.
+while [ $# -gt 0 ]; do
+  case $1 in
+    -c)
+      [ $# -ge 2 ] || { echo "-c wants write or skip" >&2; exit 2; }
+      cccd=$2
+      shift 2
+      ;;
+    -h)
+      sed -n '2,25p' "$0"
+      exit 0
+      ;;
+    -*)
+      echo "unknown option $1 (act-eq3.sh -h)" >&2
+      exit 2
+      ;;
+    *)
+      if [ -n "$what" ]; then
+        echo "one of s|u|l expected, got a second word: $1" >&2
+        exit 2
+      fi
+      what=$1
+      shift
+      ;;
+  esac
+done
+if [ -n "$cccd" ] && [ "$cccd" != write ] && [ "$cccd" != skip ]; then
+  echo "-c wants write or skip, got $cccd" >&2
+  exit 2
 fi
-
-what=${1:-}
 case $what in
   s | status) action=status; want=-1 ;;
   u | unlock) action=unlock; want=2 ;;   # 2 = Unlocked, 3 = Locked, 1 = Moving
@@ -59,7 +82,8 @@ pending=$(jq -r '.pendingPairing' <<<"$before")
 
 if [ -n "$cccd" ]; then
   applied=$(eq3_post_json "$host" /eqiva/settings "{\"cccdMode\":\"$cccd\"}") || exit 1
-  echo "cccdMode=$(jq -r '.cccdMode // \"?\"' <<<"$applied")"
+  mode=$(jq -r '.cccdMode // "unknown"' <<<"$applied")
+  echo "cccdMode=$mode"
 fi
 
 # A pending credential is a legitimate thing to act on: after power loss in the

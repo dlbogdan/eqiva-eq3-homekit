@@ -25,19 +25,46 @@ card=''
 card_file=''
 assume_yes=0
 cccd=${EQ3_CCCD:-}
-while getopts "f:yhc:" opt; do
-  case $opt in
-    f) card_file=$OPTARG ;;
-    y) assume_yes=1 ;;
-    c) cccd=$OPTARG ;;
-    h) sed -n '2,20p' "$0"; exit 0 ;;
-    *) exit 2 ;;
+# Hand-written rather than getopts on purpose: getopts stops at the first
+# non-option, so `pair-eq3.sh PAYLOAD -c skip` silently ignored -c and ran in the
+# default mode while the log looked like a skip run. Options are accepted
+# anywhere, and an unrecognised dash-word is an error, not a card.
+while [ $# -gt 0 ]; do
+  case $1 in
+    -f)
+      [ $# -ge 2 ] || { echo "-f wants a file name" >&2; exit 2; }
+      card_file=$2
+      shift 2
+      ;;
+    -y)
+      assume_yes=1
+      shift
+      ;;
+    -c)
+      [ $# -ge 2 ] || { echo "-c wants write or skip" >&2; exit 2; }
+      cccd=$2
+      shift 2
+      ;;
+    -h)
+      sed -n '2,20p' "$0"
+      exit 0
+      ;;
+    -*)
+      echo "unknown option $1 (pair-eq3.sh -h)" >&2
+      exit 2
+      ;;
+    *)
+      if [ -n "$card" ]; then
+        echo "two Key Card payloads given; using the first" >&2
+      else
+        card=$1
+      fi
+      shift
+      ;;
   esac
 done
-shift $((OPTIND - 1))
-[ $# -gt 0 ] && card=$1
 if [ -n "$cccd" ] && [ "$cccd" != write ] && [ "$cccd" != skip ]; then
-  echo "-c wants write or skip" >&2
+  echo "-c wants write or skip, got $cccd" >&2
   exit 2
 fi
 
@@ -80,8 +107,8 @@ before=$(eq3_get_status "$host") || {
   rm -f "$EQ3_HOST_FILE"
   exit 1
 }
-echo "board $host  registered=$(jq -r '.registered' <<<"$before")  pending=$(jq -r '.pendingPairing' <<<"$before")  cccd=$(jq -r '.cccdMode // "-"' <<<"$before")  jobs_done=$runs"
-runsBefore="$runs"
+runsBefore=$(jq -r '.counters.jobsRun' <<<"$before")
+echo "board $host  registered=$(jq -r '.registered' <<<"$before")  pending=$(jq -r '.pendingPairing' <<<"$before")  cccd=$(jq -r '.cccdMode // "-"' <<<"$before")  jobs_done=$runsBefore"
 if [ -n "$cccd" ]; then
   applied=$(eq3_post_json "$host" /eqiva/settings "{\"cccdMode\":\"$cccd\"}") || exit 1
   echo "cccdMode=$(jq -r '.cccdMode // "?"' <<<"$applied")"
