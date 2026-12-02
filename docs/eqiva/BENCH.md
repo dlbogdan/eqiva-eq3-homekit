@@ -16,31 +16,67 @@ purpose, and a cell is only filled with a number that came off the bench.
 
 ## How a run is executed
 
+The bench scripts in `scripts/` are the intended way to drive milestone 1: they
+find the board without typing its address, print one line per snapshot, and
+append every snapshot to `/tmp/eqiva/eq3_status.jsonl`, which is what the timing
+and memory tables below are built from.
+
+```sh
+./scripts/status-eq3.sh              # one snapshot: registration, last job, heap
+./scripts/status-eq3.sh -w           # keep watching until Ctrl-C
+./scripts/pair-eq3.sh                # Key Card comes from the clipboard (pbpaste)
+./scripts/act-eq3.sh s               # status read over BLE, no motion
+./scripts/act-eq3.sh u | l           # unlock / lock: the bolt will move
+```
+
+The board address is resolved from `EQ3_HOST`, then `~/.eq3host`, then the
+`sta ip:` line in the board's own boot log, then one scan of the local /24. A
+`curl` of the raw API still works; the bodies must be JSON, because the
+endpoints parse the body with cJSON - a form-encoded `--data-urlencode` is
+answered with 400 "Failed to parse JSON body", which looks like a card problem
+and is only a content problem.
+
 ```sh
 idf.py -p /dev/cu.usbmodem* flash monitor
 
-# The TinyS3 bench firmware serves plain HTTP on port 80. The boot log
-# reports the port if TLS is enabled or a different port is configured.
-B=http://<board-ip>
-
+B=http://<board-ip>            # plain HTTP on port 80; no TLS, no auth
 curl -s $B/eqiva/status | python3 -m json.tool
 
 # register a Key Card (pairing mode first: hold the lock's open button 5 s)
-curl -s -X POST -d '{"card":"M...K...NEQ...","name":"ESP_HOMEKIT"}' $B/eqiva/pair
+curl -s -X POST -H 'Content-Type: application/json' \
+  -d '{"card":"M...K...NEQ...","name":"ESP_HOMEKIT"}' $B/eqiva/pair
 
 # actuation and reads
-curl -s -X POST -d '{"action":"lock"}'   $B/eqiva/action
-curl -s -X POST -d '{"action":"unlock"}' $B/eqiva/action
-curl -s -X POST -d '{"action":"status"}' $B/eqiva/action
+curl -s -X POST -H 'Content-Type: application/json' -d '{"action":"lock"}'   $B/eqiva/action
+curl -s -X POST -H 'Content-Type: application/json' -d '{"action":"unlock"}' $B/eqiva/action
+curl -s -X POST -H 'Content-Type: application/json' -d '{"action":"status"}' $B/eqiva/action
 
 # poll interval (0 = command only) and the held-link diagnostic mode
-curl -s -X POST -d '{"pollIntervalSec":300}'  $B/eqiva/settings
-curl -s -X POST -d '{"persistentLink":true}'  $B/eqiva/settings
+curl -s -X POST -H 'Content-Type: application/json' -d '{"pollIntervalSec":300}' $B/eqiva/settings
+curl -s -X POST -H 'Content-Type: application/json' -d '{"persistentLink":true}' $B/eqiva/settings
+
+# erase the stored credential, e.g. after an interrupted registration
+curl -s -X POST -H 'Content-Type: application/json' -d '{"confirm":true}' $B/eqiva/forget
 ```
 
 The boot log is the primary record: opening the serial port resets the chip and
 it prints the app's log from the start (see `BUILD_RECORD.md`). A capture script
-is enough; no monitor or buttons.
+is enough; no monitor or buttons. `scripts/eqiva_console.py` needs pyserial,
+which is only in the ESP-IDF environment:
+
+```sh
+~/.espressif/python_env/idf5.5_py3.14_env/bin/python scripts/eqiva_console.py 240 --reset \
+  > /tmp/eqiva/tinys3_boot.log 2>&1 &
+```
+
+The bench board has no NFC reader attached but is still configured as PN532, so
+it prints `Error establishing PN532 connection` every few seconds. Until the
+"None" reader option is decided (see `PLAN.md`), filter it rather than trusting
+an unfiltered console:
+
+```sh
+grep -avE 'Pn532Reader|NfcManager' /tmp/eqiva/tinys3_boot.log
+```
 
 Every session already logs one line with all stage timings, the RSSI pair and
 the outcome (`EqivaBle`), so the serial log is the primary record and
@@ -71,6 +107,21 @@ On the TinyS3, `--before usb_reset --after watchdog_reset` successfully flashed
 the app without touching the board. When it is already in the ROM loader, use
 `--before no_reset`. `--after hard_reset` left the TinyS3 in the ROM loader
 during the recovery run; `waiting for download` confirms that state.
+
+## Checks that need no lock
+
+Run before the acceptance table, because each one is a way to lose an afternoon
+without a lock in range. All on the TinyS3, 2026-12-02.
+
+| # | Check | Pass criterion | Result |
+| --- | --- | --- | --- |
+| R1 | NimBLE host syncs with the controller | boot log: `NimBLE host synced with the controller` | pass, 1415 ms after boot |
+| R2 | A session against an unreachable address fails honestly | `stage=scan error=peer-not-found`, total ≈ 5000 ms, no crash, Wi-Fi still up | pass, 5002 ms |
+| R3 | `/eqiva/status` answers during a BLE job | HTTP 200 while a 5 s scan runs, `wifiRssi` reported | pass, −55/−57 dBm |
+| R4 | Failed registration stores nothing | `Staged pairing…` then `Dropped unconfirmed pairing record`, and after a reboot the boot log lists no lock | pass |
+| R5 | Interrupted registration can be cleared | `POST /eqiva/forget {"confirm":true}` → `{"success":true,"registered":false}`, empty after reboot | pass (needed a store fix, see `BUILD_RECORD.md`) |
+| R6 | Pairing in flight is visible | `/eqiva/status` shows `registered:true pendingPairing:true` while the session runs | pass |
+| R7 | Snapshot survives a reboot | after reset, `registered`/`pendingPairing` match NVS and polling is armed | pass (same fix as R5) |
 
 ## Acceptance checks
 
@@ -122,9 +173,15 @@ and the worker never drops below 1 KiB free.
 | Point in sequence | internal free | largest block | low water | worker stack free |
 | --- | --- | --- | --- | --- |
 | TinyS3 boot, Wi-Fi associated, before registration (second LAN check) | 69,227 B | 31,744 B | 39,828 B | 12,796 B |
-| after 1 session | | | | |
+| TinyS3 after one full session that failed at scan (pair, 5002 ms) | 67,519 B | 31,744 B | 39,828 B | 12,324 B |
+| TinyS3 same, sampled repeatedly around that session | 67,495–67,599 B | 31,744 B | 39,828 B | 11,880–12,740 B |
 | after 100 sessions | | | | |
 | after 5 min soak with polling | | | | |
+
+The since-boot low water did not move across the first session, and the largest
+internal block stayed at 31,744 B, so the NimBLE host's pools were allocated
+before the sample rather than during a session. That is one data point, not a
+leak verdict; the 100-run row is what closes it.
 
 ## Lock battery
 

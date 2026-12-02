@@ -366,6 +366,88 @@ needed when the application never starts, because that also takes the serial
 port down. Once the chip is in the loader, flash with `--before no_reset --after
 watchdog_reset` and no button press is needed again.
 
+## First BLE sessions on hardware — 2026-12-02, TinyS3
+
+The first `POST /eqiva/pair` on the bench board failed at `Stage::Radio` with
+`radio-unavailable`, which meant no BLE session had ever run. Three defects were
+found by measurement; all three are now fixed and re-measured.
+
+**1. The NimBLE host task drained its event queue without running the events**
+(`components/eqiva_ble/src/runner.cpp`). Its loop was
+`ble_npl_eventq_get(dflt, FOREVER);` and discarded the result, so every event -
+including the host's own start event - was removed from the queue and dropped on
+the floor. Evidence, in order:
+
+```
+[1371][I][BLE_INIT] BT controller compile version [51d9dfd]      ← controller init ran
+[1409][I][EqivaBle] NimBLE port initialised, bt_controller_status=2   ← 2 = ENABLED
+[4411][E][EqivaBle] never synced after 3000 ms; bt_controller_status=2 ble_hs_synced=0 nimble_host_task=present
+[5412][E][EqivaBle] ble_hs_start() on the host task: ran=0        ← probe event never ran
+```
+
+`bt_controller_status=2` is `ESP_BT_CONTROLLER_STATUS_ENABLED` (enum is
+idle=0, inited=1, enabled=2), so the radio was fine; a probe event posted to the
+default queue never executed, which localised the fault to the host task loop
+rather than the controller or coexistence. Fix: the task body is now
+`nimble_port_run()`, which dequeues *and runs* each event. After the fix:
+
+```
+[1415][I][EqivaBle] NimBLE host synced with the controller
+[9497][W][EqivaBle] ff:ff:ff:ff:ff:ff not seen within 5000 ms
+[9499][I][EqivaBle] status ff:ff:ff:ff:ff:ff -> scan/peer-not-found total=5003ms ...
+```
+
+The diagnostic probe was removed after use; the sync-wait and the
+`bt_controller_status`/`ble_hs_synced`/task-presence error line stay, because a
+session that fails at `Stage::Radio` is otherwise unexplainable from the console.
+
+**2. `EqivaStore` could not delete a record.** `LockRecord` default-initialises
+`magic`/`version`, and `valid()` tests only those two fields, so the
+`m_records[index] = LockRecord{}` used by `discard()`, `remove()` and
+`compactLocked()` produced a record that still read as stored. Consequences
+measured on the bench: a registration interrupted by a board reset stayed in NVS
+across reboots and drove a 5-second scan at `ff:ff:ff:ff:ff:ff` on every poll
+tick; `forget` reported success while `lockCount()` stayed at 1; and a fourth
+aborted staging would have found no free slot. Fix: `LockRecord::clear()` zeroes
+the magic (and the key material), and every removal path uses it. Verified: after
+a failed pair the record is dropped in place, and after a reboot the boot log
+lists no lock at all.
+
+**3. `/eqiva/status` lied after a reboot.** The snapshot's record fields were
+only refreshed by a pairing, so a board with a credential in NVS reported
+`registered:false`, and `workerLoop()` gates its poll timer on that same field -
+so it also never polled. Fix: refresh at `begin()` and after every job; also
+clear the pairing fields when no record is found, and refresh right after a
+pending credential is staged so an in-flight pairing shows `pendingPairing:true`
+instead of looking idle.
+
+New endpoint for the bench: `POST /eqiva/forget {"confirm":true}` erases the
+stored records and credentials (a bare `POST` is refused, because it un-pairs the
+door). Verified:
+
+```
+$ curl -X POST -d '{}' -H 'Content-Type: application/json' .../eqiva/forget
+{"success":false,"error":"Pass \"confirm\":true to erase the stored lock credential"}
+$ curl -X POST -d '{"confirm":true}' -H 'Content-Type: application/json' .../eqiva/forget
+{"success":true,"registered":false}
+```
+
+Also corrected in the bench scripts: the endpoints parse their body as JSON, so
+the form-encoded `-d` examples in `BENCH.md` were answered with 400 "Failed to
+parse JSON body" - that looked like a rejected Key Card and was only a content
+problem. `scripts/eqiva_console.py` also used to close and reopen the port every
+20 seconds, and each reopen put a reset edge on EN (`rst:0x15
+(USB_UART_CHIP_RESET)`), which rebooted the board in the middle of a pairing; it
+now holds one handle for the whole capture.
+
+What is proven by this session: NimBLE host up and synced, scan started and
+timed out cleanly, per-stage timing line emitted, credential staging and
+rollback correct, and internal heap/stack sampled after a session
+(`internalFree≈67.5 KB`, `largest≈31 KB`, `lowWater≈39.8 KB`, worker stack
+high-water ≈12 KB bytes). What is still not proven: anything that needs a real
+lock - discovery, subscribe, session init, command, and a verified terminal
+state.
+
 ## Configuration as resolved for the bench target
 
 `sdkconfig.defaults` plus `sdkconfig.defaults.esp32s3` (both tracked) resolve to:
