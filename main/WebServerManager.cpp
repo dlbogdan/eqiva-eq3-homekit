@@ -1591,6 +1591,7 @@ esp_err_t WebServerManager::handleHandoff(httpd_req_t *req) {
       "soon as it can.</p>"
       "<p><a href=\"" + target + "\">Open the board</a></p>"
       "<p>If it does not load, wait a second and tap it again.</p>"
+      "<p>Or copy this address into Safari: <code>" + target + "</code></p>"
       "<p style=\"opacity:.7\">The camera that reads the Key Card QR works in Safari, not "
       "inside the window iOS opens for a network login.</p>"
       "</body></html>";
@@ -1839,8 +1840,17 @@ void WebServerManager::captivePortalSaveTask(void *pvParameters) {
     JsonBuilder res = JsonBuilder::object();
     res.addBool("success", true);
     res.addString("message", "Configuration saved successfully.");
+    // The address this very page is being served from. Absolute and named here
+    // rather than derived in the page, because inside iOS's captive-network window
+    // the document's host is Apple's: a relative href in that window copies out as
+    // `http://captive.apple.com/join` - a link to Apple. Measured on the bench
+    // (2026-12-02): tapping it still reached the board (that window resolves names
+    // through our DNS), but copying it and pasting it into Safari was useless.
+    const std::string apUrl = std::string("http://") + WiFi.softAPIP().toString().c_str();
+
     res.withObject("data", [&](JsonBuilder &data) {
       data.addString("ip_addr", ipAddr.c_str());
+      data.addString("ap_url", apUrl.c_str());
     });
 
     std::string response = res.toStringUnformatted();

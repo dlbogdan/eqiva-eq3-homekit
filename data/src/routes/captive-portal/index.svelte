@@ -45,6 +45,15 @@
 	let acquiredIP = $state(
 		handoff?.get('joined') === '1' ? (handoff.get('ip') ?? '') : ''
 	);
+	// The access point's own address, sent by the board in the save answer and carried
+	// through the reload. Needed because this page is rendered inside iOS's
+	// captive-network window, whose document host is Apple's: anything relative here
+	// copies out of that window as a `captive.apple.com` link. Measured on the bench
+	// (2026-12-02), when the link copied from the button read
+	// `http://captive.apple.com/join`.
+	let apHost = $state(
+		handoff?.get('joined') === '1' ? (handoff.get('ap') ?? '') : ''
+	);
 	// Both deliberately read the value from the URL once: they say whether this page
 	// load is the one that follows a successful save, which cannot change later.
 	// svelte-ignore state_referenced_locally
@@ -68,6 +77,14 @@
 	// reach - measured on the bench (2026-12-02), "awkward and useless".
 	const boardUrl = $derived(
 		acquiredIP && acquiredIP !== '0.0.0.0' ? `http://${acquiredIP}/eqiva` : ''
+	);
+
+	// The handoff link, absolute on purpose (see apHost): relative, and iOS's captive
+	// window copies it as a link to captive.apple.com.
+	const joinUrl = $derived(
+		apHost
+			? `${apHost.startsWith('http') ? apHost : `http://${apHost}`}/join`
+			: '/join'
 	);
 
 	// Derived values for NFC/Ethernet presets
@@ -226,6 +243,7 @@
 			const result = await saveCaptivePortalConfig(payload);
 			if (result.success) {
 				acquiredIP = result.data.ip_addr;
+				apHost = result.data.ap_url ?? '';
 				saveMessage = result.message;
 				saved = true;
 				// Reload this page, on the same origin, carrying the address along. Two
@@ -242,7 +260,7 @@
 				//    window's Cancel into Done - and only then does a link leave the
 				//    window for Safari.
 				if (acquiredIP && acquiredIP !== '0.0.0.0') {
-					const next = `${window.location.pathname}?joined=1&ip=${encodeURIComponent(acquiredIP)}`;
+					const next = `${window.location.pathname}?joined=1&ip=${encodeURIComponent(acquiredIP)}${apHost ? `&ap=${encodeURIComponent(apHost)}` : ''}`;
 					setTimeout(() => window.location.replace(next), 300);
 				}
 			} else {
@@ -290,13 +308,22 @@
 					     seen on the bench (2026-12-02). /join is served by the access point, so
 					     it always loads; the visit is what tells the board the person is ready,
 					     it answers with the home-network address, and it closes the access point
-					     so the phone goes home and can actually reach that address. No target
-					     attribute: `target="_blank"` and `target="_system"` both keep a link
-					     inside iOS's window. -->
-					<a class="btn btn-primary" href="/join">Open the board in Safari</a>
+					     so the phone goes home and can actually reach that address. Absolute
+					     rather than relative, because in iOS's captive window the document host
+					     is Apple's and a relative href copies out as
+					     `http://captive.apple.com/join` - measured on the bench (2026-12-02).
+					     No target attribute: `target="_blank"` and `target="_system"` both keep
+					     a link inside iOS's window. -->
+					<a class="btn btn-primary" href={joinUrl}>Open the board in Safari</a>
 					<div class="text-sm">
-						Its access point closes as soon as you do, and the page then moves to
+						That closes the board&rsquo;s access point, so your phone goes back to
+						your own network, and the page then moves to
 						<span class="font-mono select-all">{boardUrl}</span>
+					</div>
+					<div class="text-sm">
+						If the button stays inside this window, copy this address into Safari
+						instead:
+						<span class="font-mono select-all">{joinUrl}</span>
 					</div>
 				{:else}
 					<div class="text-sm">
