@@ -3,6 +3,7 @@
 	import { saveCaptivePortalConfig, rebootDevice, scanWiFi } from '$lib/services/api';
 	import type { CaptivePortalConfig, WiFiNetwork, EthConfig, NfcGpioPinsPreset } from '$lib/types/api';
 	import HardwareConfig from '$lib/components/HardwareConfig.svelte';
+	import EqivaPairing from '$lib/components/EqivaPairing.svelte';
     import { diff } from '$lib/utils/objDiff';
 
 	const colorOptions = [
@@ -493,3 +494,12 @@
 		{/if}
 	</div>
 </div>
+
+<!-- The lock card sits outside the config form on purpose: pairing works over
+     the access point with no home network configured, and nothing here must be
+     swallowed by the form's submit. -->
+{#if !saved}
+	<div class="mt-4">
+		<EqivaPairing />
+	</div>
+{/if}
