@@ -50,6 +50,9 @@
 	// it invites setting MISO/MOSI to real GPIOs that the firmware will never
 	// claim, and makes a correct I2C config look wrong.
 	const isI2cReader = $derived(nfcReaderType === 2);
+	// Reader type 3 means the board has no NFC hardware: no pins to configure, no
+	// presets, and no reader to be "connected" or not.
+	const nfcDisabled = $derived(nfcReaderType === 3);
 	const pinLabels = $derived(
 		isI2cReader
 			? ['SDA Pin', 'SCL Pin', '', '']
@@ -94,7 +97,7 @@
 	<div class="py-2 px-3 bg-base-100 rounded-lg">
 		<div class="flex items-center justify-between mb-2">
 			<p class="text-sm font-medium">NFC Reader</p>
-			{#if nfcConnected !== undefined && !isCaptivePortal}
+			{#if nfcConnected !== undefined && !isCaptivePortal && !nfcDisabled}
 				<div class="flex items-center gap-2">
 					<span class="relative flex h-2.5 w-2.5">
 						{#if nfcConnected}
@@ -123,8 +126,16 @@
 				<option value={0}>PN532</option>
 				<option value={1}>PN7161</option>
 				<option value={2}>ST25R3916 (I2C)</option>
+				<option value={3}>None</option>
 			</select>
 		</div>
+		{#if nfcDisabled}
+			<p class="text-xs opacity-60 mb-2">
+				No NFC reader: no reader pins are claimed and nothing is polled. The
+				lock is operated from the Apple Home app and its state comes from the
+				lock itself.
+			</p>
+		{:else}
 		<div class="form-control mb-2">
 			<label class="label" for="nfcPreset">
 				<span class="label-text text-xs">Preset</span>
@@ -203,6 +214,7 @@
 				port that is SDA&nbsp;=&nbsp;2, SCL&nbsp;=&nbsp;1.
 			</p>
 		{/if}
+		{/if}
 		{#if nfcReaderType === 1}
 			<div class="grid grid-cols-2 gap-2 mb-2">
 				<div class="form-control">
@@ -231,6 +243,7 @@
 				</div>
 			</div>
 		{/if}
+    {#if !nfcDisabled}
     <div class="flex items-center justify-between py-2 px-3 bg-base-200 rounded-lg">
       <div>
         <p class="text-sm font-medium">Fast NFC Polling</p>
@@ -243,6 +256,7 @@
 		disabled={loading}
       />
     </div>
+    {/if}
 	</div>
 
 	<!-- Ethernet Configuration -->

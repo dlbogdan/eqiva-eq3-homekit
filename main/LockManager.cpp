@@ -212,7 +212,11 @@ void LockManager::setTargetState(uint8_t state, Source source) {
     EventLockState s{
       .currentState = m_currentState,
       .targetState = m_targetState,
-      .source = LockManager::INTERNAL
+      // Carry the real origin. A subscriber cannot tell a Home app button press
+      // apart from the boot notification or the momentary re-lock timer unless
+      // this says so, and stamping INTERNAL on everything forces anyone who
+      // wants to act on human intent to act on machine intent too.
+      .source = static_cast<uint8_t>(source)
     };
     std::array<uint8_t, sizeof(EventLockState)> d{};
     size_t d_len = alpaca::serialize(s, d);
@@ -258,6 +262,11 @@ void LockManager::overrideState(uint8_t c_state, uint8_t t_state, Source source)
     EventLockState s{
       .currentState = static_cast<uint8_t>(m_currentState),
       .targetState = static_cast<uint8_t>(m_targetState),
+      // overrideState is a report of state, not a request to move the bolt, so it
+      // stays INTERNAL whatever the reporter claimed to be. This matters: the
+      // HomeKit service constructor publishes an override at startup, and that
+      // one carries targetState=LOCKED, which is exactly the boot message that
+      // must never reach the motor.
       .source = LockManager::INTERNAL
     };
     std::array<uint8_t, sizeof(EventLockState)> d{};

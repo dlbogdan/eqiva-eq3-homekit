@@ -115,7 +115,9 @@ public:
      * `unlocked` and the following session in the same job ran the motor for
      * 7.6 s and reported `locked`.
      * With this off those paths only read and publish what the lock says. An
-     * explicit lock/unlock arriving over /eqiva/action is unaffected.
+     * explicit lock/unlock arriving over /eqiva/action is unaffected, and so is a
+      * target state that came from a person: the Home app, an NFC tag, MQTT. The
+      * gate is on the board deciding for itself, not on requests.
      *
      * This byte used to be reserved and was zero, so records written by the
      * previous firmware load it as off; kVersion stays 1 so pollIntervalSec

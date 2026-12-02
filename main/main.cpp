@@ -215,6 +215,7 @@ void setup() {
   const char *readerName = miscConfig.nfcReaderType == 0   ? "PN532 (SPI)"
                            : miscConfig.nfcReaderType == 1 ? "PN7160"
                            : miscConfig.nfcReaderType == 2 ? "ST25R3916 (I2C)"
+                           : miscConfig.nfcReaderType == 3 ? "none"
                                                            : "UNKNOWN";
   ESP_LOGI(TAG, "NFC reader type: %s (%u)", readerName, miscConfig.nfcReaderType);
   if (miscConfig.nfcReaderType == 1) {

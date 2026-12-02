@@ -83,6 +83,22 @@ const char *homeLockStateName(uint8_t state) {
   }
 }
 
+/** LockManager::Source as words. Who asked decides whether we may act. */
+const char *lockSourceName(uint8_t source) {
+  switch (source) {
+    case LockManager::INTERNAL:
+      return "the lock layer itself";
+    case LockManager::HOMEKIT:
+      return "HomeKit";
+    case LockManager::NFC:
+      return "an NFC tag";
+    case LockManager::MQTT:
+      return "MQTT";
+    default:
+      return "an unknown source";
+  }
+}
+
 }  // namespace
 
 EqivaController::EqivaController(EqivaStore &store) : m_store(store) {}
@@ -101,9 +117,14 @@ bool EqivaController::begin() {
 
   m_pollIntervalSec.store(m_store.settings().pollIntervalSec);
   m_autoActuation.store(m_store.settings().autoActuation != 0U);
-  ESP_LOGW(TAG, "Auto-actuation is %s: a target state from the lock layer only refreshes what we report, "
-                "the board does not move the bolt on its own",
-           m_autoActuation.load() ? "ENABLED" : "OFF");
+  if (m_autoActuation.load()) {
+    ESP_LOGW(TAG, "Auto-actuation is ENABLED: any target state may move the bolt, including "
+                  "the one the lock layer publishes at boot");
+  } else {
+    ESP_LOGW(TAG, "Auto-actuation is OFF: a target state the lock layer produces by itself "
+                  "(boot, momentary re-lock) only refreshes what we report; an explicit request "
+                  "from HomeKit, an NFC tag or MQTT still actuates");
+  }
 
   if (!eqiva::ble::Runner::startHost()) {
     // Registration and diagnostics stay useful without the radio, and the
@@ -111,12 +132,16 @@ bool EqivaController::begin() {
     ESP_LOGE(TAG, "NimBLE host did not start; lock sessions will report RadioUnavailable");
   }
 
-  // Every consumer of a target-state change ends up here. Reading is always
-  // safe, so a broadcast always buys a fresh read of the truth; moving the bolt
-  // on someone else's target state is what auto-actuation gates, because the
-  // broadcasts include the boot notification (targetState=LOCKED) and the
-  // momentary-unlock timer, and this board restarts on every flash, on every
-  // serial-console open and on any watchdog.
+  // Every consumer of a target-state change ends up here. Reading is always safe,
+  // so a broadcast always buys a fresh read of the truth. Whether it may also move
+  // the bolt depends on who asked. A person asked - a Home app button, an NFC tag,
+  // an MQTT command - and the answer is yes. The lock layer asking on its own is
+  // what auto-actuation gates: the boot notification carries targetState=LOCKED,
+  // the momentary re-lock timer does the same, and this board restarts on every
+  // flash, every serial-console open and any watchdog. LockManager used to stamp
+  // every publish INTERNAL, which made those two cases indistinguishable from a
+  // Home app press; it now carries the real origin, and so the gate can be here
+  // instead of on everything.
   m_hw_action_event = AppEventLoop::subscribe(HW_EVENT, HW_ACTION, [&](const uint8_t *data, size_t size) {
     if (data == nullptr || size == 0) {
       return;
@@ -128,14 +153,16 @@ bool EqivaController::begin() {
       ESP_LOGE(TAG, "Failed to deserialize hardware action: %s", ec.message().c_str());
       return;
     }
-    if (!m_autoActuation.load()) {
-      ESP_LOGW(TAG, "Lock layer asked for %s; auto-actuation is off, so this is a read, not a command",
-               homeLockStateName(s.targetState));
+    const bool asked_by_a_person = s.source != LockManager::INTERNAL;
+    if (!asked_by_a_person && !m_autoActuation.load()) {
+      ESP_LOGW(TAG, "%s asked for %s; auto-actuation is off, so this is a read, not a command",
+               lockSourceName(s.source), homeLockStateName(s.targetState));
       enqueueStatus();
       return;
     }
-    ESP_LOGI(TAG, "Lock layer asked for %s and auto-actuation is on: reconciling toward it",
-             homeLockStateName(s.targetState));
+    ESP_LOGI(TAG, "%s asked for %s: reconciling toward it (auto-actuation %s)",
+             lockSourceName(s.source), homeLockStateName(s.targetState),
+             m_autoActuation.load() ? "on" : "off");
     enqueueReconcile(s.targetState);
   });
 

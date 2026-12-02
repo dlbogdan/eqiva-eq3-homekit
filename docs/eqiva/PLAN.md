@@ -64,10 +64,16 @@ same three mistakes are not repeated:
 ## State policy decisions
 These are the behaviours the acceptance criteria talk about, as implemented:
 
-- **Reconcile before commanding.** A target-state change becomes a status read
-  first; the command is only sent when that fresh read says the bolt is not
-  where it should be. The `HW_ACTION` that `LockManager::begin()` publishes at
-  boot therefore costs a read, not a motion.
+- **Reconcile before commanding, and only for a request.** A target-state change
+  becomes a status read first; the command is only sent when that fresh read says
+  the bolt is not where it should be. `HW_ACTION` now carries the *origin* of the
+  target state (`LockManager::Source` was already in the event struct but every
+  publish stamped it `INTERNAL`), so the board can tell a Home app button press
+  from its own housekeeping. The `HW_ACTION` that `LockManager::begin()`
+  publishes at boot carries `INTERNAL` and costs a read, not a motion; one that
+  comes from HomeKit, an NFC tag or MQTT is a named request and actuates.
+  `Settings::autoActuation` (default off) is the extra switch that also lets the
+  board's own housekeeping - boot, the momentary re-lock timer - move the bolt.
 - **Only lock-reported status is published.** `LOCK_UPDATE_STATE` is published
   from a completed session that carried a `STATUS_INFO`, never from a guess.
 - **Link failure is not a fault.** Unreachable, timeout or lost-link keeps the
@@ -136,6 +142,31 @@ Wire HomeKit target changes to the controller and verified current state back to
 HomeKit. Tests: two rapid commands, a command during a poll, the vendor app
 holding the only connection, an ambiguous motor timeout. Acceptance includes
 HomeKit staying reachable during BLE work and never publishing a guessed state.
+
+Both halves of that wiring turned out to be upstream paths that already exist and
+are now provably distinguishable, so the milestone is smaller than it looked:
+
+- a Home app button press goes `LockTargetState::update()` ->
+  `LOCK_TARGET_STATE_CHANGED` (source `HOMEKIT`) -> `LockManager::setTargetState`
+  -> `HW_ACTION`, which the controller listens to;
+- a lock-reported state goes `LOCK_UPDATE_STATE` -> `LockManager` ->
+  `LOCK_STATE_CHANGED` -> the HomeKit characteristic, and that path publishes no
+  `HW_ACTION` at all, so a reported state cannot loop back into a command.
+
+What was missing was that `setTargetState` stamped every publish `INTERNAL`,
+which made a button press indistinguishable from the boot notification and the
+momentary re-lock timer, and forced the safety gate to refuse both together. It
+now forwards the real source. `overrideState` deliberately keeps stamping
+`INTERNAL`: it reports state, it does not ask for motion, and the HomeKit service
+constructor publishes one at startup carrying `targetState=LOCKED`.
+
+So with `autoActuation` off: Home app unlock moves the bolt, boot does not. That
+is the configuration the owner wants, and it is also the reason a board with no
+NFC reader is now a complete setup.
+
+The remaining milestone 2 work is the awkward cases, not the wiring: two rapid
+commands, a command arriving during a poll, the vendor app holding the only
+connection, and how an ambiguous motor timeout is shown in the Home app.
 
 ## Milestone 3: browser onboarding and soak
 

@@ -9,6 +9,8 @@ export type SystemInfo = {
   log_level: number,
   chip_model: number,
   nfc_connected: boolean,
+  /** 0 PN532, 1 PN7160, 2 ST25R3916, 3 no reader. Paired with nfc_connected. */
+  nfc_reader_type?: number,
   mqtt_connected: boolean,
   mqtt_error_code: number,
   mqtt_error_message?: string,

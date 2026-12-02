@@ -164,7 +164,13 @@
           </div>
           <div class="flex items-center justify-between py-2 px-3 bg-base-100 rounded-lg">
             <span class="text-sm text-base-content/70">NFC Module</span>
-            <span class="text-sm font-medium">{systemInfo?.nfc_connected ? "Connected" : "Disconnected"}</span>
+            <!-- With no reader configured, "Disconnected" reads like a fault:
+                 nothing is wired and nothing is being polled. -->
+            <span class="text-sm font-medium">
+              {systemInfo?.nfc_reader_type === 3
+                ? "Not configured"
+                : systemInfo?.nfc_connected ? "Connected" : "Disconnected"}
+            </span>
           </div>
           <div class="flex items-center justify-between py-2 px-3 bg-base-100 rounded-lg">
             <span class="text-sm text-base-content/70">MQTT broker</span>

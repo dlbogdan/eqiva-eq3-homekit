@@ -66,7 +66,7 @@ std::unique_ptr<ddk::Session> NfcManager::buildAuthSession() {
  *
  * @param readerDataManager Reference to the ReaderDataManager used to read and persist reader data.
  * @param nfcGpioPins Four GPIO pin numbers used for SPI communication (SS/CS, SCK, MISO, MOSI).
- * @param nfcReaderType 0 = PN532 (SPI), 1 = PN7160, 2 = ST25R3916 (I2C).
+ * @param nfcReaderType 0 = PN532 (SPI), 1 = PN7160, 2 = ST25R3916 (I2C), 3 = none.
  * @param nfcIrqPin IRQ pin for PN7160 (255 = unset).
  * @param nfcVenPin VEN pin for PN7160 (255 = unset).
  * @param hkAuthPrecomputeEnabled If true, enables HomeKit authentication precompute behavior.
@@ -90,6 +90,14 @@ NfcManager::NfcManager(NvsCredentialStore& readerDataManager,
       m_retryTaskHandle(nullptr)
 {
   std::copy(ECP_HEAD, ECP_HEAD + 8, m_ecpData.begin());
+  // With no reader there is no bus to claim, and acquiring the SPI/I2C pins
+  // anyway would take them away from anything else on the board that could use
+  // them, on top of being pointless. Returning here also skips the HomeKey event
+  // subscription below: its only job is to rebuild the reader's ECP data and
+  // invalidate the NFC auth cache, and with no reader there is neither.
+  if (nfcReaderType == NFC_NONE) {
+    return;
+  }
   if (nfcReaderType == ST25R3916) {
     pinAllocations.emplace(PinFunctions::SDA, GPIOAllocator::instance().acquire(gpio_num_t(nfcGpioPins[0]), GPIO_MODE_DISABLE, GPIOAllocator::PinRole::I2cSda, GPIOAllocator::PinConsumer::Nfc, "I2C_SDA"));
     pinAllocations.emplace(PinFunctions::SCL, GPIOAllocator::instance().acquire(gpio_num_t(nfcGpioPins[1]), GPIO_MODE_DISABLE, GPIOAllocator::PinRole::I2cScl, GPIOAllocator::PinConsumer::Nfc, "I2C_SCL"));
@@ -167,6 +175,13 @@ bool NfcManager::begin() {
         Utils::crc16a(m_ecpData.data(), 16, m_ecpData.data() + 16);
     } else if(readerGid.size() == 0) {
         std::fill(m_ecpData.begin(), m_ecpData.end(), 0);
+    }
+    if (m_nfcReaderType == NFC_NONE) {
+        // Deliberately not an error and deliberately no polling task: a board
+        // with no reader should boot quietly instead of retrying a bus that is
+        // not there.
+        ESP_LOGI(TAG, "NFC disabled: no reader, no reader pins, no polling task. HomeKit control only.");
+        return true;
     }
     if (m_nfcReaderType == 0) {
         m_reader = std::make_unique<Pn532Reader>(nfcGpioPins, m_ecpData);

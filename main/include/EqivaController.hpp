@@ -103,11 +103,11 @@ public:
   /**
    * @brief Read the lock and move the bolt if it is not at @p targetState.
    *
-   * Only for requests that came from a named actor - the bench endpoint or,
-   * later, HomeKit. The lock layer's own target-state broadcasts go through
-   * enqueueStatus() unless Settings::autoActuation has been turned on by an
-   * owner, because those broadcasts include the boot notification (which carries
-   * targetState=LOCKED) and the momentary re-lock timer.
+   * Only for requests that came from a named actor: the bench endpoint, a Home
+   * app button, an NFC tag, MQTT. The lock layer's own target-state broadcasts -
+   * the boot notification, which carries targetState=LOCKED, and the momentary
+   * re-lock timer - go through enqueueStatus() instead, unless an owner has
+   * turned Settings::autoActuation on.
    */
   bool enqueueReconcile(uint8_t targetState);
   /**

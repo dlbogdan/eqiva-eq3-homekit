@@ -22,7 +22,12 @@ namespace ddk { class Session; }
 enum ReaderType : uint8_t {
   PN532,
   PN7160,
-  ST25R3916
+  ST25R3916,
+  /**
+   * No NFC hardware at all. Named NFC_NONE rather than NONE because this is an
+   * unscoped enum in the global namespace and NONE is a common macro.
+   */
+  NFC_NONE = 3
 };
 
 class NfcManager {

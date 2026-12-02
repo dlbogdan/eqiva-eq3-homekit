@@ -60,7 +60,7 @@
 #define HK_AUTH_PRECOMPUTE_ENABLED true // Enable HomeKey auth precompute cache
 #endif
 #define NFC_FAST_POLLING_ENABLED false // Poll the PN532 more aggressively for faster tag detection
-#define NFC_READER_TYPE 0 // 0 = PN532, 1 = PN7160
+#define NFC_READER_TYPE 0 // 0 = PN532, 1 = PN7160, 2 = ST25R3916, 3 = none (HomeKit only)
 #define NFC_IRQ_PIN 255 // PN7160 IRQ pin (255 = unset)
 #define NFC_VEN_PIN 255 // PN7160 VEN pin (255 = unset)
 #define HS_STATUS_LED 255 // HomeSpan Status LED GPIO pin

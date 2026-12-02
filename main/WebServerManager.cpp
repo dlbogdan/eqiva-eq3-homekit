@@ -81,6 +81,12 @@ inline std::optional<std::string> check_pin_reassignment(uint8_t incoming_pin,
     GPIOAllocator::PinConsumer consumer = GPIOAllocator::PinConsumer::Hardware;
     GPIOAllocator::PinConsumer ignore_consumer = GPIOAllocator::PinConsumer::None;
     bool output_capable = true;
+    // With the reader set to none no NFC pin is ever claimed, so a change to one
+    // of these keys cannot collide with anything and must not be refused.
+    if ((key == "nfcGpioPins" || key == "nfcIrqPin" || key == "nfcVenPin") &&
+        nfcReaderType == NFC_NONE) {
+      return std::nullopt;
+    }
     if (key == "nfcGpioPins") {
       consumer = GPIOAllocator::PinConsumer::Nfc;
       ignore_consumer = GPIOAllocator::PinConsumer::Nfc;
@@ -1765,10 +1771,10 @@ esp_err_t WebServerManager::handleSaveCaptivePortalConfig(httpd_req_t *req) {
   }
 
   cJSON *nfcReaderTypeItem = cJSON_GetObjectItem(obj.get(), "nfcReaderType");
-  if (nfcReaderTypeItem && cJSON_IsNumber(nfcReaderTypeItem) && (nfcReaderTypeItem->valueint < 0 || nfcReaderTypeItem->valueint > 2)) {
+  if (nfcReaderTypeItem && cJSON_IsNumber(nfcReaderTypeItem) && (nfcReaderTypeItem->valueint < 0 || nfcReaderTypeItem->valueint > 3)) {
     httpd_resp_set_status(req, "400 Bad Request");
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_sendstr(req, "{\"success\":false,\"error\":\"Invalid nfcReaderType\"}");
+    httpd_resp_sendstr(req, "{\"success\":false,\"error\":\"Invalid nfcReaderType (0 PN532, 1 PN7160, 2 ST25R3916, 3 none)\"}");
     return ESP_FAIL;
   }
 
