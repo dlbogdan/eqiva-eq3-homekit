@@ -572,6 +572,17 @@ void WebServerManager::setupCaptivePortalRoutes() {
       {"/static/*", HTTP_GET, handleStaticFiles, this},
       {"/assets/*", HTTP_GET, handleStaticFiles, this},
 
+      // The EQIVA lock endpoints, so a phone joined to the access point can
+      // register a Key Card and actuate the lock without ever joining the home
+      // network first. Deliberately the same handlers as the LAN route table: one
+      // behaviour, one set of checks, no captive-portal-only variant to drift.
+      // Pairing from here is what the portal's "Register a lock" card drives.
+      {"/eqiva/status", HTTP_GET, handleEqivaStatus, this},
+      {"/eqiva/action", HTTP_POST, handleEqivaAction, this},
+      {"/eqiva/pair", HTTP_POST, handleEqivaPair, this},
+      {"/eqiva/settings", HTTP_POST, handleEqivaSettings, this},
+      {"/eqiva/forget", HTTP_POST, handleEqivaForget, this},
+
       // The captive portal page itself
       {"/captive-portal", HTTP_GET, handleRootOrHash, this},
 
@@ -2924,6 +2935,20 @@ esp_err_t WebServerManager::handleEqivaPair(httpd_req_t *req) {
   const char *card = jsonStringField(body.get(), "card");
   if (card == nullptr) {
     return sendJsonError(req, "Missing 'card': the Key Card QR payload or card key");
+  }
+  // Same parser the worker uses, run here so a mis-read QR gets its actual
+  // reason instead of "Key Card rejected or worker queue full", which tells a
+  // phone nothing. The worker re-checks; this is only a better answer.
+  const eqiva::KeyCardParseResult parsed = eqiva::parseKeyCard(card);
+  if (!parsed.ok) {
+    return sendJsonError(req, parsed.error.empty() ? "The code is not a Key Card payload" : parsed.error.c_str());
+  }
+  if (!parsed.card.hasCardKey) {
+    return sendJsonError(req, "No card key found in that code");
+  }
+  if (!parsed.card.hasAddress) {
+    return sendJsonError(req,
+                         "That code carries a card key but no lock address; pairing on it could register the wrong door");
   }
   const char *name = jsonStringField(body.get(), "name");
   const std::string user = name != nullptr ? name : "ESP_HOMEKIT";
