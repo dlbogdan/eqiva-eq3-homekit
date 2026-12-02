@@ -6,6 +6,7 @@
 #   pair-eq3.sh 'M1234567890ABK…'   pass it directly
 #   pair-eq3.sh -f card.txt     read it from a file
 #   pair-eq3.sh -y              send without the confirmation enter
+#   pair-eq3.sh -c skip         set the CCCD experiment first (see act-eq3.sh)
 #
 # The Key Card is the whole payload from the eQ-3 app / QR code:
 # M<12 hex address>K<32 hex card key><optional 10 char serial>. Separators are
@@ -23,16 +24,22 @@ command -v pbpaste >/dev/null 2>&1 || true
 card=''
 card_file=''
 assume_yes=0
-while getopts "f:yh" opt; do
+cccd=${EQ3_CCCD:-}
+while getopts "f:yhc:" opt; do
   case $opt in
     f) card_file=$OPTARG ;;
     y) assume_yes=1 ;;
-    h) sed -n '2,18p' "$0"; exit 0 ;;
+    c) cccd=$OPTARG ;;
+    h) sed -n '2,20p' "$0"; exit 0 ;;
     *) exit 2 ;;
   esac
 done
 shift $((OPTIND - 1))
 [ $# -gt 0 ] && card=$1
+if [ -n "$cccd" ] && [ "$cccd" != write ] && [ "$cccd" != skip ]; then
+  echo "-c wants write or skip" >&2
+  exit 2
+fi
 
 if [ -z "$card" ] && [ -n "$card_file" ]; then
   card=$(cat "$card_file")
@@ -73,7 +80,12 @@ before=$(eq3_get_status "$host") || {
   rm -f "$EQ3_HOST_FILE"
   exit 1
 }
-echo "board $host  registered=$(jq -r '.registered' <<<"$before")  pending=$(jq -r '.pendingPairing' <<<"$before")"
+echo "board $host  registered=$(jq -r '.registered' <<<"$before")  pending=$(jq -r '.pendingPairing' <<<"$before")  cccd=$(jq -r '.cccdMode // "-"' <<<"$before")  jobs_done=$runs"
+runsBefore="$runs"
+if [ -n "$cccd" ]; then
+  applied=$(eq3_post_json "$host" /eqiva/settings "{\"cccdMode\":\"$cccd\"}") || exit 1
+  echo "cccdMode=$(jq -r '.cccdMode // "?"' <<<"$applied")"
+fi
 
 echo
 echo "Put the lock in pairing mode: hold its open button about 5 s until it signals."
@@ -101,10 +113,34 @@ eq3_record "pair host=$host queued=$queued addr=${flat:1:12} serial=${flat:46:10
 }
 
 deadline=$((SECONDS + ${EQ3_TIMEOUT:-180}))
+attempted=-1
 while [ $SECONDS -lt $deadline ]; do
   sleep 2
   json=$(eq3_get_status "$host") || continue
   eq3_archive "$host" "$json"
+
+  # lastJob is only replaced when a job finishes, so a board that queued our
+  # request and is still working shows the previous attempt's stage/error.
+  # Deciding from that snapshot blamed the previous failure on this attempt and
+  # then advised a forget. Wait until the job counter passes the value read
+  # before the POST: from then on the stage and error are this attempt's.
+  runs=$(jq -r '.counters.jobsRun' <<<"$json")
+  if [ "$runs" -le "$runsBefore" ]; then
+    if [ "$(jq -r '.pendingPairing' <<<"$json")" = true ] && [ "$attempted" != "$((runsBefore + 1))" ]; then
+      attempted=$((runsBefore + 1))
+      printf '     attempt %s queued, waiting for it to finish (up to %ss)\n' "$attempted" "${EQ3_TIMEOUT:-180}"
+    fi
+    continue
+  fi
+  if [ "$attempted" != "$runs" ]; then
+    attempted="$runs"
+    stage=$(jq -r '.lastJob.stage' <<<"$json")
+    if [ "$stage" = none ]; then
+      # The record is staged before the job starts, so pending plus a stale
+      # counter is the in-progress case; anything else needs the fresh result.
+      continue
+    fi
+  fi
   printf '%s\n' "$(eq3_summary "$json")"
   if [ "$(jq -r '.credentialConfirmed' <<<"$json")" = true ]; then
     echo "PASS credential confirmed: user=$(jq -r '.userId' <<<"$json") total=$(jq -r '.lastJob.timingsMs.total' <<<"$json")ms"

@@ -448,6 +448,91 @@ high-water ≈12 KB bytes). What is still not proven: anything that needs a real
 lock - discovery, subscribe, session init, command, and a verified terminal
 state.
 
+## First attempts against real locks — 2026-12-02, subscribe stage
+
+Two real Key Cards parsed correctly and the payload format is now confirmed:
+`M<12 hex address>K<32 hex card key><10 char serial>`, the serial being of the
+form `AAA0000000`. The short code printed under the QR in the eQ-3 app is that
+serial **alone**, with no card key in it, so it cannot be paired with - the first
+two attempts failed on that, in the script, not on the radio.
+
+With a real card in hand, the session got further than any bench run and stopped
+in one place:
+
+```
+[61723][I][EqivaCtrl] Queuing registration for 00:1a:22:18:44:e2
+[67368][I][EqivaBle] chr def=1040 val=1041 props=0x0a uuid=3141dd40-15db-11e6-a24b-0002a5d5c51b
+[67518][I][EqivaBle] chr def=1056 val=1057 props=0x1a uuid=359d4820-15db-11e6-82bd-0002a5d5c51b
+[67818][I][EqivaBle] dsc handle=1072 uuid=0x2902
+[68018][W][EqivaBle] lock refused the CCCD write at handle 1072: GATT status 261
+[69068][I][EqivaBle] link closed, reason=526 (0x20e)
+[69069][I][EqivaBle] pair 00:1a:22:18:44:e2 -> subscribe/subscribe-failed total=7336ms
+                      scan=3941ms connect=1194ms discover=849ms sub=0ms
+```
+
+Confirmed by this: scan finds the lock, the link comes up, and the EQIVA service
+plus **both** characteristics are discovered - write `3141dd40…` at value handle
+1041 (properties 0x0a = read|write) and notify `359d4820…` at value handle 1057
+(properties 0x1a = read|write|notify). The lock's ATT table therefore matches
+what the reference implementations assume.
+
+Confirmed failure: the notify characteristic has a client config descriptor
+(0x2902, handle 1072) but the lock answers a GATT Write Request to it with
+GATT status 261 = 0x105 = `ATT_INSUFFICIENT_AUTHEN`, and then closes the link
+with GAP reason 0x20e = `BLE_HS_HCI_ERR(BLE_ERR_CONN_REJ_SECURITY)`. That reason
+code is not an incidental teardown: it is "connection rejected for security
+reasons", so the lock objects to the unauthenticated write and hangs up.
+
+Unknown, and the next bench round decides it: whether the lock notifies without
+that CCCD write. Nothing in the evidence so far shows a notification ever
+arriving, and nothing excludes it.
+
+What the reference does, read after the fact (`eqiva-esp/components/eqiva_key_ble`,
+GPLv3, behavioural reference only - no code taken): inside
+`ESP_GATTC_SEARCH_CMPL_EVT` it calls `esp_ble_gattc_register_for_notify()` and
+then, on the next line, `init()`, which starts the nonce exchange. It never
+waits for, inspects, or even handles the registration callback - the handler
+labelled `ESP_GATTC_SEARCH_RES_EVT` is commented as the register-for-notify case
+and does nothing. A working client therefore does not depend on that write
+succeeding. NimBLE agrees with this on the delivery side: an incoming ATT Handle
+Notification goes to the application through `ble_att_svr_rx_notify` →
+`ble_gap_notify_rx_event` with no prior local registration while `BLE_SM_LVL` is
+0, and `ble_gattc_register_for_notification()` is only a helper that discovers
+descriptors and writes the CCCD for you.
+
+Changes made as a result, all measurement-shaped rather than speculative:
+
+- `subscribe()` no longer treats a refused CCCD as fatal. It logs which of the
+  four distinct faults occurred (call refused, no reply, lock refused, no CCCD
+  at all), distinguishes `Timeout` from `SubscribeFailed` so a lock that hangs up
+  mid-ATT is not mistaken for one that rejects the write, and continues into the
+  session if the link is still up. The session stage then answers the real
+  question, as `init()` does in the reference.
+- `cccdMode` (`write` | `skip`), settable over `/eqiva/settings`, for the one
+  experiment that separates "the lock notifies anyway" from "it never does":
+  `skip` sends nothing but service and characteristic discovery, so any
+  notification received is unprompted.
+- A notification counter per session (`notify=N` on the summary line,
+  `lastJob.notifyFragments` in `/eqiva/status`), because a count, not a log
+  pattern, is what decides that experiment.
+- A diagnostic read of the notify characteristic in `skip` mode. Its properties
+  allow read; if it answers with the lock's message, a value-polling path exists,
+  and if it answers empty or refuses, that option is closed with evidence.
+- Disconnect reason logged at INFO with its name, and GATT statuses named
+  (`ATT_INSUFFICIENT_AUTHEN` rather than 261), because the difference between
+  "the lock rejected this attribute" and "the lock rejected us" is the whole
+  diagnosis.
+
+Also fixed while reading the run: `pair-eq3.sh` classified every failure with a
+pending record as `UNKNOWN … do not pair again`, which was wrong. The worker
+discards the pending record for any failure before the command stage, and it
+publishes the error a few milliseconds before that discard, so the 2-second poll
+regularly caught the in-between state and talked the operator out of the retry
+that was correct. The script now re-reads once and reports `FAIL` (nothing
+stored, no user slot taken, re-press and rerun) unless the failure is at
+`stage=command`, which is the only case where a retry really would burn a second
+user slot.
+
 ## Configuration as resolved for the bench target
 
 `sdkconfig.defaults` plus `sdkconfig.defaults.esp32s3` (both tracked) resolve to:

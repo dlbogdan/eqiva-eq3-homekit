@@ -65,6 +65,20 @@ Session and crypto:
   the motor started; the authoritative observation is `STATUS_INFO`
   (status values 0 unknown, 1 moving, 2 unlocked, 3 locked, 4 opened;
   bit flags for battery-low and pairing-allowed).
+- GATT subscription, measured and cross-checked. Our NimBLE central: the notify
+  characteristic (value handle 1057, properties 0x1a = read|write|notify) has a
+  CCCD at handle 1072, and a Write Request to it is answered
+  `ATT_INSUFFICIENT_AUTHEN`; the lock then closes the link with GAP reason
+  0x20e (`BLE_ERR_CONN_REJ_SECURITY`). The ESPHome reference calls
+  `esp_ble_gattc_register_for_notify()` inside `ESP_GATTC_SEARCH_CMPL_EVT` and
+  then **immediately** calls `init()`, which starts the nonce exchange; it never
+  waits for, examines, or even handles `ESP_GATTC_REG_FOR_NOTIFY_EVT` (its
+  `SEARCH_RES_EVT` case is labelled with that event name and does nothing). So a
+  refused notification registration does not stop the reference, and a central
+  must not treat it as fatal either. NimBLE delivers an incoming ATT Handle
+  Notification without any prior local registration while `BLE_SM_LVL` is 0, and
+  `ble_gattc_register_for_notification()` is only a convenience that discovers
+  descriptors and writes the CCCD - it is not what enables delivery.
 - Key Card payload: `M<12 hex address>K<32 hex card key><10 char serial>`.
   Confirmed against two real cards on 2026-12-02 (serials of the form
   `AAA0000000`, not the `NEQ…` used in the host vectors). The short code printed
@@ -82,6 +96,8 @@ Session and crypto:
 
 | Open item | Why it matters | Evidence to collect |
 | --- | --- | --- |
+| Whether the lock sends notifications after refusing the CCCD write | The whole protocol is request/reply over notifications: if it does not notify, the central has to find another read path or pair first | `cccdMode=skip`, which sends nothing but service/characteristic discovery: `notify=N` on the session line counts fragments actually received |
+| Whether the notify characteristic is readable as a reply channel | Properties say read is allowed; if it returns the lock's message, polling a value could replace notifications | Diagnostic read of that handle in `skip` mode, logged as bytes |
 | Meaning of the `ANSWER_WITH_SECURITY` / `ANSWER_WITHOUT_SECURITY` bits | Distinguishing "wrong card" from "pairing mode expired" from "no free slot" | Raw first byte plus lock behaviour per injected case (expired pairing mode, full slot table, wrong card) on the bench |
 | Lock behaviour on a rejected credential (wrong user key) | Deciding whether a failed session means re-registration or a transient link problem | Connection outcome and any message before teardown |
 | State changes while disconnected | Whether an advertisement can trigger a status read instead of waiting for the next poll | Idle advertisement capture on both locks, plus button presses |

@@ -150,6 +150,7 @@ eq3_summary() {
       "total=\(.lastJob.timingsMs.total)ms", "jobs=\(.counters.jobsRun)/\(.counters.jobsFailed)/\(.counters.jobsDropped)",
       "heap=\(.memory.internalFree)/\(.memory.internalLargestBlock)",
       "low=\(.memory.internalLowWater)", "stack=\(.memory.workerStackFreeWords)",
-      "ble=\(.lastJob.bleRssi // "-")dBm", "wifi=\(.lastJob.wifiRssi // "-")dBm"
+      "ble=\(.lastJob.bleRssi // "-")dBm", "wifi=\(.lastJob.wifiRssi // "-")dBm",
+      "notify=\(.lastJob.notifyFragments // 0)", "cccd=\(.cccdMode // "-")"
     ] | join(" ")' <<<"$1"
 }

@@ -90,6 +90,29 @@ Typical session: 10–40 s. The script gives up at 180 s
 | `UNKNOWN ... kept pending ... run: act-eq3.sh s` | the request reached the lock and the outcome is unproven | **do not pair again**; run `./scripts/act-eq3.sh s` — a second pairing would take a second user slot |
 | `does not look like a Key Card payload` | the clipboard did not hold the full payload | copy again from the app; a bare 32-hex key is refused on purpose |
 
+## 4b. If it fails at `subscribe`
+
+That is the stage where the first real attempts stopped: the lock refuses the
+write that enables notifications and then hangs up. The firmware now survives a
+refusal instead of aborting, and there is one switch to find out whether the lock
+notifies anyway:
+
+```sh
+./scripts/pair-eq3.sh -c skip        # or: ./scripts/act-eq3.sh -c skip s
+```
+
+`-c skip` makes the session send nothing but service/characteristic discovery, so
+any reply it gets was sent unprompted. Each summary line now ends with
+`notify=<n> cccd=<write|skip>`: `notify=0` in skip mode means the lock will not
+talk without the CCCD, and the answer is then a security/pairing question rather
+than a GATT one. `-c write` puts it back. The mode stays set on the board.
+
+With the console running, one paste gives the whole diagnosis:
+
+```sh
+sed 's/\x1b\[[0-9;]*m//g' /tmp/eqiva/tinys3_boot.log | grep -E 'chr |dsc |CCCD|link closed|notify |-> ' | tail -20
+```
+
 ## 5. Prove the credential, without moving the bolt
 
 ```sh

@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
 # Ask the EQIVA worker to do one thing, then watch until it reports an outcome.
 #
-#   act-eq3.sh s    status read only: no motion, safe
-#   act-eq3.sh u    unlock   (the bolt will move)
-#   act-eq3.sh l    lock     (the bolt will move)
+#   act-eq3.sh s           status read only: no motion, safe
+#   act-eq3.sh u           unlock   (the bolt will move)
+#   act-eq3.sh l           lock     (the bolt will move)
+#   act-eq3.sh -c skip s   run that job with the notify CCCD left alone
+#   act-eq3.sh -c write s  run that job with a normal CCCD write (default)
+#
+# -c is a diagnostic switch, not a preference. Measured on a real lock: a GATT
+# Write Request to the notify characteristic's CCCD is answered
+# ATT_INSUFFICIENT_AUTHEN and the lock then drops the link with reason 0x20e
+# (rejected for security reasons). "skip" is how we find out whether the lock
+# notifies anyway. The mode stays set on the board until it is changed back.
 #
 # A request is only queued by the endpoint; the real result is the next
 # /eqiva/status snapshot, so this script records the job counters first and
@@ -18,13 +26,23 @@ source "$(dirname "${BASH_SOURCE[0]}")/_eq3.sh"
 eq3_need curl
 eq3_need jq
 
+cccd=${EQ3_CCCD:-}
+if [ "${1:-}" = "-c" ]; then
+  cccd=${2:-}
+  if [ "$cccd" != write ] && [ "$cccd" != skip ]; then
+    echo "usage: act-eq3.sh [-c write|skip] s|u|l" >&2
+    exit 2
+  fi
+  shift 2
+fi
+
 what=${1:-}
 case $what in
   s | status) action=status; want=-1 ;;
   u | unlock) action=unlock; want=2 ;;   # 2 = Unlocked, 3 = Locked, 1 = Moving
   l | lock) action=lock; want=3 ;;
   *)
-    echo "usage: act-eq3.sh s|u|l   (s = status read, no motion)" >&2
+    echo "usage: act-eq3.sh [-c write|skip] s|u|l   (s = status read, no motion)" >&2
     exit 2
     ;;
 esac
@@ -38,6 +56,11 @@ before=$(eq3_get_status "$host") || {
 runs=$(jq -r '.counters.jobsRun' <<<"$before")
 registered=$(jq -r '.registered' <<<"$before")
 pending=$(jq -r '.pendingPairing' <<<"$before")
+
+if [ -n "$cccd" ]; then
+  applied=$(eq3_post_json "$host" /eqiva/settings "{\"cccdMode\":\"$cccd\"}") || exit 1
+  echo "cccdMode=$(jq -r '.cccdMode // \"?\"' <<<"$applied")"
+fi
 
 # A pending credential is a legitimate thing to act on: after power loss in the
 # middle of a pairing, the next session is how the board proves the key it kept
@@ -59,7 +82,7 @@ posted=$(eq3_post_json "$host" /eqiva/action "{\"action\":\"$action\"}") || {
   exit 1
 }
 echo "queued: $(jq -r '.queued' <<<"$posted" 2>/dev/null || printf '%s' "$posted")"
-eq3_record "action=$action host=$host queued=$(jq -r '.queued' <<<"$posted" 2>/dev/null || echo '?')"
+eq3_record "action=$action host=$host cccd=${cccd:-unchanged} queued=$(jq -r '.queued' <<<"$posted" 2>/dev/null || echo '?')"
 
 deadline=$((SECONDS + ${EQ3_TIMEOUT:-$([ "$action" = status ] && echo 30 || echo 90)}))
 json=$before
@@ -74,7 +97,7 @@ while [ $SECONDS -lt $deadline ]; do
   error=$(jq -r '.lastJob.error' <<<"$json")
   status=$(jq -r '.lastJob.lockStatus' <<<"$json")
   if [ "$error" != ok ]; then
-    echo "FAIL job ran and failed: stage=$stage error=$error"
+    echo "FAIL job ran and failed: stage=$stage error=$error notify=$(jq -r '.lastJob.notifyFragments // 0' <<<"$json")"
     eq3_record "action=$action result=failed stage=$stage error=$error"
     exit 1
   fi
