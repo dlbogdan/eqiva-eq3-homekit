@@ -3,8 +3,8 @@
 	import JoinedBoard from '$lib/components/JoinedBoard.svelte';
 
 	// The captive portal lands here with ?joined=1 after the board joins the home
-	// network. Read once, at load: JoinedBoard strips the marker immediately, so
-	// reloading this page cannot reboot the board a second time.
+	// network. Read once, at load: JoinedBoard strips the marker immediately, so a
+	// later reload of this page does not run the handoff sequence again.
 	const justJoined = new URLSearchParams(window.location.search).get('joined') === '1';
 </script>
 

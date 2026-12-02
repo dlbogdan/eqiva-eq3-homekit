@@ -1727,17 +1727,22 @@ void WebServerManager::captivePortalSaveTask(void *pvParameters) {
 
     httpd_req_async_handler_complete(params->req);
 
-    // The answer is out, so the access point has done its job - and for as long as
-    // it keeps beaconing the phone stays on it instead of going back to the
-    // network the board has just joined, which is what makes the handoff look
-    // broken. Close it; the grace period and the "did the station connection
-    // hold" re-check live inside dismiss_setup_ap(). This is called here as well
-    // as from the Wi-Fi callback because a join that this path started is not
-    // something the callback can be relied upon to have noticed - measured on the
-    // bench (2026-12-02) after a portal save: the board was on Skynet-Machines at
-    // `wifi_rssi:-59` in its own metrics while the setup access point was still
-    // up and the phone had not moved over.
-    dismiss_setup_ap();
+    // The answer is out, so the access point has done its job as a way in - and
+    // for as long as it keeps beaconing the phone stays on it instead of going back
+    // to the network the board has just joined, which is what makes the handoff look
+    // broken. Start closing it, but hold for as long as the person might still be
+    // registering the lock: the board does not forward between its two interfaces
+    // (CONFIG_LWIP_IP_FORWARD is not set), so that browser's only working address is
+    // the access point's, and cutting it mid-pairing is a failed pairing. The grace
+    // period and the "did the station connection hold" re-check live inside
+    // dismiss_setup_ap(); the hold ends early in close_setup_ap_now(), which the lock
+    // status endpoint calls once the lock is registered. This path calls it as well
+    // as the Wi-Fi callback because a join that this path started is not something
+    // the callback can be relied upon to have noticed - measured on the bench
+    // (2026-12-02) after a portal save: the board was on Skynet-Machines at
+    // `wifi_rssi:-59` in its own metrics while the setup access point was still up
+    // and the phone had not moved over.
+    dismiss_setup_ap(SETUP_AP_HOLD_UNTIL_PAIRED_MS);
 
     delete params;
   } else {
@@ -2908,6 +2913,17 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
   }
 
   const EqivaController::Snapshot snap = instance->m_eqivaController->snapshot();
+
+  // Onboarding is over the moment the credential is on the board, and that is also
+  // the signal that the setup access point is no longer needed. This endpoint is how
+  // the phone says so: the pairing page polls it while the person works, so the first
+  // poll that reports a registered lock ends the hold. It does nothing when no
+  // shutdown was scheduled, which is what makes it safe on the LAN route table and in
+  // the reconfiguration case, where the station is down by definition.
+  if (snap.registered) {
+    close_setup_ap_now("the lock is registered");
+  }
+
   JsonBuilder response = JsonBuilder::object();
   response.addBool("registered", snap.registered);
   response.addBool("credentialConfirmed", snap.credentialConfirmed);

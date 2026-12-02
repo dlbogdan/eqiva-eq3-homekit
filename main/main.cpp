@@ -78,11 +78,15 @@ static void dhcp_set_captiveportal_url(void) {
 static constexpr int SETUP_AP_GRACE_MS = 45000;
 static std::atomic<bool> apShutdownScheduled{false};
 
+/** Set by close_setup_ap_now() to stop the hold short of its full length. */
+static std::atomic<bool> apOffRequested{false};
+
 static void start_captive_portal(void)
 {
     // The access point is back, so the shutdown that a previous association
     // scheduled must be allowed to run again on the next one.
     apShutdownScheduled.store(false);
+    apOffRequested.store(false);
     dhcp_set_captiveportal_url();
 
     dns_server_config_t dns_config = DNS_SERVER_CONFIG_SINGLE("*", "WIFI_AP_DEF");
@@ -224,6 +228,52 @@ static void ap_state_watchdog(void *)
 }
 
 /**
+ * @brief Waits out the hold, then closes the setup access point.
+ *
+ * Waits in one-second ticks rather than one long sleep so that
+ * close_setup_ap_now() can end the hold as soon as the lock is registered. Task
+ * parameter: a heap `int` with the hold length in milliseconds, taken by value
+ * here so each scheduled shutdown carries its own.
+ */
+static void ap_off_task(void *arg)
+{
+  const int holdMs = *static_cast<int *>(arg);
+  delete static_cast<int *>(arg);
+
+  int waited = 0;
+  while (waited < holdMs && !apOffRequested.load()) {
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    waited += 1000;
+  }
+
+  if (WiFi.status() != WL_CONNECTED) {
+    // The station dropped. The access point is the only way back in, so keep it
+    // and allow a later successful connection to schedule this again.
+    apShutdownScheduled.store(false);
+    ESP_LOGI("Main", "Setup access point kept: the station connection did not hold");
+    vTaskDelete(nullptr);
+    return;
+  }
+  if (dns_server != NULL) {
+    stop_dns_server(dns_server);
+    dns_server = NULL;
+    ESP_LOGI("Main", "Captive-portal DNS server stopped");
+  }
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  ESP_LOGI("Main", "Setup access point is off; the board is reachable at %s",
+           WiFi.localIP().toString().c_str());
+  // The web server picked its route table for access-point mode when it started, and
+  // that table has no /config and no /ws on it - which is why, with the access point
+  // gone and no reboot, the board's LAN address still answers `GET /` with a redirect
+  // to the portal. Re-pick it here so the address the phone is about to move to serves
+  // the normal UI, without asking anyone to reboot the board.
+  webServerManager.end();
+  webServerManager.begin();
+  vTaskDelete(nullptr);
+}
+
+/**
  * @brief Turn the setup access point off once the board is on the home network.
  *
  * The setup AP exists to put credentials on a board that has no network. Once the
@@ -240,7 +290,7 @@ static void ap_state_watchdog(void *)
  * connection held when the grace period ends - otherwise the access point is the
  * only way back into the board and it stays.
  */
-void dismiss_setup_ap(void)
+void dismiss_setup_ap(int holdMs)
 {
   wifi_mode_t mode = WIFI_MODE_NULL;
   if (esp_wifi_get_mode(&mode) != ESP_OK || (mode != WIFI_MODE_AP && mode != WIFI_MODE_APSTA)) {
@@ -249,32 +299,23 @@ void dismiss_setup_ap(void)
   if (apShutdownScheduled.exchange(true)) {
     return;   // already waiting
   }
-  ESP_LOGI("Main", "Station is up: closing the setup access point in %d s", SETUP_AP_GRACE_MS / 1000);
-  auto off = [](void *) {
-    vTaskDelay(pdMS_TO_TICKS(SETUP_AP_GRACE_MS));
-    if (WiFi.status() != WL_CONNECTED) {
-      // The station dropped. The access point is the only way back in, so keep it
-      // and allow a later successful connection to schedule this again.
-      apShutdownScheduled.store(false);
-      ESP_LOGI("Main", "Setup access point kept: the station connection did not hold");
-      vTaskDelete(nullptr);
-      return;
-    }
-    if (dns_server != NULL) {
-      stop_dns_server(dns_server);
-      dns_server = NULL;
-      ESP_LOGI("Main", "Captive-portal DNS server stopped");
-    }
-    WiFi.softAPdisconnect(true);
-    WiFi.mode(WIFI_STA);
-    ESP_LOGI("Main", "Setup access point is off; the board is reachable at %s",
-             WiFi.localIP().toString().c_str());
-    vTaskDelete(nullptr);
-  };
-  if (xTaskCreate(off, "ap_off", 3072, nullptr, 2, nullptr) != pdPASS) {
+  apOffRequested.store(false);
+  ESP_LOGI("Main", "Station is up: closing the setup access point in %d s", holdMs / 1000);
+  int *waitMs = new int(holdMs);
+  if (xTaskCreate(ap_off_task, "ap_off", 3072, waitMs, 2, nullptr) != pdPASS) {
     ESP_LOGW("Main", "Could not schedule the setup access point shutdown");
     apShutdownScheduled.store(false);
+    delete waitMs;
   }
+}
+
+void close_setup_ap_now(const char *reason)
+{
+  if (!apShutdownScheduled.load()) {
+    return;   // nothing was waiting: no access point to hurry along
+  }
+  apOffRequested.store(true);
+  ESP_LOGI("Main", "Setup access point closing now: %s", reason);
 }
 
 std::function<void(int)> lambda = [](int status) {
@@ -283,7 +324,7 @@ std::function<void(int)> lambda = [](int status) {
     sprintf(identifier, "%.2s%.2s%.2s%.2s%.2s%.2s", HAPClient::accessory.ID, HAPClient::accessory.ID + 3, HAPClient::accessory.ID + 6, HAPClient::accessory.ID + 9, HAPClient::accessory.ID + 12, HAPClient::accessory.ID + 15);
     mqttManager->begin(std::string(identifier));
     webServerManager.begin();
-    dismiss_setup_ap();
+    dismiss_setup_ap(SETUP_AP_GRACE_MS);
   } else if (status == 0){
     pollHS = false;
     mqttManager->end();

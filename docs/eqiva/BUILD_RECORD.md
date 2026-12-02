@@ -994,6 +994,45 @@ SPA has still never been seen rendering - no browser is available to this agent 
 and the route-table change is C++, so it needs the app partition, not just the web
 one.
 
+## The setup access point now waits for the lock, not for the clock — 2026-12-02
+
+The owner's suggestion, and it is the right shape: *keep the AP running until the key is
+onboarded, and use 192.168.4.1 as the link*. Closing the access point when the board
+joins the home network was closing the door on the pairing that had not happened yet —
+because of the routing fact above, the access point's address is **the only address the
+phone's browser can talk to** while it is on that access point. So the hold is now:
+
+- `SETUP_AP_HOLD_UNTIL_PAIRED_MS` (5 min) in `main/include/SetupAp.hpp`: how long the
+  portal's save path holds the access point. The Wi-Fi callback still uses the short
+  `SETUP_AP_GRACE_MS` — a reconnect nobody asked for has no browser waiting on it.
+- `dismiss_setup_ap(int holdMs)` waits in one-second ticks, so
+  `close_setup_ap_now(reason)` can end the hold within a second of the pairing working.
+  The reason goes into the log, because "why did the access point disappear" is always
+  asked from the phone and only ever answered here.
+- What ends the hold: `/eqiva/status` reporting a registered lock. The pairing page polls
+  that endpoint while the person works, so the first poll after registration closes the
+  access point. Safe to call from the LAN route table too, since it no-ops when no
+  shutdown is scheduled — which is also the reconfiguration case, where the station is
+  down by definition.
+- When the access point goes down, the web server's route table is re-picked
+  (`webServerManager.end(); webServerManager.begin();`). Without that the board sits on
+  the LAN still serving the **captive** table, which is exactly what the bench showed:
+  `GET /` on `10.9.30.144` answered `302 → /captive-portal`, no `/config`, no `/ws`.
+  Re-picking avoids asking anyone to reboot.
+- `JoinedBoard.svelte` no longer reboots the board. That reboot was the other half of the
+  bug: it took the access point away while the pairing UI under it still needed it. It
+  now only watches for the moment the address changes and moves the page to the LAN
+  address the portal passed as `?lan=`.
+
+The iOS "open in Safari?" step is **not** affected by holding the access point: that
+prompt depends only on the connectivity probe being answered as connected. Holding the AP
+is what keeps the portal window alive long enough to see the prompt *and* what makes the
+address it hands to Safari loadable. Two things that could still bite, both observable
+from the board's log: if iOS roams the phone back to the home network on its own while the
+AP is up, the page at `192.168.4.1` goes dead — which is what the `?lan=` follow is for.
+And if the hold expires mid-pairing, the log says so (`Station is up: closing the setup
+access point in 300 s`).
+
 ## Why the handoff could not reach Safari: the portal window rule, and a routing hole — 2026-12-02
 
 The owner's report: the portal page shows a link, tapping it gives a white "waiting to
