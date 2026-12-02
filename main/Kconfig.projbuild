@@ -7,3 +7,11 @@ menu "Arduino subsystem serial logging"
     bool "Initialize serial logging for the Arduino subsystem and by extent for HomeSpan"
     default y
 endmenu
+
+config EQIVA_WIFI_TX_POWER_15_DBM
+  bool "Limit station Wi-Fi transmit power to 15 dBm"
+  depends on IDF_TARGET_ESP32S3
+  default n
+  help
+    Work around transmit instability on affected Unexpected Maker S3 boards.
+    Apply the limit before HomeSpan starts the station connection.

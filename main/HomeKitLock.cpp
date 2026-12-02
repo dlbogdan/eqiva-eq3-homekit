@@ -206,6 +206,21 @@ void HomeKitLock::begin() {
 
     initializeETH();
 
+#ifdef CONFIG_EQIVA_WIFI_TX_POWER_15_DBM
+    homeSpan.setWifiBegin([](const char* ssid, const char* password) {
+        if (!WiFi.STA.begin()) {
+            return;
+        }
+        if (!WiFi.setTxPower(WIFI_POWER_15dBm)) {
+            ESP_LOGW(TAG, "Could not apply 15 dBm Wi-Fi transmit power limit");
+        } else {
+            ESP_LOGI(TAG, "Station Wi-Fi TX limit: %d quarter-dBm", static_cast<int>(WiFi.getTxPower()));
+        }
+        WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+        WiFi.STA.connect(ssid, password);
+    });
+#endif
+
     WiFi.onEvent([](arduino_event_t *event) {
         const auto reason = static_cast<wifi_err_reason_t>(event->event_info.wifi_sta_disconnected.reason);
         ESP_LOGW(TAG, "Wi-Fi disconnected: %u (%s)", unsigned(reason), WiFi.STA.disconnectReasonName(reason));

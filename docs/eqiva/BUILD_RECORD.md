@@ -107,8 +107,10 @@ cmake -S test/host -B build-host && cmake --build build-host
 
 Target `esp32`, board `ESP32-D0WDQ6 (rev v1.0)`, 4 MB flash, MAC
 `c8:c9:a3:d1:c3:04`, UART bridge `/dev/cu.wchusbserial20310`. The firmware was
-the current EQIVA app; the board's original 4 MB image was backed up first to
-`/tmp/eqiva/classic-original.xgclW7`.
+the current EQIVA app; the board's original 4 MB image was backed up first and is
+kept at `~/Dev/eqiva-bench/classic-esp32-original-4MB.bin`
+(sha256 `7f4f1461c9a7795ba3c8909060bf67013cd31d4471367cb56b0f6ccb24a27a2b`, see
+the `README.md` next to it for the restore command). It is not in `/tmp`.
 
 - Boots clean: no Bluetooth panic, no `HLI Magic mismatch`. The EQIVA worker ran
   ("No lock registered") at 7.1 s. The PN532 errors are the absent reader.
@@ -201,8 +203,12 @@ but returned no data` was a previous console capture still holding the port.
 
 Size cost of the temporary diagnostics: on the `esp32` target the app is
 `0x1dfc80` of a `0x1e0000` partition, 896 B free, against 2,112 B without them.
-On the TinyS3 there is 38 % free in the slot. Removing the diagnostics is not
-optional if milestone 1 is to be demonstrated on a 4 MB classic module.
+With the current set (station rate forcing, power-save toggle, heap accounting)
+the `esp32` target no longer links at all: `0x1e0080` against a `0x1e0000` slot,
+an overflow of 128 B, reported by `app_check_size` rather than the compiler. On
+the TinyS3 there is 36 % free in the slot. Removing the diagnostics is not
+optional if milestone 1 is to be demonstrated on a 4 MB classic module - it is
+now a build failure, not a tight fit.
 
 Next actions, in order:
 
@@ -215,6 +221,150 @@ Next actions, in order:
 4. Before trusting any of it for milestone 1: delete the diagnostics and fix the
    `while(true)` in `main.cpp` that freezes `loop()`, HomeSpan polling and the
    serial console while the setup access point is running.
+
+## Station join on the S3 — 2026-12-02, first light
+
+The access point question is closed: with WPA2-PSK, 20 MHz, channel 11 the owner's
+phone listed `HK_FA4F9B6A`, joined it, and the captive portal loaded (slowly; not
+yet measured). Credentials for `Skynet-Machines` were entered through that portal.
+
+Station join then failed, and the Wi-Fi driver shows exactly where:
+
+```
+state: init -> auth
+recv auth: seq=2, status=0, algo=0      access point accepts the authentication
+state: auth -> assoc
+recv assoc: type=0x10
+state: assoc -> run                     associated
+start 10s connect timer for 4 way handshake
+send deauth for 4 way handshake timeout(15)
+```
+
+So this is not an association problem and not an `AUTH_EXPIRE` at the first
+attempt: the board associates and then the WPA2 key exchange never completes. The
+`AUTH_EXPIRE` and `ASSOC_EXPIRE` lines in the HomeSpan log are the aftermath of
+that. Both S3 boards show it; the classic ESP32 at the same spot joins.
+
+The timeout alone does not distinguish an incorrect passphrase from lost
+handshake frames. Raising the runtime log level did not enable supplicant
+diagnostics: this SDK separately gates them at build time with
+`CONFIG_ESP_WIFI_DEBUG_PRINT`, which was off.
+
+Instrument status: `report_sta_config()` reads the credentials the way Arduino
+holds them plus the driver's station config (lengths only, never the
+passphrase). Sampled 6.5 s into boot it reported `ssid_len=0 password_len=0`,
+which says HomeSpan applies the stored credentials later than that, not that the
+credentials are empty.
+
+Incident, unresolved: the build that added a 9 s `vTaskDelay` inside `setup()`
+plus `CONFIG_LOG_MAXIMUM_LEVEL=VERBOSE` stopped producing any output after the
+ROM banner (`entry 0x403c889c`) and the USB-Serial-JTAG port went away, so
+esptool could no longer reach the chip. The next build moves the sample into
+`loop()` as a non-blocking one-shot and is built but not flashed. No conclusion
+is drawn about the cause; the board needs a button sequence (hold BOOT, tap
+RESET, release BOOT) before it can be reached again.
+
+Recovered with that button sequence, reflashed, and the two hypotheses then
+tested in order:
+
+- The station credentials were entered again over USB with
+  `scripts/eqiva_wifi.py`, bypassing the portal. The driver reported the expected
+  SSID and password lengths and a WPA2-PSK minimum security threshold, but the
+  timeout persisted. Lengths do not independently verify the stored key bytes
+  or the authentication mode advertised by the selected AP.
+- **Starting NimBLE is not necessary for the failure.** `EQIVA_BENCH_NO_BLE=1` in
+  `main/EqivaController.cpp` skips `Runner::startHost()` entirely; the boot log
+  confirms `bench build: NimBLE host not started`. The join still fails, in this
+  run without even reaching association. NimBLE was restored after the test.
+
+What the access point saw, from the UniFi console for `f4:12:fa:4f:9b:68`: the
+access point associates the board (an AID is assigned) and a lease of
+`10.9.30.144` appears against it, while **Uplink reads 0.00 B for every session**,
+with the board seen at -73 dBm and -54 dBm. The board meanwhile shows the
+handshake timing out and never reports an IP address. The UniFi client record
+does not identify which handshake frame was lost or rejected.
+
+At 13 s the TinyS3 reports internal heap free 98,095 B, internal+DMA free
+90,307 B, largest internal block 31,744 B, internal low-water mark 64,328 B,
+and PSRAM free 8,377,364 B. The sample shows no general heap exhaustion.
+
+The first rate/power-save attempt called the driver too early and both calls
+failed. The retry build confirmed `set_ps=0`, `set_protocol=0`, bitmap `0x3`
+(802.11b/g only). It still failed in station-only mode: the driver tried
+multiple BSSIDs, including channel 11 (`e6:38:83:17:13:a5`) and channel 1
+(`9e:05:d6:10:b1:05`); later it again reported reason 15. The initial scan
+was cancelled around the time the protocol setting changed.
+
+Unknown, deliberately left unresolved: every attempt logs
+`connect_op: status=0, auth=5, cipher=3`. Read as `wifi_auth_mode_t`, 5 would be
+`WIFI_AUTH_WPA2_ENTERPRISE`, which contradicts everything else observed - the
+station threshold is `authmode=3` (plain WPA2-PSK) and the driver does run the
+PSK 4-way timer. That line comes from the net80211 layer, which is a prebuilt
+binary in IDF 5.5, so the field cannot be read from source, and it is not worth
+guessing at. The classic ESP32 that joins this same network cleanly was never
+captured with Wi-Fi debug logging, so there is no reference value to compare
+against. The native station control read `auth=3` from the official scan API,
+confirming WPA2-PSK on both selected BSSIDs.
+
+SDK check: `idf.py`, the SDK checkout tag, and the running app banner all
+report ESP-IDF v5.5.5. The build cache selects `esp32s3` and `sdkconfig.tinys3`.
+[Unexpected Maker's Wi-Fi stability note](https://help.unexpectedmaker.com/docs/boards/wifi-stability-issues)
+documents low-channel instability on pre-2024 P4/P7 boards, particularly
+with native USB and full transmit power, and recommends 15 dBm as a test.
+Later revisions differ; the bench board's PCB revision is not confirmed.
+On TinyS3 the driver accepted and read back 15 dBm (`tx_quarter_dbm=60`)
+alongside the previous 802.11b/g and power-save-off settings. It reached
+`assoc -> run` on channel 11 and started the WPA2 timer, but did not report
+IPv4 during the 55 s capture. The trace did not report the same explicit
+handshake-timeout reason in that capture. The app also logged repeated PN532
+initialization attempts, so NFC was active in that run despite being outside
+the milestone scope.
+
+A native v5.5.5 station control then used the same saved credentials and the
+same board, bypassing HomeSpan, Arduino, BLE, NFC and PSRAM. Scan found WPA2-PSK
+on channel 11 at -47 dBm and channel 1 at -73 dBm. Pinned to the stronger BSSID
+on channel 11, two attempts at 20 dBm failed (reasons 15 and 2, both at -46 dBm).
+The first attempt at 15 dBm associated and got `10.9.30.144`. Only the app
+partition was flashed; the EQIVA app was restored after the control. This
+points to the vendor workaround without requiring a different SDK or a change
+to the UniFi network. The firmware trial applies the limit before connecting
+and uses all-channel scan, without forcing legacy rates or disabling power save.
+
+The full firmware then applied the 15 dBm cap, completed WPA2 on channel 11
+at -47 dBm, and acquired `10.9.30.144` at 8.3 s. The web server announced port
+80. `GET /eqiva/status` returned HTTP 200 on the LAN, with NimBLE started and
+the lock still unregistered. The temporary station/AP diagnostics, DEBUG
+override, and setup-AP blocking delay were removed for the follow-up build.
+
+The cleaned TinyS3 build was flashed unattended. It again selected channel 11,
+acquired `10.9.30.144` at 8.0 s, and returned HTTP 200 on two LAN checks six
+seconds apart. Its image is `0x1ddff0` bytes (38% free in the `0x300000` slot).
+The cleaned classic ESP32 build also fits again: `0x1df810` bytes, leaving
+2,032 B in each `0x1e0000` slot. The classic board was not reflashed in this run.
+
+USB and boot incidents:
+
+- A build with `CONFIG_LOG_MAXIMUM_LEVEL_VERBOSE=y` printed the ROM banner with
+  `boot:0x8 (SPI_FAST_FLASH_BOOT)` twice and produced no application output at
+  all, so the app died before its first log line. The ROM reported
+  `Saved PC:0x4207d7ff`, which mapped to
+  `std::__cxx11::basic_string::_M_append`. A saved PC is not a crash backtrace;
+  neither an allocation failure nor a causal link to VERBOSE was established.
+  The working bench config was restored to DEBUG.
+- A later run that looked like the same failure was not: the log read
+  `boot:0x3 (DOWNLOAD(USB/UART0))` and `waiting for download`. The chip was
+  sitting in the ROM loader, not crashing. Cause was my own flag choice:
+  `--after hard_reset` on a board with only native USB-Serial-JTAG leaves
+  download mode latched, so the app never runs after the flash. The correct
+  flag on this board is `--after watchdog_reset`, which is what every successful
+  run today used. The `Saved PC` there, `r_lld_adv_ext_pkt_prepare_set_hack`, is
+  the BLE controller's code - it is simply where the chip was when the BOOT/RESET
+  sequence reset it.
+
+Recovery rule: the button sequence (hold BOOT, tap RESET, release BOOT) is only
+needed when the application never starts, because that also takes the serial
+port down. Once the chip is in the loader, flash with `--before no_reset --after
+watchdog_reset` and no button press is needed again.
 
 ## Configuration as resolved for the bench target
 

@@ -19,10 +19,9 @@ purpose, and a cell is only filled with a number that came off the bench.
 ```sh
 idf.py -p /dev/cu.usbmodem* flash monitor
 
-# The station-mode web server serves plain HTTP on port 443 when TLS is not
-# configured (httpd_ssl with INSECURE transport), and web auth is off by
-# default, so no -k/-u unless those are enabled in the portal.
-B=http://<board-ip>:443
+# The TinyS3 bench firmware serves plain HTTP on port 80. The boot log
+# reports the port if TLS is enabled or a different port is configured.
+B=http://<board-ip>
 
 curl -s $B/eqiva/status | python3 -m json.tool
 
@@ -46,6 +45,32 @@ is enough; no monitor or buttons.
 Every session already logs one line with all stage timings, the RSSI pair and
 the outcome (`EqivaBle`), so the serial log is the primary record and
 `/eqiva/status` is the cross-check between runs.
+
+## Log file convention
+
+One file per board and role, overwritten by the next run, all in `/tmp/eqiva`:
+
+    /tmp/eqiva/tinys3_build.log   /tmp/eqiva/tinys3_flash.log   /tmp/eqiva/tinys3_boot.log
+    /tmp/eqiva/esp32_build.log    /tmp/eqiva/esp32_flash.log    /tmp/eqiva/esp32_boot.log
+    /tmp/eqiva/pros3_build.log    /tmp/eqiva/pros3_flash.log    /tmp/eqiva/pros3_boot.log
+
+Board names: `tinys3` (TinyS3, `/dev/cu.usbmodem2101`), `esp32` (classic WROOM-32,
+`/dev/cu.wchusbserial210310`), `pros3` (ProS3). No timestamped or per-experiment
+variants: a run replaces the previous one, and whatever matters from a log is
+written into `BUILD_RECORD.md` before the next run overwrites it. Durable
+binaries, such as the original firmware image of the classic board, are never in
+`/tmp`: they live in `~/Dev/eqiva-bench/` with a `SHA256SUMS`.
+
+Before starting a long run, share the files to follow, for example:
+
+```sh
+tail -F /tmp/eqiva/tinys3_build.log /tmp/eqiva/tinys3_flash.log /tmp/eqiva/tinys3_boot.log
+```
+
+On the TinyS3, `--before usb_reset --after watchdog_reset` successfully flashed
+the app without touching the board. When it is already in the ROM loader, use
+`--before no_reset`. `--after hard_reset` left the TinyS3 in the ROM loader
+during the recovery run; `waiting for download` confirms that state.
 
 ## Acceptance checks
 
@@ -89,13 +114,14 @@ Same sequence, three configurations, as the brief requires:
 ## Memory
 
 Reported by `/eqiva/status` under `memory`: internal free, largest internal
-block, internal low water since boot, and the BLE worker's remaining stack in
-words. A milestone is only closed if the low water does not fall between runs
+block, internal low water since boot, and the BLE worker's minimum free stack.
+All values are bytes on ESP-IDF, including the legacy `workerStackFreeWords`
+field. A milestone is only closed if the low water does not fall between runs
 and the worker never drops below 1 KiB free.
 
 | Point in sequence | internal free | largest block | low water | worker stack free |
 | --- | --- | --- | --- | --- |
-| boot, idle | | | | |
+| TinyS3 boot, Wi-Fi associated, before registration (second LAN check) | 69,227 B | 31,744 B | 39,828 B | 12,796 B |
 | after 1 session | | | | |
 | after 100 sessions | | | | |
 | after 5 min soak with polling | | | | |
