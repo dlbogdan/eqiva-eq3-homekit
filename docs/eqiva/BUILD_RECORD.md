@@ -994,6 +994,85 @@ SPA has still never been seen rendering - no browser is available to this agent 
 and the route-table change is C++, so it needs the app partition, not just the web
 one.
 
+## The setup access point went inaudible — 2026-12-02, and it was a transmit-power coupling
+
+Symptom, from the owner: after **Reset Lock** and **Reset Wi-Fi** in the UI, the phone
+would not join `HK_FA4F9B6A` ("wrong password"), then would not *list* it at all, on two
+iPhones.
+
+What the board said, printed from the driver rather than inferred from a return value
+(`log_setup_ap_state`, at start and at +5/+20/+60 s):
+
+```
+AP config: ssid='HK_FA4F9B6A' len=11 hidden=0 max=4 beacon=100 dtim=1 auth=3(wpa2_psk) pmf_capable=1 pmf_required=0
+AP state:  mode=3 channel=11+0 proto=0x03 clients=0
+```
+
+Correct SSID, not hidden, HT20, WPA2-PSK, PMF not required, nothing tearing it down. So
+this was never a password problem, and never the AP call sequence either: that block is
+byte-identical to `47bc17a`, the build the owner had joined an hour earlier.
+
+Measurements that made the claim checkable rather than anecdotal:
+
+- `networksetup -setairportnetwork en0 <ssid>` distinguishes the two failure modes on
+  this Mac: a network that exists answers `Failed to join network X` (it is in the scan
+  list), an absent one answers `Could not find network X`. `HK_FA4F9B6A` gave the second,
+  while `Skynet-Machines` and `Skynet-Café` - which the board itself measures at -54 dBm
+  on channel 11 - gave the first. So the Mac does see 2.4 GHz BSSes and genuinely could
+  not hear ours.
+- The board's own scan, five seconds after boot, with `pick_setup_ap_channel()` added:
+
+```
+Setup AP channel: channel 11 penalty 389 | channel 6 penalty 88 | choosing channel 6
+```
+
+  Channel 11 is the congested one (four Skynet BSSes at -53 dBm). Congested, but not the
+  whole story: moving to a quiet channel did **not** make the access point appear.
+
+The actual coupling: `HomeKitLock.cpp:209` installs the TinyS3 transmit-power workaround
+inside `homeSpan.setWifiBegin(...)`, which HomeSpan runs **only when it begins the station
+with stored credentials**. **Reset Wi-Fi** erases those credentials, so the hook never
+runs, and the chip operates at full TX power. That is precisely the vendor's documented
+failure mode - *help.unexpectedmaker.com/docs/boards/wifi-stability-issues*: original P4/P7
+ESP32-S3 boards are unstable "especially when using full TX power and when native USB is
+enabled", affected cases listed explicitly include **operating an access point**. The
+access-point path had no cap of its own. So the owner's own reset is what changed, and it
+took the lock credential with it.
+
+Fix, in the access-point path (`main.cpp`):
+
+- `apply_wifi_tx_power_limit()` after `WiFi.softAP()` and the protocol set, same
+  `CONFIG_EQIVA_WIFI_TX_POWER_15_DBM` switch as the station path.
+- `pick_setup_ap_channel()`: listen before transmitting, take the quieter of 11 and 6 by
+  summing the RSSI of every BSS whose centre is within four channels of the candidate.
+  Never below 6, because on this board family low channels are a hardware problem of their
+  own, and never pinned to a channel that a neighbour happens to own.
+
+Verified on the bench, same board, same bench, same time of day:
+
+```
+[10091][I][Main] Wi-Fi transmit power limit applied: 60 quarter-dBm
+[10105][I][Main] AP state (at start): mode=3 channel=6+0 proto=0x03 clients=0 tx=60 quarter-dBm
+[24467][I][wifi] station: d4:ce:40:e3:0c:e2 join, AID=1, bg, 20
+[25688][I][esp_netif_lwip] DHCP server assigned IP to a client, IP is: 192.168.4.2
+```
+
+Two rules worth keeping. **A driver-side dump of the access point's own parameters is the
+only honest way to argue that it is up**; `WiFi.softAP()` returning true, the netif coming
+up and the DHCP server starting all said "up" for an access point nobody could hear. And
+**a workaround that lives in one Wi-Fi path silently stops applying when the other path is
+not taken** - credential state changed the radio's operating conditions without a line of
+firmware changing.
+
+Side effect of this session's diagnosis, kept because it is useful: the boot now logs the
+AP state three times after start (`at start`, +5 s, +20 s, +60 s) and the neighbours the
+band can hear. Also still open as a wart: the `webui` custom target in
+`main/CMakeLists.txt:26`, which every `idf.py build` depends on, hung for nine minutes at
+0 % CPU on `bun install && bun run build` - the same commands take 47 ms and 485 ms by
+hand. `CI=1` skips that target (`if(NOT DEFINED ENV{CI})`) while still regenerating the
+littlefs image from `data/dist`, which is how the app-only rebuilds in this session were
+done. Not diagnosed.
+
 ## The portal hands the phone over — 2026-12-02, and the access point closes behind it
 
 The owner pointed out that every hotel portal redirects to a page once the network

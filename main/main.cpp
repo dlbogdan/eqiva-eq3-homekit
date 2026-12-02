@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <cstdlib>
 #include <atomic>
 #include <memory>
 // Keep Arduino startup from releasing the controller memory used by EQIVA's IDF NimBLE host.
@@ -79,6 +80,154 @@ static void start_captive_portal(void)
 }
 
 /**
+ * @brief Cap Wi-Fi transmit power at 15 dBm on boards that need it.
+ *
+ * Unexpected Maker's own note on Wi-Fi stability
+ * (help.unexpectedmaker.com/docs/boards/wifi-stability-issues) says the original
+ * P4/P7 revisions of its ESP32-S3 boards are unstable below channel 6
+ * "especially when using full TX power and when native USB is enabled", and it
+ * lists "operating an access point on low channels" as an affected case. The
+ * bench TinyS3's PCB revision is not confirmed and it always runs native USB, so
+ * the cap is applied on both Wi-Fi paths.
+ *
+ * It used to be applied on only one of them: HomeKitLock.cpp installs it inside
+ * the `setWifiBegin` hook, which HomeSpan runs when it begins the station with
+ * saved credentials. Erase those credentials and the station is never begun, the
+ * hook never runs, and the chip goes back to full power - which is what happened
+ * on the bench: after the Wi-Fi reset the setup access point stopped being
+ * receivable by two iPhones while the driver insisted it was up.
+ */
+static void apply_wifi_tx_power_limit(void)
+{
+#ifdef CONFIG_EQIVA_WIFI_TX_POWER_15_DBM
+  if (!WiFi.setTxPower(WIFI_POWER_15dBm)) {
+    ESP_LOGW("Main", "Could not apply the 15 dBm Wi-Fi transmit power limit");
+  } else {
+    ESP_LOGI("Main", "Wi-Fi transmit power limit applied: %d quarter-dBm", WiFi.getTxPower());
+  }
+#endif
+}
+
+/**
+ * @brief Pick the 2.4 GHz channel for the setup access point by listening first.
+ *
+ * The access point used to be pinned to channel 11. On this bench that is the
+ * most congested channel available: the whole Skynet family sits there at -53 dBm
+ * while the same networks measure -78 dBm on channel 1. A soft-AP that shares a
+ * channel with a strong, busy BSS has to win the medium before it can put a
+ * beacon on air at all. So listen before transmitting and take the quieter of
+ * 11 and 6.
+ *
+ * Never below 6: on this board family, low channels are a hardware problem of
+ * their own, per apply_wifi_tx_power_limit().
+ */
+static uint8_t pick_setup_ap_channel(void)
+{
+  const int found = WiFi.scanNetworks(false, true, true, false);
+  if (found <= 0) {
+    WiFi.scanDelete();
+    ESP_LOGW("Main", "Setup AP channel: scan heard nothing (%d), falling back to channel 11", found);
+    return 11;
+  }
+
+  uint8_t best = 11;
+  int bestPenalty = INT32_MAX;
+  for (int candidate : {11, 6}) {
+    int penalty = 0;
+    for (int i = 0; i < found; i++) {
+      // A 20 MHz BSS collides with anything whose centre is within four channels.
+      if (abs(candidate - WiFi.channel(i)) <= 4) {
+        penalty -= WiFi.RSSI(i);          // a louder neighbour is a worse channel
+      }
+    }
+    ESP_LOGI("Main", "Setup AP channel: channel %2d penalty %d", candidate, penalty);
+    if (penalty < bestPenalty) {
+      bestPenalty = penalty;
+      best = static_cast<uint8_t>(candidate);
+    }
+  }
+  WiFi.scanDelete();
+  ESP_LOGI("Main", "Setup AP channel: choosing channel %u (%d networks heard)", best, found);
+  return best;
+}
+
+/**
+ * @brief Report what the Wi-Fi driver was actually told about the access point.
+ *
+ * Added while diagnosing an access point that the application reports as started
+ * - `WiFi.softAP()` returns true, the AP interface comes up, its DHCP server
+ * starts - but no radio in the room can find the network: both a phone and a Mac
+ * say the SSID is not there at all. So every parameter the driver holds is
+ * printed, and printed again later, in case something tears the access point
+ * down after start-up without saying so.
+ */
+static void log_setup_ap_state(const char *when)
+{
+  static const char *authNames[] = {"open", "wep", "wpa_psk", "wpa2_psk", "wpa_wpa2_psk",
+                                    "wpa2_enterprise", "wpa3_psk", "wpa2_wpa3_psk"};
+  wifi_mode_t mode = WIFI_MODE_NULL;
+  esp_wifi_get_mode(&mode);
+  uint8_t channel = 0;
+  wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
+  const esp_err_t chErr = esp_wifi_get_channel(&channel, &second);
+  uint8_t proto = 0;
+  const esp_err_t protoErr = esp_wifi_get_protocol(WIFI_IF_AP, &proto);
+  ESP_LOGI("Main", "AP state (%s): mode=%d channel=%u+%d proto=0x%02x clients=%d tx=%d quarter-dBm",
+           when, (int)mode, channel, (int)second, proto, WiFi.softAPgetStationNum(),
+           WiFi.getTxPower());
+  if (chErr != ESP_OK || protoErr != ESP_OK) {
+    ESP_LOGW("Main", "AP state (%s): channel read %s, protocol read %s",
+             when, esp_err_to_name(chErr), esp_err_to_name(protoErr));
+  }
+
+  wifi_config_t cfg{};
+  const esp_err_t cfgErr = esp_wifi_get_config(WIFI_IF_AP, &cfg);
+  if (cfgErr == ESP_OK) {
+    const int auth = static_cast<int>(cfg.ap.authmode);
+    ESP_LOGI("Main", "AP config (%s): ssid='%s' len=%u hidden=%d max=%d beacon=%u dtim=%u auth=%d(%s) "
+                     "pmf_capable=%d pmf_required=%d",
+             when, (const char *)cfg.ap.ssid, (unsigned)cfg.ap.ssid_len, (int)cfg.ap.ssid_hidden,
+             (int)cfg.ap.max_connection, (unsigned)cfg.ap.beacon_interval, (unsigned)cfg.ap.dtim_period,
+             auth, auth >= 0 && auth < static_cast<int>(sizeof(authNames) / sizeof(authNames[0]))
+                       ? authNames[auth] : "?",
+             (int)cfg.ap.pmf_cfg.capable, (int)cfg.ap.pmf_cfg.required);
+  } else {
+    ESP_LOGE("Main", "AP config (%s): could not read: %s", when, esp_err_to_name(cfgErr));
+  }
+}
+
+/**
+ * @brief Listen for a moment and report what the radio can actually hear.
+ *
+ * Paired with log_setup_ap_state(): that says what we told the driver, this says
+ * whether the antenna hears anything at all, and what the 2.4 GHz band looks like
+ * around the board - which matters, because the setup access point is pinned to
+ * one channel and, until now, to 802.11b/g rates.
+ */
+static void log_rf_neighbours(const char *when)
+{
+  const int found = WiFi.scanNetworks(false, true, false, false);
+  ESP_LOGI("Main", "RF scan (%s): %d networks heard", when, found);
+  for (int i = 0; i < found && i < 12; i++) {
+    ESP_LOGI("Main", "  %2d: %-24s ch=%-2d rssi=%d", i + 1, WiFi.SSID(i).c_str(),
+             WiFi.channel(i), WiFi.RSSI(i));
+  }
+  WiFi.scanDelete();
+}
+
+static void ap_state_watchdog(void *)
+{
+  vTaskDelay(pdMS_TO_TICKS(5000));
+  log_rf_neighbours("at 5 s");
+  log_setup_ap_state("later");
+  for (int waitMs : {15000, 40000}) {
+    vTaskDelay(pdMS_TO_TICKS(waitMs));
+    log_setup_ap_state("later");
+  }
+  vTaskDelete(nullptr);
+}
+
+/**
  * @brief Turn the setup access point off once the board is on the home network.
  *
  * The setup AP exists to put credentials on a board that has no network. Once the
@@ -148,18 +297,26 @@ std::function<void(int)> lambda = [](int status) {
     esp_read_mac(mac, ESP_MAC_BT);
     const std::string macStr = fmt::format("HK_{:02X}{:02X}{:02X}{:02X}", mac[2], mac[3], mac[4], mac[5]);
     auto misc = configManager.getConfig<espConfig::misc_config_t>();
-    // Keep the phone-verified setup AP on channel 11 with WPA2.
-    if (!WiFi.softAP(macStr.c_str(), misc.accessPointPassword.c_str(), 11, false, 4)) {
+    // Channel chosen by listening, WPA2, HT20: see pick_setup_ap_channel().
+    const uint8_t apChannel = pick_setup_ap_channel();
+    if (!WiFi.softAP(macStr.c_str(), misc.accessPointPassword.c_str(), apChannel, false, 4)) {
       ESP_LOGE("Main", "Could not start setup access point %s", macStr.c_str());
       return;
     }
-    // Keep the setup AP on the verified 20 MHz legacy mode.
+    // 802.11b/g keeps the BSS at 20 MHz. Allowing 11n here made the driver pick
+    // a 40 MHz BSS (channel 11 with the secondary above), which only widens the
+    // part of the band we are fighting over.
     const esp_err_t proto = esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G);
     if (proto != ESP_OK) {
       ESP_LOGW("Main", "Could not set setup AP protocol: %s", esp_err_to_name(proto));
     }
+    apply_wifi_tx_power_limit();
     start_captive_portal();
     ESP_LOGI("Main", "Setup access point %s at %s", macStr.c_str(), WiFi.softAPIP().toString().c_str());
+    log_setup_ap_state("at start");
+    if (xTaskCreate(ap_state_watchdog, "ap_watch", 8192, nullptr, 2, nullptr) != pdPASS) {
+      ESP_LOGW("Main", "Could not start the access point state watchdog");
+    }
     webServerManager.begin();
   }
 };
