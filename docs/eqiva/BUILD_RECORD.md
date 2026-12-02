@@ -708,6 +708,108 @@ Two defects this exposed in the bench itself, both fixed in the same commit:
   sessions of pure scanning in the console log. A session that failed at radio,
   scan or connect says nothing about the bolt and now schedules nothing.
 
+## Registering a lock from a phone — 2026-12-02, and a flashing trap
+
+The owner asked whether pairing can be done entirely from a phone, ideally on the
+captive portal page straight after joining the board's access point, by
+photographing the Key Card QR. Two questions had to be answered before any code:
+where the QR is decoded, and whether the board even serves the pairing endpoints
+in access-point mode.
+
+**Where the QR is decoded: the phone.** Decoding on the board is possible on this
+hardware — the TinyS3 really does have PSRAM (`Found 8MB PSRAM device`, and
+`/eqiva/status` has reported 8.4 MB free heap) — and it is still the wrong
+choice:
+
+- an iPhone hands back a 4032x3004 photo of 3-8 MB, roughly half the time as
+  **HEIC**, which nothing in ESP-IDF decodes, and the ROM JPEG path cannot
+  downscale, so the board would have to buffer and expand a full-resolution
+  image;
+- there is no QR decoder in ESP-IDF, so one would have to be imported anyway;
+- the upload is megabytes per attempt to a device that is at the same moment
+  holding an access point, serving the SPA and driving BLE.
+
+**The browser rule that decides the shape of the UI.** `getUserMedia()` is only
+available in a secure context, and the portal is plain `http://192.168.4.1`, so a
+live viewfinder is impossible there without a certificate the phone will accept -
+not worth it. What works over plain HTTP on iOS and Android is a file input with
+`capture="environment"`: the phone's own camera sheet opens, and the page gets a
+photo. So the flow is photo-in, text-out, and the browser rasterising the photo
+also solves HEIC for free. jsQR is vendored as a dependency (the installed `jsqr`
+package reports **Apache-2.0**, not ISC as first assumed), about 46 kB gzipped,
+in a littlefs partition of 1.75 MB that was holding 105 kB.
+
+**What was actually missing, and had nothing to do with the camera.**
+`WebServerManager::startServer` chooses the route table by Wi-Fi mode
+(`main/WebServerManager.cpp:340`), and `setupCaptivePortalRoutes()` registered no
+`/eqiva/*` at all: pairing from the portal was a 404. Five routes added, the same
+handlers as the LAN table so there is one behaviour and one set of checks;
+`max_uri_handlers` is 32 and the captive table now uses 15.
+
+`POST /eqiva/pair` also learned to say *why* a code was refused. It previously
+answered `Key Card rejected or worker queue full` for everything, which tells a
+phone nothing about a blurred photo. The handler now runs `eqiva::parseKeyCard`
+first and returns its message, and returns the address-refusal explicitly.
+Measured on hardware:
+
+```
+{"success":false,"error":"Unrecognised code. Use the full Key Card payload (M<12 hex>K<32 hex><serial>) or the 32-character card key."}
+{"success":false,"error":"That code carries a card key but no lock address; pairing on it could register the wrong door"}
+```
+
+and `counters.jobsRun` stayed where it was, i.e. no radio work for a bad code.
+
+**The client-side parser is a preview, not a gate.** `data/src/lib/utils/keyCard.ts`
+mirrors `components/eqiva/src/key_card.cpp` so the phone can say "that is the
+short code printed under the QR" before sending, and can show the address and
+serial it is about to register. The board remains the authority; the parser in the
+SPA has no authority at all. Its messages were checked against the real card and
+the malformed variants with a bun script; one wrong explanation was caught this
+way (`hello world` was being called a serial, so the serial shape is now
+`AAA0000000`, matching both cards seen so far).
+
+### The trap: `idf.py app` does not deliver web changes
+
+Every flash today used:
+
+```sh
+idf.py -B build-tinys3 -D SDKCONFIG=sdkconfig.tinys3 app
+python -m esptool ... write_flash @app-flash_args
+```
+
+`app-flash_args` contains **only** `0x20000 HomeKey-ESP32.bin`. The littlefs
+image is in `flash_args` (`0x620000 spiffs.bin`), which that command never
+reads. Worse, the `app` target does not build the filesystem image at all, so
+`build-tinys3/spiffs.bin` kept a 2026-12-01 22:01 timestamp through several
+builds: the board had been running yesterday's web UI all day, with no EQIVA
+page, while the source tree had one. `idf.py build` (not `app`) runs the `webui`
+target - `bun install && bun run build` - and regenerates the image.
+
+To flash web changes, and to check what is really on the board:
+
+```sh
+idf.py -B build-tinys3 -D SDKCONFIG=sdkconfig.tinys3 build
+build-tinys3/littlefs_py_venv/bin/littlefs-python list \
+  --block-size 4096 build-tinys3/spiffs.bin          # names and hashes inside the image
+python -m esptool --chip esp32s3 -p /dev/cu.usbmodem2101 -b 460800 \
+  --before usb_reset --after watchdog_reset --connect-attempts 3 \
+  write_flash --flash_mode dio --flash_freq 80m --flash_size 8MB \
+  0x20000 HomeKey-ESP32.bin 0x620000 spiffs.bin
+```
+
+The image compresses well: `Wrote 1835008 bytes (161839 compressed)`, 9 s.
+Verify by asking the board for its own index page and comparing the asset hash
+with the one in the image: `curl -s --compressed http://10.9.30.144/ | head`.
+
+`svelte-check` has 11 pre-existing errors in six upstream files (`misc`, `mqtt`,
+`actions`, `index` routes, `ws.js`, `LogViewer.svelte`); none in the EQIVA files.
+Check with `cd data && bun run check` and compare against that baseline.
+
+Not yet measured: everything about this path that involves the radio. Pairing
+from the portal means BLE while the access point is up, on one shared S3 radio,
+with the AP pinned to channel 11 11b/g by the earlier boot fix. BENCH check 12
+and the access-point row of the connection-strategy table cover it.
+
 ## Configuration as resolved for the bench target
 
 `sdkconfig.defaults` plus `sdkconfig.defaults.esp32s3` (both tracked) resolve to:

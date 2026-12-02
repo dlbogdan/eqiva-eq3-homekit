@@ -10,6 +10,7 @@ what is still unverified and therefore targeted by the bench milestones.
 | `oyooyo/keyble` (JS) | ISC | Protocol structure and the crypto/framing arithmetic. `test/host/gen_vectors.mjs` transcribes its primitives to generate expected bytes; the firmware layer is an independent C++ implementation. |
 | `digaus/esphome-components-eqiva` (C++) | ESPHome C++ parts are GPLv3 | Behavioural reference only (GATT flow, pairing button, Bluedroid quirks). **No code copied**: the HomeKey base is MIT and copying GPLv3 C++ would relicense the tree. |
 | `mccoy88f/esp32-keyble-ha`, `lumokitho/esp32-keyble` | various | Referenced for short-session behaviour and the historical Wi-Fi/BLE workaround; not used as code sources. |
+| `cozmo/jsQR` (npm `jsqr` 1.4.0) | Apache-2.0 (as installed; it was first noted here as ISC, which is wrong) | Web UI only: decodes the Key Card QR **on the phone** so a photo can be turned into the payload without a laptop. Nothing is linked into the firmware and it has no protocol role. |
 
 The whole `components/eqiva` layer is therefore written from the ISC-licensed
 description rather than from the GPL port, which keeps the MIT base clean.

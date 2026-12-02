@@ -187,6 +187,7 @@ What the numbers say:
 | 9 | Power loss mid-pairing | pending credential recovers or is discarded, no silent slot burn | not run — the failed-pairing discard is covered by R5, a reset during a live pairing is not |
 | 10 | Wi-Fi stays up | HomeKit reachable during every BLE job | pass — `/eqiva/status` answered during and between every job above, Wi-Fi −40 to −42 dBm while BLE ran |
 | 11 | No unsolicited actuation | a reboot with the bolt unlocked produces a read and **no** command; `/eqiva/status` reports `autoActuation:false` and the log names the refusal | pass — measured on the fixed build: boot logged `Auto-actuation is OFF`, then `Lock layer asked for locked; auto-actuation is off, so this is a read, not a command`, and the session that followed was a status read. Before the fix the same boot ran the motor for 7.6 s and reported `locked` |
+| 12 | Pairing from a phone on the access point | a phone joined to the board's AP opens the portal, scans a Key Card with the camera, and the registration succeeds without the board ever joining the home network; record `scan/connect/total` against the station-mode table | not run — the endpoints are registered in the captive route table and the card is in the portal page, but **no measurement exists for Bluetooth while the access point is up**: every number above is station mode, and the two share one S3 radio |
 
 ## Stage timings to collect
 
@@ -211,6 +212,7 @@ Same sequence, three configurations, as the brief requires:
 | short session, Wi-Fi associated | | | | not run |
 | persistent connection held | | | | not run |
 | short session, Wi-Fi temporarily off | | | | not run |
+| pairing from a phone, board in access-point mode | | | | not run — this is the Wi-Fi/BLE coexistence case the portal pairing depends on, and it has never been measured. Compare against the first row with the same lock at the same distance |
 
 ## Memory
 

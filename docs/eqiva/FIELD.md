@@ -89,6 +89,36 @@ The **short code printed under the QR** (`AAA0000000`) is only the serial: it
 carries no card key, so the scripts refuse it. Copy the QR payload, not the
 printed line. `pair-eq3.sh` reads the clipboard itself.
 
+## 2a. Pairing from the phone alone, no laptop
+
+The portal page carries a **Register a lock** card, and so does the web app at
+`/eqiva` when the board is on the home network. This is the one-handed version:
+
+1. Bring the **board** to the lock - the board does the Bluetooth, roughly a
+   metre or two away. The phone just needs to be talking to the board.
+2. Join the board's access point (`HK_…`) and let the portal page open. No home
+   Wi-Fi needed; the phone has no internet meanwhile, which is fine.
+3. Hold the lock's button until it signals registration mode (step 3 below).
+4. Tap **Scan Key Card**. The phone's own camera sheet opens. Fill the frame with
+   the QR, shoot. The page decodes it on the phone and shows the address and
+   serial it is about to register.
+5. Tap **Register** and wait about ten seconds. The lock beeps; the card then
+   reports the user id the lock assigned.
+
+Notes from the way the code is written:
+
+- If the photo is blurred you get *"No QR found in that photo"*, not a spinner.
+  Scan again, or paste the payload - the paste box is the fallback that never
+  depends on the camera.
+- If a lock is already registered, the card says so and **Register** stays
+  disabled until you tick *"Register anyway and take another user slot"*. A
+  second registration costs a slot in the lock, which is a limited resource.
+- Everything on the page is read from the board, so a reload during the camera
+  handover loses nothing: the page picks up the registration in progress.
+- Not yet measured: Bluetooth while the access point is up (BENCH check 12).
+  Expect the session to be at least as slow as the 10.8 s measured over the home
+  network, and say so in `BENCH.md` if it is worse.
+
 ## 3. Put the lock in registration mode
 
 Hold the lock's **open** button about 5 seconds, until it signals. The lock

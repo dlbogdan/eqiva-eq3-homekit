@@ -15,7 +15,7 @@ cannot be closed without the locks in hand.
 | Registration and credentials in NVS, staged before pairing and committed on confirmation | `main/EqivaStore.cpp`, namespace `eqiva_locks` | Staging, rollback after a failed session, and clearing exercised on TinyS3; not exercised against a lock |
 | HomeKit wiring (hardware action -> reconcile, verified state -> `LOCK_UPDATE_STATE`) | upstream `LockManager` / `HomeKitLock` via the event bus | Implemented with no upstream HomeKit code changes |
 | Bench diagnostics: stage timings, error codes, heap, RSSI | `GET /eqiva/status`, `POST /eqiva/action`, `/eqiva/pair`, `/eqiva/settings`, `/eqiva/forget` | All exercised on TinyS3 except actuation; `pair`/`action` only ever against an address no lock owns |
-| Browser onboarding (photo/manual code, LAN handoff) | `data/` Svelte portal + JSON API | Not started; Milestone 3 |
+| Browser onboarding (photo/manual code, LAN handoff) | `data/` Svelte portal + JSON API | Partly started, ahead of plan at the owner's request: a **Register a lock** card now lives on the captive portal and at `/eqiva`, decoding the Key Card QR on the phone (camera sheet plus paste fallback), driving `/eqiva/pair`. Wi-Fi onboarding itself is upstream's. Rest of Milestone 3: the other EQIVA portal pages. |
 | NFC unlock intent, MQTT telemetry | upstream `NfcManager`, `MqttManager` | Milestone 4 |
 
 ## Configuration state
