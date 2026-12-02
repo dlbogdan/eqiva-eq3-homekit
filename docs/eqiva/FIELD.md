@@ -90,27 +90,22 @@ Typical session: 10–40 s. The script gives up at 180 s
 | `UNKNOWN ... kept pending ... run: act-eq3.sh s` | the request reached the lock and the outcome is unproven | **do not pair again**; run `./scripts/act-eq3.sh s` — a second pairing would take a second user slot |
 | `does not look like a Key Card payload` | the clipboard did not hold the full payload | copy again from the app; a bare 32-hex key is refused on purpose |
 
-## 4b. If it fails at `subscribe`
+## 4b. CCCD modes, now that the question is settled
 
-That is the stage where the first real attempts stopped: the lock refuses the
-write that enables notifications and then hangs up. The firmware now survives a
-refusal instead of aborting, and there is one switch to find out whether the lock
-notifies anyway:
+The lock enables no notifications for us: it answers with plain ATT Handle
+Notifications whether or not the client config descriptor was ever written, and
+writing it is the one ATT operation that makes it hang up
+(`ATT_INSUFFICIENT_AUTHEN`, then GAP reason `0x20e`). So `skip` is the built-in
+default and there is nothing to pass at the door. `-c write` exists only to try a
+different lock model; it costs about 350 ms and a refused write.
 
-```sh
-./scripts/pair-eq3.sh -c skip        # or: ./scripts/act-eq3.sh -c skip s
-```
-
-`-c skip` makes the session send nothing but service/characteristic discovery, so
-any reply it gets was sent unprompted. Each summary line now ends with
-`notify=<n> cccd=<write|skip>`: `notify=0` in skip mode means the lock will not
-talk without the CCCD, and the answer is then a security/pairing question rather
-than a GATT one. `-c write` puts it back. The mode stays set on the board.
-
-With the console running, one paste gives the whole diagnosis:
+Every summary line ends with `notify=<n> cccd=<write|skip>`. `notify=0` on a
+session that reached the session stage would mean the lock stopped replying, and
+that is the line to look at if a future lock behaves differently. With the console
+running, one paste gives the whole exchange:
 
 ```sh
-sed 's/\x1b\[[0-9;]*m//g' /tmp/eqiva/tinys3_boot.log | grep -E 'chr |dsc |CCCD|link closed|notify |-> ' | tail -20
+sed 's/\x1b\[[0-9;]*m//g' /tmp/eqiva/tinys3_boot.log | grep -E 'chr |dsc |-> |<- |link closed|-> ' | tail -25
 ```
 
 ## 5. Prove the credential, without moving the bolt
@@ -155,6 +150,19 @@ Send `u` again while it is already unlocked: the board reads first, so there is
 passing, not a failure. If instead `UNKNOWN ... reported status is ...` appears,
 the command reached the lock but the lock reported something else - look at the
 bolt and note the line.
+
+Expect an actuation to take a while, and expect the board to keep watching. This
+lock may not start the motor for 5-15 s after the command, and it sends no status
+while the motor runs, so the board re-reads through the silence until the bolt
+reaches a terminal position (budget: 60 s for a command, 12 s for a plain status
+read). A full session is 5-8 s of that; the rest is the lock.
+
+If a job ends while the bolt is still travelling, the worker schedules a follow-up
+read 5 s later - up to six of them - and the summary line shows the countdown as
+`next=5000ms`. That is what makes the HomeKit state catch up with the bolt within
+seconds instead of waiting for the 300 s poll. Space two manual commands about
+10 s apart: right after a session the lock stops advertising for a while, and a
+command issued immediately fails as `scan/peer-not-found`.
 
 ## 8. HomeKit side
 

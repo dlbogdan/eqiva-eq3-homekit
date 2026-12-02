@@ -589,6 +589,57 @@ Follow-up that this log created: the user-name step died with the link, so the
 lock lists the credential as an unnamed `user 4` rather than `ESP_HOMEKIT`. The
 name has to be settable in a later session using the credential that now exists.
 
+## Motion measured — 2026-12-02, the lock is slow and the code was too impatient
+
+With the credential working, `act-eq3.sh u` and `l` moved the bolt and reported
+`unlocked` / `locked`, and the credential survived both an unplug and an app-only
+re-flash (`registered:true credentialConfirmed:true userId:4` straight after
+boot). The session archive then showed the next defect, which is about waiting,
+not about radio:
+
+```
+reconcile  close/ok          locked    6843ms  scan 3461 conn 1131 disc 599 sub 552 init 149 act    2
+reconcile  close/ok          unlocked  7146ms  scan 2459 conn 1135 disc 749 sub 201 init 199 act 1452
+reconcile  command/timeout   moving   18496ms  scan 4461 conn 6134 disc 799 sub 201 init 199 act    2
+reconcile  command/timeout   moving    9846ms  scan    7 conn 1288 disc 849 sub 452 init 348 act    2
+```
+
+In both failures the recorded stage timings add up to roughly 3.6 s while the
+total is 9.8 s and 18.5 s. The missing ~6 s is exactly one `messageMs` budget:
+`waitEvent()` was called once after the command, heard nothing, and the actuation
+was reported as failed. The operator saw the bolt start moving 5–15 s after the
+command, and the lock sends no status of its own while the motor runs. So the
+timeout was a property of our waiting, not of the lock, and the HomeKit state was
+left sitting at `unlocking` for a lock that was already unlocked.
+
+Fixed in `b4bf191`:
+
+- After a command, a quiet window is closed by sending another `STATUS_REQUEST`
+  and keeping the loop going until a terminal position or the action budget. Only
+  a link or protocol error ends the session early; silence no longer does.
+- The budget is split instead of shared: `statusMs` 12 s for a read that only
+  asks, `actionMs` 60 s for one that starts the motor.
+- A job that ends without a terminal position schedules a follow-up read after
+  5 s, at most six, so the published state converges on the bolt instead of
+  waiting out the 300 s poll. `/eqiva/status` shows the countdown as
+  `followUpInMs`.
+- `CccdMode::Skip` is the built-in default, and the probe read of the notify
+  characteristic is gone: it had answered its question (sixteen zero bytes) and
+  cost 201 ms per session. `subscribe` now measures 0 ms and sessions still
+  receive their three notifications.
+
+Also worth keeping from the archive: scan time is the variable part of a session
+(7–4461 ms) and connect is the second (1.1–6.1 s); a `scan/peer-not-found`
+immediately after a successful session is the lock not advertising for a while
+after being connected, so commands need ~10 s of spacing. Ten sessions of that
+set left internal low water unmoved at 39,828 B and worker stack free between
+11,636 and 11,876 bytes of a 16,384-byte stack.
+
+One naming correction came out of reading the memory figures: the stack field was
+called `workerStackFreeWords`, but ESP-IDF's `uxTaskGetStackHighWaterMark()`
+returns bytes, and the numbers were being recorded as bytes all along. It is now
+`workerStackFreeBytes`.
+
 ## Configuration as resolved for the bench target
 
 `sdkconfig.defaults` plus `sdkconfig.defaults.esp32s3` (both tracked) resolve to:

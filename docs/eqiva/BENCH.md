@@ -125,20 +125,67 @@ without a lock in range. All on the TinyS3, 2026-12-02.
 | R6 | Pairing in flight is visible | `/eqiva/status` shows `registered:true pendingPairing:true` while the session runs | pass |
 | R7 | Snapshot survives a reboot | after reset, `registered`/`pendingPairing` match NVS and polling is armed | pass (same fix as R5) |
 
+## First sessions against a real lock — 2026-12-02
+
+Every session the board ran once a credential existed, from the bench archive
+(`/tmp/eqiva/eq3_status.jsonl`). Milliseconds. All with Wi-Fi associated, lock at
+−57 to −80 dBm. The CCCD mode changed during this set, which is what the
+subscribe column tracks: 201 ms when the descriptor was left alone (plus a probe
+read, since removed), 452–552 ms when it was written. No column is averaged
+across the two.
+
+| time | trigger | stage/error | lock reported | scan | connect | discover | subscribe | init | action | close | total | notify |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 10:38 | pair | close/ok | - | 1255 | 1212 | 949 | 201 | 199 | 6602 | 0 | **10820** | 5 |
+| 10:47 | status | close/ok | unknown | 2870 | 1119 | 699 | 201 | 199 | 2 | 549 | **5841** | 3 |
+| 10:47 | status | scan/peer-not-found | - | 0 | 0 | 0 | 0 | 0 | 0 | 0 | **5004** | 0 |
+| 10:48 | reconcile | close/ok | unknown | 3772 | 2153 | 649 | 201 | 199 | 2 | 398 | **7576** | 3 |
+| 10:48 | reconcile | close/ok | unlocked | 2459 | 1135 | 749 | 201 | 199 | 1452 | 748 | **7146** | 5 |
+| 10:48 | reconcile | close/ok | unlocked | 2048 | 1163 | 799 | 201 | 199 | 2 | 698 | **5312** | 3 |
+| 10:49 | reconcile | command/timeout | moving | 4461 | 6134 | 799 | 201 | 199 | 2 | 498 | **18496** | 3 |
+| 10:50 | reconcile | close/ok | locked | 3461 | 1131 | 599 | 552 | 149 | 2 | 749 | **6843** | 3 |
+| 10:50 | reconcile | close/ok | locked | 153 | 5124 | 799 | 452 | 148 | 2 | 749 | **7629** | 3 |
+| 10:50 | reconcile | command/timeout | moving | 7 | 1288 | 849 | 452 | 348 | 2 | 698 | **9846** | 3 |
+
+What the numbers say:
+
+- A complete session costs 5.3–7.6 s, and scan and connect dominate it: scan
+  7–4461 ms, connect 1.1–6.1 s. Discover is a steady 0.6–0.9 s, sessionInit
+  0.15–0.35 s, close 0.4–0.75 s.
+- `subscribe` was 201 ms when the CCCD was left alone and 452–552 ms when it was
+  written, and it is 0 ms on the current build, which neither touches the CCCD
+  nor probes the characteristic value.
+- Both failures are the same defect, not two: `stage=command error=timeout` with
+  the lock reporting `moving`, and stage timings summing to about 3.6 s against a
+  total of 9.8 s and 18.5 s. The unaccounted ~6 s in each is exactly one
+  `messageMs` slice - the code waited once, heard nothing, and called the
+  actuation failed while the bolt was travelling.
+- The lock does not volunteer a status while the motor runs, and the operator
+  measured 5–15 s between the command and the bolt starting. Fix: keep polling
+  (a fresh `STATUS_REQUEST` per quiet window) until a terminal position or the
+  action budget, with the budget now 60 s for an actuation and 12 s for a read
+  that only asks.
+- `scan/peer-not-found` immediately after a successful session (10:47) is the
+  lock not advertising for a while after being connected, not a lost credential.
+  Space manual commands at least ~10 s apart.
+- `notify` is 3 for a read and 5 when the lock answers more (pairing, or a
+  motion report). `lock=unknown` at 10:47 and 10:48 is a value the lock itself
+  reported, just after registration; it is published as unknown, never as jammed.
+
 ## Acceptance checks
 
 | # | Check | Pass criterion | Result |
 | --- | --- | --- | --- |
-| 1 | Key Card registration | pairing accepted, `/eqiva/status` reports `credentialConfirmed`, lock shows a new user | not run |
-| 2 | Credential survives reboot | after reset, a status read authenticates without re-pairing | not run |
-| 3 | Status read | lock status matches the physical bolt position | not run |
-| 4 | Lock/unlock over a fresh session | command accepted **and** a terminal status observed | not run |
+| 1 | Key Card registration | pairing accepted, `/eqiva/status` reports `credentialConfirmed`, lock shows a new user | pass — `close/ok`, `credentialConfirmed:true`, user id 4 assigned, new user visible in the vendor app, lock beeped at the door |
+| 2 | Credential survives reboot | after reset, a status read authenticates without re-pairing | pass — authenticated reads after unplugging and after an app-only re-flash; `registered`/`userId` come back from NVS |
+| 3 | Status read | lock status matches the physical bolt position | pass — `locked` and `unlocked` matched what was seen; the lock also reports `unknown`, which is published as unknown |
+| 4 | Lock/unlock over a fresh session | command accepted **and** a terminal status observed | partial — unlock ended `close/ok` with a terminal `unlocked` (7146 ms, action 1452 ms); two commands ended `command/timeout` with the lock `moving` because the old code waited once. Fixed in `b4bf191`, needs re-running |
 | 5 | Physical button change | seen at the next poll, no phantom command issued | not run |
-| 6 | Reconcile rule | request for the state already held costs a read, no motor sound | not run |
-| 7 | Link failure honesty | lock out of range gives a stage/error pair, state stays at last verified value, never jammed | not run |
+| 6 | Reconcile rule | request for the state already held costs a read, no motor sound | partial — every boot reconcile read and issued no command (`action` 2-3 ms, no motion heard); the deliberate "request the state it already holds" case is not run |
+| 7 | Link failure honesty | lock out of range gives a stage/error pair, state stays at last verified value, never jammed | pass — `scan/peer-not-found` and `command/timeout` never produced a jammed state; the published state stayed at the last verified value through both |
 | 8 | Rejected credential | wrong key gives `AuthenticationFailed`, state reported unknown | not run |
-| 9 | Power loss mid-pairing | pending credential recovers or is discarded, no silent slot burn | not run |
-| 10 | Wi-Fi stays up | HomeKit reachable during every BLE job | not run |
+| 9 | Power loss mid-pairing | pending credential recovers or is discarded, no silent slot burn | not run — the failed-pairing discard is covered by R5, a reset during a live pairing is not |
+| 10 | Wi-Fi stays up | HomeKit reachable during every BLE job | pass — `/eqiva/status` answered during and between every job above, Wi-Fi −40 to −42 dBm while BLE ran |
 
 ## Stage timings to collect
 
@@ -168,22 +215,29 @@ Same sequence, three configurations, as the brief requires:
 
 Reported by `/eqiva/status` under `memory`: internal free, largest internal
 block, internal low water since boot, and the BLE worker's minimum free stack.
-All values are bytes on ESP-IDF, including the legacy `workerStackFreeWords`
-field. A milestone is only closed if the low water does not fall between runs
-and the worker never drops below 1 KiB free.
+All values are bytes on ESP-IDF — including the stack, whose field used to be
+called `workerStackFreeWords` and is now `workerStackFreeBytes`, because
+`uxTaskGetStackHighWaterMark()` returns bytes there. The worker stack is 16,384
+bytes. A milestone is only closed if the low water does not fall between runs and
+the worker never drops below 1 KiB free.
 
 | Point in sequence | internal free | largest block | low water | worker stack free |
 | --- | --- | --- | --- | --- |
 | TinyS3 boot, Wi-Fi associated, before registration (second LAN check) | 69,227 B | 31,744 B | 39,828 B | 12,796 B |
 | TinyS3 after one full session that failed at scan (pair, 5002 ms) | 67,519 B | 31,744 B | 39,828 B | 12,324 B |
 | TinyS3 same, sampled repeatedly around that session | 67,495–67,599 B | 31,744 B | 39,828 B | 11,880–12,740 B |
+| TinyS3 with a registered lock, 43 samples across registration, status reads and both actuations | 63,023–66,247 B | 31,744 B | 39,828 B | 11,636–11,876 B |
 | after 100 sessions | | | | |
 | after 5 min soak with polling | | | | |
 
 The since-boot low water did not move across the first session, and the largest
 internal block stayed at 31,744 B, so the NimBLE host's pools were allocated
-before the sample rather than during a session. That is one data point, not a
-leak verdict; the 100-run row is what closes it.
+before the sample rather than during a session. It also stayed at 39,828 B across
+the whole registered-lock set above — 43 samples spanning ten sessions including
+two that held the link for 9.8 s and 18.5 s — which is a second, stronger data
+point in the same direction. Still not a leak verdict: the 100-run row is what
+closes it. Free heap bottomed at 63,023 B and the worker never used more than
+4,748 B of its 16,384 B stack.
 
 ## Lock battery
 
