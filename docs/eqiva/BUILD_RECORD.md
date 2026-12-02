@@ -994,6 +994,88 @@ SPA has still never been seen rendering - no browser is available to this agent 
 and the route-table change is C++, so it needs the app partition, not just the web
 one.
 
+## `Misc -> Start AP` also blew the stack of the task that runs it — 2026-12-02
+
+After the shutdown race above was fixed, the same test got further and died differently.
+The access point came up, then:
+
+```
+[38827][I][Main] Setup access point HK_FA4F9B6A at 192.168.4.1
+[38829][I][Main] AP state (at start): mode=3 channel=6+0 proto=0x03 clients=0 tx=60 quarter-dBm
+
+***ERROR*** A stack overflow in task hs_cmd has been detected.
+Backtrace: ... |<-CORRUPTED
+Rebooting...
+```
+
+`hs_cmd` is not a HomeSpan task — it is ours: `WebServerManager::handleStartConfigAP`
+creates `xTaskCreate(run, "hs_cmd", 4096, NULL, 5, nullptr)` and runs
+`homeSpan.processSerialCommand("A")` on it, and HomeSpan calls `HomeKitLock::apStarted()`
+back on that same 4 KB stack. Parsing a command fits in 4 KB; what the callback does does
+not: a channel scan, `WiFi.softAP()`, the captive DNS server, a DHCP option, the state
+dump and a web server restart. Fixed by moving that work into `start_setup_ap()`, its own
+task with 8 KB, guarded by `apStartInProgress` so two requests cannot interleave.
+
+Why it is worth the noise: this is the failure behind "sometimes the access point does not
+come up". It *did* come up, printed its state, and only then took the board with it, so
+from the phone it looked like the network briefly existed and vanished.
+
+## `Misc -> Start AP` reset the board: `end()` deleted a task that was already going away — 2026-12-02
+
+Reproduced on the bench over the serial console, with the request coming from the LAN:
+
+```
+[19019][W][HomeKitBridge] Wi-Fi disconnected: 8 (ASSOC_LEAVE)
+[19022][I][WebServerManager] Ending WebServerManager...
+[19123][I][WebServerManager] HTTP Server stopped!
+[20124][W][WebServerManager] ws_send_task did not exit in time; forcing deletion
+Guru Meditation Error: Core  0 panic'ed (LoadProhibited). Exception was unhandled.
+EXCVADDR: 0x00000004
+```
+
+Decoded with `xtensa-esp32s3-elf-addr2line -f -C -e build-tinys3/HomeKey-ESP32.elf`:
+
+```
+uxListRemove                freertos/FreeRTOS-Kernel/list.c:216
+vTaskDelete                 freertos/FreeRTOS-Kernel/tasks.c:1358
+WebServerManager::end()     main/WebServerManager.cpp:392
+main.cpp:331                (the access-point branch of the Wi-Fi callback)
+HomeKitLock::apStarted()    main/HomeKitLock.cpp:437
+Span::processSerialCommand  components/HomeSpan/upstream/src/HomeSpan.cpp:943
+WebServerManager::handleStartConfigAP(...) task
+```
+
+So the fault is the **forced** `vTaskDelete(m_wsTaskHandle)` in `WebServerManager::end()`.
+`ws_send_task` deletes *itself* when it reads the shutdown sentinel
+(`xTaskNotifyGive` then `vTaskDelete(NULL)`), while `end()` waits one second on a
+notification and then deletes the same handle. Either the task is already gone — deleting
+a dead handle faults in `uxListRemove` — or it is blocked inside
+`httpd_ws_send_frame_async` on a server that `end()` has just stopped, which is worse.
+This was latent in the upstream shutdown path; it became a live problem because the
+access-point shutdown now also restarts the web server (`ap_off_task` calls `end();
+begin();`), and because it is now reached in the middle of onboarding rather than only
+when someone presses a button.
+
+Fixed by making the retirement cooperative rather than forced:
+
+- `m_wsTaskGone` (atomic) is set by `ws_send_task` **before** it deletes itself;
+- `end()` sends the sentinel, waits up to 3 s for that flag, and if the task has not
+  retired it **leaves the task and its queue alive** instead of deleting them, with a
+  warning. A leaked stack is survivable; a reset board in the middle of registering a
+  lock is not;
+- the status timer is stopped *first*, since it is what feeds the queue — stopping it
+  after the send task lets new frames arrive while that task is being retired;
+- `ap_off_task` waits 2 s before taking the web server down, because the request that
+  asked for the shutdown (`/join`, or the first arrival at the home-network address) is
+  still being served by that same server.
+
+Also learned the hard way while looking for this: **the WebSocket "backlog" is not a boot
+log.** `set_backlog_max_size` was 0 on the bench board, and after setting it to 60 the
+replay to a fresh client still contained nothing from before that client connected — the
+buffer holds frames already sent to clients, not the log. So a reboot wipes what the board
+can tell you over the LAN, and the serial console stays the only complete record. That is
+why the crash above had to be caught with the console attached.
+
 ## The setup access point now waits for the lock, not for the clock — 2026-12-02
 
 The owner's suggestion, and it is the right shape: *keep the AP running until the key is

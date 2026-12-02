@@ -330,6 +330,7 @@ void WebServerManager::begin() {
     return;
   }
 BaseType_t task;
+    m_wsTaskGone.store(false);
 #ifndef CONFIG_FREERTOS_UNICORE
     task = xTaskCreatePinnedToCore(ws_send_task, "ws_send_task", 4096, this, 2,
                       &m_wsTaskHandle, 1);
@@ -373,40 +374,59 @@ void WebServerManager::end() {
 
   if(!m_isInitialized) return;
 
+  // The status timer goes first: it is what feeds the WebSocket queue, and stopping
+  // it after the send task means that task can be handed new work while it is being
+  // retired.
+  if (m_statusTimer) {
+    esp_timer_stop(m_statusTimer);
+    esp_timer_delete(m_statusTimer);
+    m_statusTimer = nullptr;
+  }
+
   if (m_server) {
     httpd_ssl_stop(m_server);
     ESP_LOGI(TAG, "HTTP Server stopped!");
     m_server = nullptr;
   }
 
+  bool retireTheQueue = true;
   if (m_wsTaskHandle) {
     WsFrame *sentinel = new WsFrame{};
     sentinel->fd = -1;
-    if (xQueueSend(m_wsQueue, &sentinel, pdMS_TO_TICKS(100)) == pdTRUE) {
-      if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000)) == 0) {
-        ESP_LOGW(TAG, "ws_send_task did not exit in time; forcing deletion");
-        vTaskDelete(m_wsTaskHandle);
-      }
-    } else {
-      ESP_LOGW(TAG, "Failed to enqueue shutdown sentinel; forcing deletion");
-      vTaskDelete(m_wsTaskHandle);
+    if (xQueueSend(m_wsQueue, &sentinel, pdMS_TO_TICKS(100)) != pdTRUE) {
+      ESP_LOGW(TAG, "Could not queue the WebSocket shutdown sentinel");
     }
-    m_wsTaskHandle = nullptr;
+
+    // Wait for the send task to retire itself, and never delete it from here. It
+    // deletes itself when it reads the sentinel, so `vTaskDelete(m_wsTaskHandle)`
+    // races with that, and it may equally be blocked inside a send on a server that
+    // has just been stopped. Measured on the bench (2026-12-02) with Misc -> Start AP
+    // while a WebSocket client was connected: `ws_send_task did not exit in time;
+    // forcing deletion`, then `Guru Meditation Error: Core 0 panic'ed
+    // (LoadProhibited)`, EXCVADDR 0x00000004, backtrace
+    // `uxListRemove <- vTaskDelete <- WebServerManager::end() <- main.cpp (AP branch)
+    // <- HomeKitLock::apStarted() <- Span::processSerialCommand` - a reset board, with
+    // the access point never started. A leaked task costs one stack; this path costs
+    // the whole onboarding flow.
+    for (int waited = 0; waited < 3000 && !m_wsTaskGone.load(); waited += 100) {
+      vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    if (m_wsTaskGone.load()) {
+      m_wsTaskHandle = nullptr;
+    } else {
+      ESP_LOGW(TAG, "ws_send_task did not retire; leaving it and its queue alive "
+                    "rather than deleting them");
+      retireTheQueue = false;
+    }
   }
 
-  if (m_wsQueue) {
+  if (m_wsQueue && retireTheQueue) {
     WsFrame* frame = nullptr;
     while (xQueueReceive(m_wsQueue, &frame, 0) == pdPASS) {
       delete frame; // payload lifetime is managed by sharedData/inline buffer
     }
     vQueueDelete(m_wsQueue);
     m_wsQueue = nullptr;
-  }
-
-  if (m_statusTimer) {
-    esp_timer_stop(m_statusTimer);
-    esp_timer_delete(m_statusTimer);
-    m_statusTimer = nullptr;
   }
 
   ESP_LOGI(TAG, "WebServerManager ended");
@@ -2360,6 +2380,9 @@ void WebServerManager::ws_send_task(void *arg) {
 
     if (raw_frame->fd == -1) {
       delete raw_frame;
+      // Before anything else: end() is waiting on exactly this, and after
+      // vTaskDelete(NULL) below there is no task left to ask.
+      instance->m_wsTaskGone.store(true);
       xTaskNotifyGive(instance->m_wsTaskHandle);
       vTaskDelete(NULL);
       return;

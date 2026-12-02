@@ -268,6 +268,11 @@ static void ap_off_task(void *arg)
   // gone and no reboot, the board's LAN address still answers `GET /` with a redirect
   // to the portal. Re-pick it here so the address the phone is about to move to serves
   // the normal UI, without asking anyone to reboot the board.
+  //
+  // The delay is not decoration: whichever request asked for this shutdown (the /join
+  // handoff, or a first arrival at the home-network address) is still being served by
+  // the very server that is about to be taken down.
+  vTaskDelay(pdMS_TO_TICKS(2000));
   webServerManager.end();
   webServerManager.begin();
   vTaskDelete(nullptr);
@@ -302,7 +307,10 @@ void dismiss_setup_ap(int holdMs)
   apOffRequested.store(false);
   ESP_LOGI("Main", "Station is up: closing the setup access point in %d s", holdMs / 1000);
   int *waitMs = new int(holdMs);
-  if (xTaskCreate(ap_off_task, "ap_off", 3072, waitMs, 2, nullptr) != pdPASS) {
+  // 8 KB, not the 3 KB this started at: the task ends up taking the web server down and
+  // rebuilding its route table, which is the same kind of work that overflowed the 4 KB
+  // `hs_cmd` stack on 2026-12-02.
+  if (xTaskCreate(ap_off_task, "ap_off", 8192, waitMs, 2, nullptr) != pdPASS) {
     ESP_LOGW("Main", "Could not schedule the setup access point shutdown");
     apShutdownScheduled.store(false);
     delete waitMs;
@@ -318,6 +326,59 @@ void close_setup_ap_now(const char *reason)
   ESP_LOGI("Main", "Setup access point closing now: %s", reason);
 }
 
+/**
+ * @brief Bring up the setup access point, its captive portal and its web server.
+ *
+ * Deliberately a task, never the caller's stack. The caller here is our own
+ * `handleStartConfigAP`, which runs `homeSpan.processSerialCommand("A")` on a task it
+ * creates with 4 KB (`main/WebServerManager.cpp`, the task named `hs_cmd`), and HomeSpan
+ * calls back into `HomeKitLock::apStarted()` from that same stack. Parsing a command
+ * fits in 4 KB; this does not: a channel scan, the soft-AP bring-up, the DNS server, a
+ * DHCP option and a full web server restart. Measured on the bench (2026-12-02),
+ * running it there produced `***ERROR*** A stack overflow in task hs_cmd has been
+ * detected` immediately after `AP state (at start): mode=3 channel=6+0 ...`, followed by
+ * `Rebooting...` - the access point came up and then the board reset, which is also the
+ * shape of "Start AP sometimes does nothing".
+ */
+static std::atomic<bool> apStartInProgress{false};
+
+static void start_setup_ap(void *)
+{
+  pollHS = false;
+  mqttManager->end();
+  webServerManager.end();
+  WiFi.mode(WIFI_AP_STA);
+  uint8_t mac[6];
+  esp_read_mac(mac, ESP_MAC_BT);
+  const std::string macStr = fmt::format("HK_{:02X}{:02X}{:02X}{:02X}", mac[2], mac[3], mac[4], mac[5]);
+  auto misc = configManager.getConfig<espConfig::misc_config_t>();
+  // Channel chosen by listening, WPA2, HT20: see pick_setup_ap_channel().
+  const uint8_t apChannel = pick_setup_ap_channel();
+  if (!WiFi.softAP(macStr.c_str(), misc.accessPointPassword.c_str(), apChannel, false, 4)) {
+    ESP_LOGE("Main", "Could not start setup access point %s", macStr.c_str());
+    apStartInProgress.store(false);
+    vTaskDelete(nullptr);
+    return;
+  }
+  // 802.11b/g keeps the BSS at 20 MHz. Allowing 11n here made the driver pick
+  // a 40 MHz BSS (channel 11 with the secondary above), which only widens the
+  // part of the band we are fighting over.
+  const esp_err_t proto = esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G);
+  if (proto != ESP_OK) {
+    ESP_LOGW("Main", "Could not set setup AP protocol: %s", esp_err_to_name(proto));
+  }
+  apply_wifi_tx_power_limit();
+  start_captive_portal();
+  ESP_LOGI("Main", "Setup access point %s at %s", macStr.c_str(), WiFi.softAPIP().toString().c_str());
+  log_setup_ap_state("at start");
+  if (xTaskCreate(ap_state_watchdog, "ap_watch", 8192, nullptr, 2, nullptr) != pdPASS) {
+    ESP_LOGW("Main", "Could not start the access point state watchdog");
+  }
+  webServerManager.begin();
+  apStartInProgress.store(false);
+  vTaskDelete(nullptr);
+}
+
 std::function<void(int)> lambda = [](int status) {
   if (status == 1) {
     char identifier[18];
@@ -326,35 +387,15 @@ std::function<void(int)> lambda = [](int status) {
     webServerManager.begin();
     dismiss_setup_ap(SETUP_AP_GRACE_MS);
   } else if (status == 0){
-    pollHS = false;
-    mqttManager->end();
-    webServerManager.end();
-    WiFi.mode(WIFI_AP_STA);
-    uint8_t mac[6];
-    esp_read_mac(mac, ESP_MAC_BT);
-    const std::string macStr = fmt::format("HK_{:02X}{:02X}{:02X}{:02X}", mac[2], mac[3], mac[4], mac[5]);
-    auto misc = configManager.getConfig<espConfig::misc_config_t>();
-    // Channel chosen by listening, WPA2, HT20: see pick_setup_ap_channel().
-    const uint8_t apChannel = pick_setup_ap_channel();
-    if (!WiFi.softAP(macStr.c_str(), misc.accessPointPassword.c_str(), apChannel, false, 4)) {
-      ESP_LOGE("Main", "Could not start setup access point %s", macStr.c_str());
+    // Moved off this stack on purpose; see start_setup_ap().
+    if (apStartInProgress.exchange(true)) {
+      ESP_LOGW("Main", "Setup access point start already in progress");
       return;
     }
-    // 802.11b/g keeps the BSS at 20 MHz. Allowing 11n here made the driver pick
-    // a 40 MHz BSS (channel 11 with the secondary above), which only widens the
-    // part of the band we are fighting over.
-    const esp_err_t proto = esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G);
-    if (proto != ESP_OK) {
-      ESP_LOGW("Main", "Could not set setup AP protocol: %s", esp_err_to_name(proto));
+    if (xTaskCreate(start_setup_ap, "ap_start", 8192, nullptr, 2, nullptr) != pdPASS) {
+      apStartInProgress.store(false);
+      ESP_LOGE("Main", "Could not start the setup access point task");
     }
-    apply_wifi_tx_power_limit();
-    start_captive_portal();
-    ESP_LOGI("Main", "Setup access point %s at %s", macStr.c_str(), WiFi.softAPIP().toString().c_str());
-    log_setup_ap_state("at start");
-    if (xTaskCreate(ap_state_watchdog, "ap_watch", 8192, nullptr, 2, nullptr) != pdPASS) {
-      ESP_LOGW("Main", "Could not start the access point state watchdog");
-    }
-    webServerManager.begin();
   }
 };
 using namespace loggable;

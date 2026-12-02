@@ -215,6 +215,10 @@ private:
   // WebSocket infrastructure
   QueueHandle_t m_wsQueue;
   TaskHandle_t m_wsTaskHandle;
+  // Set by ws_send_task just before it deletes itself. end() waits for this instead
+  // of deleting the task, because deleting it from there is a use-after-free race:
+  // see the comment in end().
+  std::atomic<bool> m_wsTaskGone{false};
   std::vector<std::unique_ptr<WsClient>> m_wsClients;
   std::mutex m_wsClientsMutex;
   esp_timer_handle_t m_statusTimer;
