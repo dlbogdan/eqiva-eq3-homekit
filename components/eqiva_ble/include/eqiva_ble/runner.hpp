@@ -27,10 +27,19 @@ struct Budget {
   /**
    * Measured on a real lock: after a session ends it stops advertising for
    * several seconds, so a command issued right afterwards used to fail as
-   * scan/peer-not-found at exactly 5002 ms. The window is therefore longer than
-   * the observed gap; it only costs time when the lock is genuinely absent.
+   * scan/peer-not-found at exactly 5002 ms with every other stage at 0. The
+   * budget is spent as repeated short scan passes (see scanPeer()), which costs
+   * nothing when the lock is advertising and waits it out when it is not.
    */
   uint16_t scanMs = 10000;
+  /** One scan pass covers this much of the budget before being restarted. */
+  uint16_t scanPassMs = 1000;
+  /**
+   * Budget for the direct connect tried before any scanning. The peer address is
+   * already known from the credential, so a scan is only worth doing when the
+   * direct attempt fails; a short budget keeps that attempt cheap.
+   */
+  uint16_t connectFastMs = 1500;
   uint16_t connectMs = 8000;
   uint16_t discoverMs = 5000;
   uint16_t subscribeMs = 3000;
@@ -46,6 +55,14 @@ struct Budget {
   uint16_t messageMs = 6000;
   /** How long to keep observing after a status request that only asks. */
   uint16_t statusMs = 12000;
+  /**
+   * Silence to wait for between two status polls inside the observation loop.
+   * Short on purpose: the lock answers a STATUS_REQUEST in about 15 ms when it
+   * has something to say, so a long wait only delays noticing the bolt reach a
+   * terminal position - the 7.5 s "action" figures in docs/eqiva/BENCH.md
+   * include one 6 s messageMs slice that was pure waiting.
+   */
+  uint16_t pollSliceMs = 1500;
   /**
    * How long to keep observing after starting the motor. Measured on a real
    * lock: the bolt may not begin moving for 5-15 s after COMMAND, so the whole

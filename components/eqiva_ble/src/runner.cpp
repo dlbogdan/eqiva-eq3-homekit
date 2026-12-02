@@ -46,9 +46,17 @@ constexpr std::array<uint8_t, 16> kWriteUuid = {0x31, 0x41, 0xdd, 0x40, 0x15, 0x
 constexpr std::array<uint8_t, 16> kNotifyUuid = {0x35, 0x9d, 0x48, 0x20, 0x15, 0xdb, 0x11, 0xe6,
                                                  0x82, 0xbd, 0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b};
 
-/** Bounded scan duty cycle: 37.5 ms interval, 18.75 ms window. */
-constexpr uint16_t kScanIntervalUnits = 0x0060;
+/**
+ * Scan at full duty cycle while a session is waiting for the lock: the window
+ * equals the interval, so the receiver is never deliberately deaf. This is not a
+ * power setting - it only applies for the second or two a scan takes - and it
+ * halves the latency floor, because with a half-duty scan the lock's next
+ * advertisement can fall in a blind slot.
+ */
+constexpr uint16_t kScanIntervalUnits = 0x0030;
 constexpr uint16_t kScanWindowUnits = 0x0030;
+/** Settle time between one scan pass ending and the next starting. */
+constexpr uint16_t kScanRetryGapMs = 150;
 
 /** A lock fragment is one status byte plus at most 15 payload bytes. */
 constexpr size_t kMaxFragment = 32;
@@ -337,21 +345,37 @@ public:
 
     do {
       if (!m_persistent || !linkUp()) {
+        // Try connecting straight away before scanning anything. The address is
+        // already known from the credential, and a scan is pure cost here:
+        // measured 0.008-7.0 s of the 4.7-13.5 s a session takes, with the wide
+        // spread because the lock stops advertising for a while after every
+        // connection. If the direct attempt takes, the whole stage disappears.
         int64_t stageStart = nowUs();
-        if (!scanPeer(address, budget)) {
-          failure = Stage::Scan;
-          result.error = ErrorCode::PeerNotFound;
-          break;
-        }
-        result.timings.scanMs = elapsedMs(stageStart);
+        bool connected = connectPeer(address, budget, budget.connectFastMs);
+        if (connected) {
+          result.timings.connectMs = elapsedMs(stageStart);
+          ESP_LOGI(TAG, "connected without scanning (%" PRIu32 " ms)", result.timings.connectMs);
+        } else {
+          stageStart = nowUs();
+          const bool found = scanPeer(address, budget);
+          // Recorded whether or not it worked: a scan/peer-not-found row with
+          // scan=0 is useless in the timing tables, and the scan is exactly the
+          // stage that explains a long failed session.
+          result.timings.scanMs = elapsedMs(stageStart);
+          if (!found) {
+            failure = Stage::Scan;
+            result.error = ErrorCode::PeerNotFound;
+            break;
+          }
 
-        stageStart = nowUs();
-        if (!connectPeer(address, budget)) {
-          failure = Stage::Connect;
-          result.error = m_connectStatus == BLE_HS_ETIMEOUT ? ErrorCode::Timeout : ErrorCode::ConnectFailed;
-          break;
+          stageStart = nowUs();
+          if (!connectPeer(address, budget, budget.connectMs)) {
+            failure = Stage::Connect;
+            result.error = m_connectStatus == BLE_HS_ETIMEOUT ? ErrorCode::Timeout : ErrorCode::ConnectFailed;
+            break;
+          }
+          result.timings.connectMs = elapsedMs(stageStart);
         }
-        result.timings.connectMs = elapsedMs(stageStart);
 
         stageStart = nowUs();
         if (!discoverService(budget)) {
@@ -613,7 +637,6 @@ private:
     m_peer = toBleAddr(address);
     m_scanning = true;
     m_scanMatched = false;
-    m_scanComplete = false;
 
     struct ble_gap_disc_params params {};
     params.itvl = kScanIntervalUnits;
@@ -626,45 +649,65 @@ private:
       params.filter_policy = 1;
     }
 
-    const int rc = ble_gap_disc(ownAddrType(), budget.scanMs, &params, handleGap, this);
-    if (rc != 0) {
-      ESP_LOGE(TAG, "scan could not start: %s", hsErrName(rc));
-      m_scanning = false;
-      return false;
-    }
-
-    while (!m_scanMatched && !m_scanComplete) {
-      if (xSemaphoreTake(m_linkSem, pdMS_TO_TICKS(budget.scanMs)) != pdTRUE) {
+    // The budget is spent as several short passes rather than one long one. Each
+    // pass ends as soon as the controller has heard everything it is going to
+    // hear, and the next starts 150 ms later, so a lock that starts advertising
+    // partway through is picked up on its first advertisement instead of at the
+    // end of a pre-committed window.
+    const int64_t start = nowUs();
+    unsigned passes = 0;
+    while (elapsedMs(start) < budget.scanMs) {
+      const uint32_t left = budget.scanMs - static_cast<uint32_t>(elapsedMs(start));
+      const uint32_t passMs = left < budget.scanPassMs ? left : budget.scanPassMs;
+      m_scanComplete = false;
+      if (ble_gap_disc(ownAddrType(), static_cast<int32_t>(passMs), &params, handleGap, this) != 0) {
+        ESP_LOGE(TAG, "scan could not start");
         break;
       }
+      ++passes;
+      while (!m_scanMatched && !m_scanComplete) {
+        if (xSemaphoreTake(m_linkSem, pdMS_TO_TICKS(passMs)) != pdTRUE) {
+          break;
+        }
+      }
+      ble_gap_disc_cancel();
+      if (m_scanMatched) {
+        m_scanning = false;
+        return true;
+      }
+      ESP_LOGD(TAG, "scan pass %u heard nothing (%" PRIu32 " ms of budget left)", passes,
+               budget.scanMs - static_cast<uint32_t>(elapsedMs(start)));
+      vTaskDelay(pdMS_TO_TICKS(kScanRetryGapMs));
     }
-    ble_gap_disc_cancel();
-    m_scanning = false;
 
-    if (!m_scanMatched) {
-      ESP_LOGW(TAG, "%s not seen within %u ms", formatAddress(address.bytes).c_str(), budget.scanMs);
-      return false;
-    }
-    return true;
+    m_scanning = false;
+    ESP_LOGW(TAG, "%s not seen within %" PRIu32 " ms over %u scan passes", formatAddress(address.bytes).c_str(),
+             budget.scanMs, passes);
+    return false;
   }
 
-  bool connectPeer(const Address &address, const Budget &budget) {
+  bool connectPeer(const Address &address, const Budget &budget, uint32_t timeoutMs) {
+    // The peer address comes from the credential, so a connection can be
+    // attempted before any scanning; NimBLE's ble_gap_connect does not require a
+    // preceding discovery. m_peer is set here rather than in scanPeer() so both
+    // paths use the same value.
+    m_peer = toBleAddr(address);
     m_connectStatus = 0;
-    const int rc = ble_gap_connect(ownAddrType(), &m_peer, budget.connectMs, nullptr, handleGap, this);
+    const int rc = ble_gap_connect(ownAddrType(), &m_peer, static_cast<uint32_t>(timeoutMs), nullptr, handleGap, this);
     if (rc != 0) {
-      ESP_LOGE(TAG, "connect could not start: %s", hsErrName(rc));
+      ESP_LOGW(TAG, "connect could not start: %s", hsErrName(rc));
       return false;
     }
     const int64_t start = nowUs();
     while (m_connHandle == BLE_HS_CONN_HANDLE_NONE) {
-      const uint32_t remaining = budget.connectMs > elapsedMs(start) ? budget.connectMs - elapsedMs(start) : 0;
+      const uint32_t remaining = timeoutMs > elapsedMs(start) ? timeoutMs - static_cast<uint32_t>(elapsedMs(start)) : 0;
       if (remaining == 0 || xSemaphoreTake(m_linkSem, pdMS_TO_TICKS(remaining)) != pdTRUE) {
         break;
       }
     }
     if (m_connHandle == BLE_HS_CONN_HANDLE_NONE) {
       ble_gap_conn_cancel();
-      ESP_LOGW(TAG, "connect to %s failed: %s", formatAddress(address.bytes).c_str(),
+      ESP_LOGD(TAG, "connect to %s within %" PRIu32 " ms failed: %s", formatAddress(address.bytes).c_str(), timeoutMs,
                m_connectStatus != 0 ? hsErrName(m_connectStatus) : "no response");
       return false;
     }
@@ -1068,7 +1111,13 @@ private:
       }
 
       Session::Event event;
-      if (!waitEvent(anyStatusOrChange, std::min(remaining, static_cast<uint32_t>(budget.messageMs)), &event, result)) {
+      // Inside the observation loop this is a poll, not a wait: ask, listen
+      // briefly, ask again. The lock answers a STATUS_REQUEST in about 15 ms when
+      // it has something to say, so the slice only sets how quickly the next
+      // question goes out - at 1.5 s the bolt reaching a terminal position is
+      // noticed up to 4.5 s sooner than with the old 6 s slice.
+      const uint32_t waitSlice = std::min(remaining, static_cast<uint32_t>(budget.pollSliceMs));
+      if (!waitEvent(anyStatusOrChange, waitSlice, &event, result)) {
         if (result.error != ErrorCode::None) {
           // The link went away or the protocol broke: that is the verdict, not a
           // slow motor.
