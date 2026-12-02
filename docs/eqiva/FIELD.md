@@ -9,7 +9,10 @@ cd ~/Dev/GitHub/eqiva-eq3-homekit
 
 ## 0. Before leaving
 
-- Board flashed with the current `eqiva` build, and forget-verified clean:
+- Board flashed with the current `eqiva` build: `./scripts/flash-eq3.sh` builds,
+  flashes the app **and** the web assets, and finishes by verifying that the
+  bundle on the board is the one in the image (`--check` verifies without
+  touching anything). Forget-verified clean if the point of the trip is pairing:
   `./scripts/status-eq3.sh` answers with `reg=false conf=false pend=false`.
 - Power: a USB power bank (no laptop cable needed), or the laptop's USB if you
   also want the console log. The board joins the saved Wi-Fi on its own; it

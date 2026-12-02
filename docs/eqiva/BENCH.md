@@ -29,7 +29,16 @@ and memory tables below are built from.
 ./scripts/pair-eq3.sh                # Key Card comes from the clipboard (pbpaste)
 ./scripts/act-eq3.sh s               # status read over BLE, no motion
 ./scripts/act-eq3.sh u | l           # unlock / lock: the bolt will move
+./scripts/flash-eq3.sh               # build + flash app AND web assets, then verify
 ```
+
+`flash-eq3.sh` exists because the short form of the command loses the web assets:
+it builds with `idf.py build` rather than `app` (only `build` regenerates the
+littlefs image), flashes the app **and** the filesystem partition with offsets
+read from the build's own `flash_args`, and finishes by comparing the asset names
+inside the image with the ones the board serves. `--check` does the comparison
+without building or flashing; `--web-only` flashes just the filesystem. It refuses
+to flash an image older than `data/src`.
 
 The board address is resolved from `EQ3_HOST`, then `~/.eq3host`, then the
 `sta ip:` line in the board's own boot log, then one scan of the local /24. A

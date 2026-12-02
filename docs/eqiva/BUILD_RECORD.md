@@ -785,7 +785,14 @@ builds: the board had been running yesterday's web UI all day, with no EQIVA
 page, while the source tree had one. `idf.py build` (not `app`) runs the `webui`
 target - `bun install && bun run build` - and regenerates the image.
 
-To flash web changes, and to check what is really on the board:
+This is now a script: **`./scripts/flash-eq3.sh`**. It builds with `idf.py build`,
+takes the offsets and file names from the build's own `flash_args` (the three
+bench boards use three partition tables), flashes app plus filesystem with
+`--after watchdog_reset`, and ends by comparing the asset names inside
+`spiffs.bin` with the names the board serves - and it refuses to flash an image
+older than `data/src`, which is the trap above caught by mtime. `--check` does
+the comparison only, `--web-only` the filesystem partition only. What it does, in
+the long form:
 
 ```sh
 idf.py -B build-tinys3 -D SDKCONFIG=sdkconfig.tinys3 build
@@ -797,9 +804,19 @@ python -m esptool --chip esp32s3 -p /dev/cu.usbmodem2101 -b 460800 \
   0x20000 HomeKey-ESP32.bin 0x620000 spiffs.bin
 ```
 
-The image compresses well: `Wrote 1835008 bytes (161839 compressed)`, 9 s.
-Verify by asking the board for its own index page and comparing the asset hash
-with the one in the image: `curl -s --compressed http://10.9.30.144/ | head`.
+Two things the script had to work around, recorded so the next script does not
+rediscover them: after an activation `idf.py` and `esptool.py` are **shell
+aliases or functions**, not commands, so a script must call
+`$IDF_PYTHON_ENV_PATH/bin/python $IDF_PATH/tools/idf.py` directly; and the
+activation script's `-e` form prints `PATH=…` and `SYSTEM_PATH=…` separately, so
+exporting only the first leaves `/usr/bin` off the PATH.
+
+Measured with the script: `Wrote 1965344 bytes (1270647 compressed)` for the app
+and `Wrote 1835008 bytes (161889 compressed)` for the filesystem in 9 s, then
+`verified: components-BdqUkjJm.js is what the board serves`, and the board line
+`… auto=off`. The asset names change on every commit because the bundle embeds
+`git rev-parse --short=16 HEAD` as `__VERSION__`, so the comparison must be
+image-versus-board, never image-versus-what-you-expect.
 
 `svelte-check` has 11 pre-existing errors in six upstream files (`misc`, `mqtt`,
 `actions`, `index` routes, `ws.js`, `LogViewer.svelte`); none in the EQIVA files.
