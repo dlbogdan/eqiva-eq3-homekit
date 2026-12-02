@@ -785,24 +785,37 @@ builds: the board had been running yesterday's web UI all day, with no EQIVA
 page, while the source tree had one. `idf.py build` (not `app`) runs the `webui`
 target - `bun install && bun run build` - and regenerates the image.
 
-This is now a script: **`./scripts/flash-eq3.sh`**. It builds with `idf.py build`,
-takes the offsets and file names from the build's own `flash_args` (the three
-bench boards use three partition tables), flashes app plus filesystem with
-`--after watchdog_reset`, and ends by comparing the asset names inside
-`spiffs.bin` with the names the board serves - and it refuses to flash an image
-older than `data/src`, which is the trap above caught by mtime. `--check` does
-the comparison only, `--web-only` the filesystem partition only. What it does, in
-the long form:
+This is now a script: **`./scripts/flash-eq3.sh`**. It builds with `idf.py build`
+(not `app`), takes the offsets and file names from the build's own `flash_args`
+(the three bench boards use three partition tables), flashes app plus filesystem
+with `--after watchdog_reset`, and verifies **cold**, before touching a port:
 
-```sh
-idf.py -B build-tinys3 -D SDKCONFIG=sdkconfig.tinys3 build
-build-tinys3/littlefs_py_venv/bin/littlefs-python list \
-  --block-size 4096 build-tinys3/spiffs.bin          # names and hashes inside the image
-python -m esptool --chip esp32s3 -p /dev/cu.usbmodem2101 -b 460800 \
-  --before usb_reset --after watchdog_reset --connect-attempts 3 \
-  write_flash --flash_mode dio --flash_freq 80m --flash_size 8MB \
-  0x20000 HomeKey-ESP32.bin 0x620000 spiffs.bin
+- `spiffs.bin` must be newer than `data/src`, `data/index.html`,
+  `data/package.json`, `data/bun.lock` - the trap above, caught by mtime;
+- the asset names inside `spiffs.bin` must equal the names in `data/dist/assets`,
+  which is what a skipped `bun run build` step looks like;
+- the `index.html.gz` inside the image must reference only assets the image
+  actually holds - a page pointing at a file that is not there is a blank screen
+  on a phone, and nothing in the build log says so.
+
+All three were exercised on purpose: touching a `.svelte` file produced
+`STALE IMAGE … not writing it`; adding a stray `zzz-probe.js.gz` to `data/dist`
+produced `IMAGE/DIST MISMATCH`; a healthy image prints its index references and
+the file count. `--verify` runs the cold checks and opens no port.
+
+What the script deliberately does **not** do: no HTTP request to the board, no
+address discovery, no assumption that the board has Wi-Fi or that the host doing
+the flashing can route to it. The only claim it makes about the board is
+esptool's own readback digest:
+
 ```
+Wrote 1965344 bytes (1270648 compressed) at 0x00020000 … Hash of data verified.
+Wrote 1835008 bytes (161890 compressed)  at 0x00620000 … Hash of data verified.
+```
+
+Whether the board is reachable and what it is serving is a different question
+with different prerequisites, so it stays a separate, deliberate command:
+`./scripts/status-eq3.sh`.
 
 Two things the script had to work around, recorded so the next script does not
 rediscover them: after an activation `idf.py` and `esptool.py` are **shell
@@ -811,12 +824,9 @@ aliases or functions**, not commands, so a script must call
 activation script's `-e` form prints `PATH=…` and `SYSTEM_PATH=…` separately, so
 exporting only the first leaves `/usr/bin` off the PATH.
 
-Measured with the script: `Wrote 1965344 bytes (1270647 compressed)` for the app
-and `Wrote 1835008 bytes (161889 compressed)` for the filesystem in 9 s, then
-`verified: components-BdqUkjJm.js is what the board serves`, and the board line
-`… auto=off`. The asset names change on every commit because the bundle embeds
-`git rev-parse --short=16 HEAD` as `__VERSION__`, so the comparison must be
-image-versus-board, never image-versus-what-you-expect.
+Asset names change on every commit because the bundle embeds
+`git rev-parse --short=16 HEAD` as `__VERSION__`, which makes them good for
+comparing one artifact against another and useless as an expected value.
 
 `svelte-check` has 11 pre-existing errors in six upstream files (`misc`, `mqtt`,
 `actions`, `index` routes, `ws.js`, `LogViewer.svelte`); none in the EQIVA files.
