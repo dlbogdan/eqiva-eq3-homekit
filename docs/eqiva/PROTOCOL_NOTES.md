@@ -66,6 +66,10 @@ Session and crypto:
   (status values 0 unknown, 1 moving, 2 unlocked, 3 locked, 4 opened;
   bit flags for battery-low and pairing-allowed).
 - Key Card payload: `M<12 hex address>K<32 hex card key><10 char serial>`.
+  Confirmed against two real cards on 2026-12-02 (serials of the form
+  `AAA0000000`, not the `NEQ…` used in the host vectors). The short code printed
+  under the QR is that serial alone: it carries no card key and cannot be
+  paired with.
 
 ## Confirmed discrepancies in the references
 

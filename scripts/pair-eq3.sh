@@ -114,17 +114,37 @@ while [ $SECONDS -lt $deadline ]; do
   fi
   error=$(jq -r '.lastJob.error' <<<"$json")
   stage=$(jq -r '.lastJob.stage' <<<"$json")
-  if [ "$error" != ok ] && [ "$(jq -r '.pendingPairing' <<<"$json")" != true ]; then
-    echo "FAIL registration failed at stage=$stage error=$error"
-    echo "     nothing was stored; the lock was not left with a half-used slot"
-    eq3_record "pair result=failed stage=$stage error=$error"
-    exit 1
-  fi
-  if [ "$(jq -r '.pendingPairing' <<<"$json")" = true ] && [ "$error" != ok ]; then
-    echo "UNKNOWN the request reached the lock ($stage, $error) and the credential is kept pending." >&2
-    echo "     do not pair again yet: a status read proves whether the slot was taken." >&2
-    echo "     run: act-eq3.sh s" >&2
-    eq3_record "pair result=unknown stage=$stage error=$error"
+  if [ "$error" != ok ]; then
+    # A job that failed before the command stage has its pending record
+    # discarded by the worker, and the error is published a few milliseconds
+    # before that discard, so one extra read decides which outcome this is
+    # instead of guessing from a snapshot caught in between.
+    sleep 1
+    json=$(eq3_get_status "$host") || continue
+    eq3_archive "$host" "$json"
+    pending=$(jq -r '.pendingPairing' <<<"$json")
+
+    if [ "$pending" != true ]; then
+      echo "FAIL registration failed at stage=$stage error=$error"
+      echo "     nothing was stored and no user slot was taken on the lock"
+      echo "     put the lock back in pairing mode (hold open ~5 s) and run this again"
+      eq3_record "pair result=failed stage=$stage error=$error"
+      exit 1
+    fi
+    if [ "$stage" = command ]; then
+      # The only case where the credential is deliberately kept: the request
+      # reached the lock, so the slot may be taken and a retry would burn a
+      # second one. A status read with the pending key is what proves it.
+      echo "UNKNOWN the request reached the lock's command stage; the credential is kept pending." >&2
+      echo "     do not pair again: that would take a second user slot." >&2
+      echo "     run: ./scripts/act-eq3.sh s" >&2
+      eq3_record "pair result=unknown stage=$stage error=$error"
+      exit 1
+    fi
+    echo "UNKNOWN job failed at stage=$stage error=$error and a pending record is still stored." >&2
+    echo "     clear it on purpose before trying again:" >&2
+    echo "     curl -s -X POST -H 'Content-Type: application/json' -d '{\"confirm\":true}' http://$host/eqiva/forget" >&2
+    eq3_record "pair result=stale-pending stage=$stage error=$error"
     exit 1
   fi
 done

@@ -37,9 +37,17 @@ Expect `reg=false conf=false pend=false state=never`.
 
 ## 2. Get the Key Card onto the laptop
 
-On the phone, in the eQ-3 app: open the lock → Key Card / share → **copy**. The
-payload is `M<12 hex>K<32 hex>NEQ<7>`, sometimes behind a QR code. Copy, do not
-retype. `pair-eq3.sh` reads the clipboard itself.
+On the phone, in the eQ-3 app: open the lock → Key Card / share → **copy** the QR
+payload. The payload is `M<12 hex address>K<32 hex card key><10 char serial>`;
+real cards carry a serial like `AAA0000000`. Confirmed on real cards, e.g.
+
+```
+M001A22000000K000102030405060708090A0B0C0D0E0FREI0000000
+```
+
+The **short code printed under the QR** (`AAA0000000`) is only the serial: it
+carries no card key, so the scripts refuse it. Copy the QR payload, not the
+printed line. `pair-eq3.sh` reads the clipboard itself.
 
 ## 3. Put the lock in registration mode
 
