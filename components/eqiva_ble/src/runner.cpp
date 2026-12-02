@@ -306,7 +306,10 @@ public:
       case BLE_GAP_EVENT_DISCONNECT:
         if (event->disconnect.conn.conn_handle == m_connHandle) {
           m_disconnectSeen = true;
-          ESP_LOGD(TAG, "link closed, reason=%u", event->disconnect.reason);
+          // One line per session is cheap and it is the only place the lock's
+          // own reason for hanging up is visible: "the lock terminated the link"
+          // and "we timed out waiting" look identical in the stage/error pair.
+          ESP_LOGI(TAG, "link closed, reason=%u (0x%02x)", event->disconnect.reason, event->disconnect.reason);
           xSemaphoreGive(m_linkSem);
         }
         break;
@@ -330,6 +333,9 @@ public:
 
   void onDiscChr(uint16_t connHandle, const struct ble_gatt_error *error, const struct ble_gatt_chr *chr) {
     if (error->status == 0 && chr != nullptr && connHandle == m_connHandle) {
+      char uuidText[BLE_UUID_STR_LEN];
+      ESP_LOGI(TAG, "chr def=%u val=%u props=0x%02x uuid=%s", static_cast<unsigned>(chr->def_handle),
+               static_cast<unsigned>(chr->val_handle), chr->properties, ble_uuid_to_str(&chr->uuid.u, uuidText));
       const ble_uuid_any_t wantedWrite = uuid128(kWriteUuid);
       const ble_uuid_any_t wantedNotify = uuid128(kNotifyUuid);
       if (ble_uuid_cmp(&chr->uuid.u, &wantedWrite.u) == 0) {
@@ -350,6 +356,9 @@ public:
       return;  // descriptors of the write characteristic are not our business
     }
     if (error->status == 0 && dsc != nullptr && connHandle == m_connHandle) {
+      char uuidText[BLE_UUID_STR_LEN];
+      ESP_LOGI(TAG, "dsc handle=%u uuid=%s", static_cast<unsigned>(dsc->handle),
+               ble_uuid_to_str(&dsc->uuid.u, uuidText));
       if (dsc->uuid.u.type == BLE_UUID_TYPE_16 && dsc->uuid.u16.value == BLE_GATT_DSC_CLT_CFG_UUID16) {
         m_cccdHandle = dsc->handle;
       }
@@ -542,30 +551,57 @@ private:
     m_cccdHandle = 0;
 
     resetGattWait();
-    if (ble_gattc_disc_all_dscs(m_connHandle, m_notifyHandle, m_service.end_handle, handleDsc, this) == 0) {
-      if (!waitGatt(budget.subscribeMs)) {
-        m_subscribeError = ErrorCode::Timeout;
-        return false;
-      }
+    const int dscRc = ble_gattc_disc_all_dscs(m_connHandle, m_notifyHandle, m_service.end_handle, handleDsc, this);
+    if (dscRc != 0) {
+      // The call refusing is a different fault from the lock answering "there
+      // are no descriptors": the first means the link or the handle is bad.
+      ESP_LOGW(TAG, "descriptor discovery not started: rc=%s link_up=%d", hsErrName(dscRc), linkUp() ? 1 : 0);
+      m_subscribeError = ErrorCode::SubscribeFailed;
+      return false;
+    }
+    if (!waitGatt(budget.subscribeMs)) {
+      ESP_LOGW(TAG, "descriptor discovery unanswered after %" PRIu16 " ms; link_up=%d", budget.subscribeMs,
+               linkUp() ? 1 : 0);
+      m_subscribeError = ErrorCode::Timeout;
+      return false;
+    }
+    if (m_gattStatus != 0) {
+      ESP_LOGW(TAG, "descriptor discovery ended with GATT status %d; assuming no CCCD", m_gattStatus);
     }
 
     if (m_cccdHandle != 0) {
       const uint8_t notifyOn[2] = {0x01, 0x00};
       resetGattWait();
-      if (ble_gattc_write_flat(m_connHandle, m_cccdHandle, notifyOn, sizeof(notifyOn), handleWrite, this) != 0) {
+      const int rc = ble_gattc_write_flat(m_connHandle, m_cccdHandle, notifyOn, sizeof(notifyOn), handleWrite, this);
+      if (rc != 0) {
+        ESP_LOGW(TAG, "CCCD write at handle %u not started: rc=%s link_up=%d", static_cast<unsigned>(m_cccdHandle),
+                 hsErrName(rc), linkUp() ? 1 : 0);
         m_subscribeError = ErrorCode::SubscribeFailed;
         return false;
       }
-      if (!waitGatt(budget.subscribeMs) || m_gattStatus != 0) {
+      if (!waitGatt(budget.subscribeMs)) {
+        ESP_LOGW(TAG, "CCCD write at handle %u unanswered after %" PRIu16 " ms; link_up=%d",
+                 static_cast<unsigned>(m_cccdHandle), budget.subscribeMs, linkUp() ? 1 : 0);
+        m_subscribeError = ErrorCode::Timeout;
+        return false;
+      }
+      if (m_gattStatus != 0) {
+        ESP_LOGW(TAG, "lock refused the CCCD write at handle %u: GATT status %d", static_cast<unsigned>(m_cccdHandle),
+                 m_gattStatus);
         m_subscribeError = ErrorCode::SubscribeFailed;
         return false;
       }
+      ESP_LOGI(TAG, "notifications enabled through CCCD handle %u", static_cast<unsigned>(m_cccdHandle));
       return true;
     }
 
     // No client-config descriptor found: let NimBLE locate one itself so an
     // unusual descriptor layout still produces a measurable outcome.
+    ESP_LOGW(TAG, "no CCCD below the notify characteristic (val=%u service=%u..%u); asking NimBLE to find one",
+             static_cast<unsigned>(m_notifyHandle), static_cast<unsigned>(m_service.start_handle),
+             static_cast<unsigned>(m_service.end_handle));
     if (ble_gattc_register_for_notification(m_connHandle, m_notifyHandle) != 0) {
+      ESP_LOGW(TAG, "NimBLE could not register for notification either; link_up=%d", linkUp() ? 1 : 0);
       m_subscribeError = ErrorCode::SubscribeFailed;
       return false;
     }
