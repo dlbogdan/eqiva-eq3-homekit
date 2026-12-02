@@ -11,11 +11,11 @@ cannot be closed without the locks in hand.
 | EQIVA protocol core: crypto, framing, messages, session, Key Card parsing | `components/eqiva` | Implemented, host-verified |
 | Host vectors and tests against the keyble reference | `test/host` | 177 checks, passing |
 | NimBLE central and session runner: scan, connect, discover, subscribe, fragment/ack pacing, per-stage timings | `components/eqiva_ble` | Implemented, compiles for `esp32s3`; never run against a lock yet |
-| Lock controller: job queue with expiry, reconcile-before-command, poll interval, verified-state cache, heap and stack watermarks | `main/EqivaController.cpp` | Implemented, untested on hardware |
-| Registration and credentials in NVS, staged before pairing and committed on confirmation | `main/EqivaStore.cpp`, namespace `eqiva_locks` | Implemented, untested |
+| Lock controller: job queue with expiry, reconcile-before-command, poll interval, verified-state cache, heap and stack watermarks | `main/EqivaController.cpp` | Started on TinyS3, with status reporting exercised; not exercised against a lock |
+| Registration and credentials in NVS, staged before pairing and committed on confirmation | `main/EqivaStore.cpp`, namespace `eqiva_locks` | Implemented; not exercised against a lock |
 | HomeKit wiring (hardware action -> reconcile, verified state -> `LOCK_UPDATE_STATE`) | upstream `LockManager` / `HomeKitLock` via the event bus | Implemented with no upstream HomeKit code changes |
-| Bench diagnostics: stage timings, error codes, heap, RSSI | `GET /eqiva/status`, `POST /eqiva/action`, `/eqiva/pair`, `/eqiva/settings` | Implemented, not exercised |
-| Browser onboarding (photo/manual code, LAN handoff) | `data/` Svelte portal + JSON API | Milestone 3 |
+| Bench diagnostics: stage timings, error codes, heap, RSSI | `GET /eqiva/status`, `POST /eqiva/action`, `/eqiva/pair`, `/eqiva/settings` | JSON endpoints implemented; `/eqiva/status` exercised on TinyS3, action/pair/settings not yet exercised |
+| Browser onboarding (photo/manual code, LAN handoff) | `data/` Svelte portal + JSON API | Not started; Milestone 3 |
 | NFC unlock intent, MQTT telemetry | upstream `NfcManager`, `MqttManager` | Milestone 4 |
 
 ## Configuration state
