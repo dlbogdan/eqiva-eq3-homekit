@@ -79,6 +79,16 @@ Session and crypto:
   Notification without any prior local registration while `BLE_SM_LVL` is 0, and
   `ble_gattc_register_for_notification()` is only a convenience that discovers
   descriptors and writes the CCCD - it is not what enables delivery.
+- The skip experiment, measured: with the CCCD left completely alone the lock
+  still answered - five notifications in one registration session, each a single
+  16-byte fragment with status byte 0x80 (first fragment, zero remaining) - and
+  the registration completed: `close/ok`, `notify=5`, user id 4 assigned, and a
+  new user visible in the vendor app. So notifications are how this lock replies,
+  and the CCCD write is not merely unnecessary, it is the one ATT operation that
+  makes the lock hang up.
+- The value-polling alternative is closed off: the notify characteristic's value
+  can be read (properties allow it) but returns sixteen zero bytes, so it carries
+  no message. Notifications are the only reply channel on this lock.
 - Key Card payload: `M<12 hex address>K<32 hex card key><10 char serial>`.
   Confirmed against two real cards on 2026-12-02 (serials of the form
   `AAA0000000`, not the `NEQ…` used in the host vectors). The short code printed
@@ -96,8 +106,8 @@ Session and crypto:
 
 | Open item | Why it matters | Evidence to collect |
 | --- | --- | --- |
-| Whether the lock sends notifications after refusing the CCCD write | The whole protocol is request/reply over notifications: if it does not notify, the central has to find another read path or pair first | `cccdMode=skip`, which sends nothing but service/characteristic discovery: `notify=N` on the session line counts fragments actually received |
-| Whether the notify characteristic is readable as a reply channel | Properties say read is allowed; if it returns the lock's message, polling a value could replace notifications | Diagnostic read of that handle in `skip` mode, logged as bytes |
+| Why the lock closed the link mid-session, just after the pairing answer | The user-name step died there, and knowing how a session ends bounds how fast the next one can start | Message-named log of one session: `-> USER_NAME_SET` with no `<- USER_INFO`, plus `link closed, reason=...` |
+| Whether a user name can be set in a fresh session with the new user key | The app lists the credential as an unnamed `user 4` instead of `ESP_HOMEKIT` | One session doing the nonce exchange then `USER_NAME_SET`, expecting `USER_INFO` |
 | Meaning of the `ANSWER_WITH_SECURITY` / `ANSWER_WITHOUT_SECURITY` bits | Distinguishing "wrong card" from "pairing mode expired" from "no free slot" | Raw first byte plus lock behaviour per injected case (expired pairing mode, full slot table, wrong card) on the bench |
 | Lock behaviour on a rejected credential (wrong user key) | Deciding whether a failed session means re-registration or a transient link problem | Connection outcome and any message before teardown |
 | State changes while disconnected | Whether an advertisement can trigger a status read instead of waiting for the next poll | Idle advertisement capture on both locks, plus button presses |

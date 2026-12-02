@@ -103,8 +103,18 @@ trigger over HTTP (`/eqiva/status`, `/eqiva/action`, `/eqiva/pair`,
 `/eqiva/settings`) are all implemented for `esp32s3`. Heap, stack watermarks and
 RSSI come out of `/eqiva/status` and the per-session log line.
 
-Not started: anything measured. Results go in `docs/eqiva/BENCH.md`, which
-already carries the run commands, the acceptance checks and the empty tables.
+Measured so far, on the TinyS3 bench board with a real lock: Key Card
+registration succeeded and the credential was confirmed (user id 4, also visible
+in the vendor app). Not measured yet: status reads, lock/unlock, the credential
+surviving a reboot, and the session timings - all of which are now runnable
+against that credential with `act-eq3.sh`. Results go in `docs/eqiva/BENCH.md`,
+which already carries the run commands, the acceptance checks and the empty
+tables.
+
+Open follow-up created by the first registration: the lock closed its link right
+after the pairing answer, so `USER_NAME_SET` never got its `USER_INFO`, and the
+lock lists the credential as an unnamed `user 4`. Setting the name needs a second
+session that authenticates with the credential that now exists.
 
 ## Milestone 2: native HomeKit
 

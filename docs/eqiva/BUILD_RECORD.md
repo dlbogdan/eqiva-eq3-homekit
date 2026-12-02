@@ -533,6 +533,62 @@ stored, no user slot taken, re-press and rerun) unless the failure is at
 `stage=command`, which is the only case where a retry really would burn a second
 user slot.
 
+## First registered lock — 2026-12-02, the CCCD experiment settled it
+
+The experiment answered the question it was built for. With `cccdMode=skip` the
+session touched nothing but service and characteristic discovery, and the lock
+replied anyway:
+
+```
+[250269][W][EqivaBle] CCCD mode=skip: not touching handle 0x2902, checking whether the lock notifies anyway
+[250469][I][EqivaBle] notify characteristic read returned 16 bytes: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+[250669][I][EqivaBle] notify +16 bytes, status=0x80, total=1
+[250869][I][EqivaBle] notify +16 bytes, status=0x80, total=2
+[251269][I][EqivaBle] notify +16 bytes, status=0x80, total=3
+[251469][I][EqivaBle] notify +16 bytes, status=0x80, total=4
+[251669][I][EqivaBle] notify +16 bytes, status=0x80, total=5
+[251918][I][EqivaBle] link closed, reason=526 (0x20e rejected for security reasons)
+[257670][W][EqivaBle] pairing accepted, user name not confirmed
+[257672][I][EqivaBle] pair 00:1a:22:18:44:e2 -> close/ok total=10820ms scan=1255ms connect=1212ms
+                      discover=949ms sub=201ms init=199ms action=6602ms rssi=-57 notify=5 cccd=skip
+[257677][I][EqivaStore] Lock 0 registered: user id 4, credential confirmed
+```
+
+Proven by this: the lock sends its answers as plain ATT Handle Notifications with
+no CCCD write at all - five in one session, each a complete single fragment
+(status byte 0x80: first fragment, zero remaining). Registration was accepted,
+the lock assigned user id 4, the credential passed the confirmation rule, and the
+vendor app on the phone listed a new user for the lock, which is independent
+evidence that a user really was created. The lock beeped at the door.
+
+That closes the previous session's failure: the CCCD write was not a harmless
+extra step, it is the one ATT operation that makes this lock hang up
+(`ATT_INSUFFICIENT_AUTHEN`, then GAP reason 0x20e). `CccdMode::Skip` is now the
+default; `write` remains selectable for other lock models.
+
+Also closed off: the notify characteristic's value is readable but all zeros, so
+it carries no message and value polling is not a fallback. Notifications are the
+only reply channel on this lock.
+
+Not yet proven, and it is the next thing the board will show by itself: whether
+that credential authenticates in a fresh session, i.e. a status read with user id
+4. The pairing answer authenticating under the new key is strong evidence the
+crypto is right, but the first independent authenticated session is the actual
+test.
+
+Two defects this log exposes, both fixed in the next build:
+
+- The session kept waiting for six seconds after the lock had already closed the
+  link. `waitEvent()` now returns `LinkLost` as soon as the link is gone, instead
+  of spending the message budget and reporting a timeout.
+- The log counted notifications but did not say which messages they were, which
+  is why the six seconds were hard to read. Both directions are now named
+  (`-> USER_NAME_SET`, `<- CONNECTION_INFO (0x03) 9 byte(s) secure`).
+
+Follow-up that this log created: the user-name step died with the link, so the
+lock lists the credential as an unnamed `user 4` rather than `ESP_HOMEKIT`. The
+name has to be settable in a later session using the credential that now exists.
+
 ## Configuration as resolved for the bench target
 
 `sdkconfig.defaults` plus `sdkconfig.defaults.esp32s3` (both tracked) resolve to:
