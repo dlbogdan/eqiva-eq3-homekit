@@ -926,6 +926,74 @@ flashing to /dev/cu.usbmodem2101: 0x620000 spiffs.bin
 Wrote 1835008 bytes (162858 compressed) at 0x00620000 in 9.1 seconds
 ```
 
+## Pairing from a phone, part two — 2026-12-02, the assistant window and a catch-all that was eating the URL
+
+The owner walked the whole flow on an iPhone: **Reset Lock**, **Reset WiFi**, then
+re-onboarded and tried to register from the access point. Three findings, one of
+them a real routing bug.
+
+**iOS's captive window is not a browser.** The portal page is presented inside the
+Captive Network Assistant. Pressing **Scan Key Card** there closed the window and
+the phone rejoined the home access point immediately, so the photo never reached
+the page. The identical control in Safari, on the same access point, worked first
+time. The mechanism is not established - the assistant cannot host the system
+camera sheet, and iOS leaves an internet-less network on its own - and the
+conclusion does not depend on which it is: **no camera work inside the assistant.**
+The markup was not the problem; the card was already outside the config `<form>`,
+so it was not a stray submit.
+
+**`/eqiva` did not exist on the access point.** The AP route table ends with:
+
+```c
+// Catch-all redirect to captive portal (must be last)
+{"/*", HTTP_GET, handleCaptivePortal, this}
+```
+
+and `handleCaptivePortal` answers `302 -> /captive-portal`. So every path that was
+not explicitly listed - including `/eqiva` - was redirected to the portal. The
+pairing page was unreachable from the access point whether typed or linked, and
+the only reason the owner got it to work at all is that the card was embedded in
+the portal page. Fixed by listing `/eqiva` against `handleRootOrHash` before the
+catch-all: the SPA routes the path itself, same as the portal entry.
+
+**So the concerns are separated, as the owner proposed.** The portal does Wi-Fi and
+nothing else: the pairing card is gone from it, replaced by a line pointing at
+`http://<whoever-served-this>/eqiva` for Safari, the host taken from the page so it
+is the AP address on the AP and the LAN address elsewhere. After a successful join
+the post-save screen spells out the handoff - the board reboots, the AP disappears,
+the phone goes home, and pairing continues at `http://<the-ip-just-printed>/eqiva`
+in Safari. On the home network, opening the bare address now lands on the pairing
+page when nothing is registered: `routes/hooks.ts` asks `/eqiva/status` alongside
+the dashboard payload and `throw navigate('/eqiva')` only on a definite
+`registered:false`. Three states, deliberately: paired, definitely-not-paired, and
+"could not ask" - the last one keeps the dashboard, and the question is bounded by
+1.5 s so a board without the EQIVA controller cannot stall the page.
+
+No QR code for the handoff URL: the phone that has to open the page is the phone
+holding the screen, and a decoder (jsQR) is not an encoder. An encoder for a page
+nobody can scan from their own device is 20 kB of dependency for nothing.
+
+**On the access point taking about a minute to appear.** Not measured here - the
+console capture was interrupted. What the code says: **Reset WiFi** is
+`GET /reset_wifi_cred`, whose handler answers JSON and then calls
+`homeSpan.processSerialCommand("X")`, HomeSpan's erase-and-restart. So the AP is not
+started by the button at all: it is whatever HomeSpan brings up at boot once no
+station credentials exist, after a full reboot and HomeSpan's own startup. That is
+boot latency, not our sequencing, and it is worth a real timestamped log if it
+bothers anyone.
+
+**Consequence for the bench: the credential is gone.** **Reset Lock** was used on
+purpose, so `registered`/`credentialConfirmed` are false on the bench board and
+everything that depends on the user-4 credential (BENCH 2-9, the timing table, the
+soak) needs a re-pairing. The lock still holds that user slot: there is no
+lock-side delete.
+
+Web side verified: `bun run build` succeeds, `svelte-check` unchanged at 11
+pre-existing errors in six upstream files, nothing new in the touched files. The
+SPA has still never been seen rendering - no browser is available to this agent -
+and the route-table change is C++, so it needs the app partition, not just the web
+one.
+
 ## Configuration as resolved for the bench target
 
 `sdkconfig.defaults` plus `sdkconfig.defaults.esp32s3` (both tracked) resolve to:

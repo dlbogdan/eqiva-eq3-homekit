@@ -3,7 +3,6 @@
 	import { saveCaptivePortalConfig, rebootDevice, scanWiFi } from '$lib/services/api';
 	import type { CaptivePortalConfig, WiFiNetwork, EthConfig, NfcGpioPinsPreset } from '$lib/types/api';
 	import HardwareConfig from '$lib/components/HardwareConfig.svelte';
-	import EqivaPairing from '$lib/components/EqivaPairing.svelte';
     import { diff } from '$lib/utils/objDiff';
 
 	const colorOptions = [
@@ -37,6 +36,10 @@
 	let config = $state<CaptivePortalConfig>($state.snapshot(config_initial));
 	let loading = $state(false);
 	let saved = $state(false);
+	// Whoever served this page. The access point's address while the board is in
+	// configuration mode, the board's own LAN address afterwards; hard-coding
+	// 192.168.4.1 would be a lie the moment the board has joined a network.
+	const boardHost = typeof window === 'undefined' ? '' : window.location.host;
 	let error = $state<string | null>(route.meta.captivePortalData?.error ?? null);
 	let networks = $state<WiFiNetwork[]>([]);
 	let scanning = $state(false);
@@ -233,10 +236,35 @@
 				{/if}
 			</div>
 		</div>
+		<div class="alert alert-info mb-4">
+			<div>
+				<span class="font-bold">Next, pair the lock from Safari.</span>
+				<div class="text-sm mt-1">
+					The board reboots now: its access point disappears and this phone goes back
+					to your home Wi-Fi. That is expected.
+				</div>
+				<div class="text-sm mt-2">
+					Open <span class="font-semibold">Safari</span> and go to
+					<span class="font-mono select-all">http://{acquiredIP}/eqiva</span>
+					to register the Key Card. This window cannot hand a page to Safari, and it
+					cannot open the camera for a photo, which is why pairing is not offered here.
+				</div>
+			</div>
+		</div>
 		{:else}
 			<h2 class="card-title text-2xl justify-center mb-2">Configure Your Device</h2>
-			<p class="text-base-content/70 text-center mb-6">
+			<p class="text-base-content/70 text-center mb-4">
 				Enter your WiFi credentials and device settings to get started.
+			</p>
+			<!-- Wi-Fi only, on purpose. Pairing needs the phone's camera, and iOS
+			     presents this page inside a Captive Network Assistant window that
+			     cannot open a camera sheet - pressing "Scan Key Card" here closed the
+			     window and dropped the phone back to the home access point. Safari on
+			     the same network can, and the board now serves /eqiva there instead of
+			     answering every other path with a 302 to this page. -->
+			<p class="text-sm text-base-content/70 mb-6 text-center">
+				To pair or forget a lock instead, open this in <span class="font-semibold">Safari</span>:<br />
+				<a class="link font-mono" href="/eqiva">{boardHost}/eqiva</a>
 			</p>
 			<form onsubmit={handleSubmit} class="space-y-4">
 				<!-- Tabs -->
@@ -495,11 +523,12 @@
 	</div>
 </div>
 
-<!-- The lock card sits outside the config form on purpose: pairing works over
-     the access point with no home network configured, and nothing here must be
-     swallowed by the form's submit. -->
-{#if !saved}
-	<div class="mt-4">
-		<EqivaPairing />
-	</div>
-{/if}
+<!-- Deliberately no lock pairing on this page. iOS presents a captive network
+     inside its Captive Network Assistant, and that window is not a browser: on
+     the bench (2026-12-02) pressing "Scan Key Card" here closed the assistant and
+     the phone went straight back to the home access point, so the photo never
+     reached the page. Doing the same thing in Safari, on the same access point,
+     worked first time. So the access point does Wi-Fi onboarding only; the lock
+     is paired from Safari, via the handoff above once the board has an address.
+     The endpoints are still registered in the captive route table, because the
+     same page served by the access point works in a real browser. -->

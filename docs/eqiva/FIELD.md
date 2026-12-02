@@ -95,19 +95,34 @@ printed line. `pair-eq3.sh` reads the clipboard itself.
 
 ## 2a. Pairing from the phone alone, no laptop
 
-The portal page carries a **Register a lock** card, and so does the web app at
-`/eqiva` when the board is on the home network. This is the one-handed version:
+Measured with an iPhone on 2026-12-02. The short version: **the portal page is for
+Wi-Fi. Pair the lock in Safari.**
 
-1. Bring the **board** to the lock - the board does the Bluetooth, roughly a
-   metre or two away. The phone just needs to be talking to the board.
-2. Join the board's access point (`HK_…`) and let the portal page open. No home
-   Wi-Fi needed; the phone has no internet meanwhile, which is fine.
-3. Hold the lock's button until it signals registration mode (step 3 below).
-4. Tap **Scan Key Card**. The phone's own camera sheet opens. Fill the frame with
-   the QR, shoot. The page decodes it on the phone and shows the address and
-   serial it is about to register.
-5. Tap **Register** and wait about ten seconds. The lock beeps; the card then
+1. Bring the **board** to the lock - the board does the Bluetooth, roughly a metre
+   or two away. The phone just needs to be talking to the board.
+2. Join the board's access point (`HK_…`). iOS opens the portal page in its own
+   **Captive Network Assistant** window. Leave that window where it is: it is not a
+   browser.
+3. Open **Safari** yourself and go to `http://192.168.4.1/eqiva` - or whatever
+   address the board answered on. The board serves that path while the access point
+   is up, and had to start: until 2026-12-02 every GET that was not explicitly
+   listed answered `302 -> /captive-portal`, so the pairing page was unreachable
+   from the access point whether typed or linked.
+4. Hold the lock's button until it signals registration mode (step 3 below).
+5. Tap **Scan Key Card**. The phone's own camera sheet opens. Fill the frame with
+   the QR, shoot. The page decodes it on the phone and shows the address and serial
+   it is about to register.
+6. Tap **Register** and wait about ten seconds. The lock beeps; the card then
    reports the user id the lock assigned.
+
+Why step 3 says Safari: pressing **Scan Key Card** inside the assistant window
+**closed that window and the phone rejoined the home access point immediately**, so
+the photo never reached the page. Doing exactly the same thing in Safari, on the
+same access point, worked first time. The mechanism is not established - the
+assistant cannot host the system camera sheet, and iOS leaves a network with no
+internet on its own initiative - but the rule is the same either way, and the
+portal page does not offer pairing at all now. It points at the Safari address
+instead.
 
 Notes from the way the code is written:
 
@@ -119,9 +134,15 @@ Notes from the way the code is written:
   second registration costs a slot in the lock, which is a limited resource.
 - Everything on the page is read from the board, so a reload during the camera
   handover loses nothing: the page picks up the registration in progress.
-- Not yet measured: Bluetooth while the access point is up (BENCH check 12).
-  Expect the session to be at least as slow as the 10.8 s measured over the home
-  network, and say so in `BENCH.md` if it is worse.
+- After Wi-Fi onboarding the board reboots, the access point disappears and the
+  phone goes back to the home network. The pairing address becomes
+  `http://<the-ip-the-portal-printed>/eqiva`. If the address does not answer, the
+  DHCP lease moved: read it from the router, or start the access point again
+  (Misc -> **Start AP**).
+- Not yet measured: a registration completed from the access point, and Bluetooth
+  while the access point is up (BENCH check 12). Expect the session to be at least
+  as slow as the 10.8 s measured over the home network, and say so in `BENCH.md`
+  if it is worse.
 
 ## 3. Put the lock in registration mode
 

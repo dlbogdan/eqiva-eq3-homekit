@@ -582,7 +582,6 @@ void WebServerManager::setupCaptivePortalRoutes() {
       // register a Key Card and actuate the lock without ever joining the home
       // network first. Deliberately the same handlers as the LAN route table: one
       // behaviour, one set of checks, no captive-portal-only variant to drift.
-      // Pairing from here is what the portal's "Register a lock" card drives.
       {"/eqiva/status", HTTP_GET, handleEqivaStatus, this},
       {"/eqiva/action", HTTP_POST, handleEqivaAction, this},
       {"/eqiva/pair", HTTP_POST, handleEqivaPair, this},
@@ -591,6 +590,16 @@ void WebServerManager::setupCaptivePortalRoutes() {
 
       // The captive portal page itself
       {"/captive-portal", HTTP_GET, handleRootOrHash, this},
+
+      // The lock page too, and it has to be listed: the catch-all below answers
+      // every other GET with a 302 to the portal, so without this line there is
+      // no way to reach the pairing page while the access point is up - not by
+      // typing http://<ap>/eqiva, not by a link. Measured on the bench
+      // (2026-12-02): pairing from the phone's own Safari worked, and that is the
+      // only container where the camera capture works at all, since iOS shows
+      // this page in a Captive Network Assistant window that cannot open a camera
+      // sheet. Same shell handler as the portal: the SPA routes the path itself.
+      {"/eqiva", HTTP_GET, handleRootOrHash, this},
 
       // Catch-all redirect to captive portal (must be last)
       {"/*", HTTP_GET, handleCaptivePortal, this}};
