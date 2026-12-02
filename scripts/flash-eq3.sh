@@ -31,8 +31,8 @@
 # Usage (from the repository root):
 #   ./scripts/flash-eq3.sh                 # build, verify image, flash app + web
 #   ./scripts/flash-eq3.sh --verify        # cold-verify the image, flash nothing
-#   ./scripts/flash-eq3.sh --web-only      # flash just the littlefs partition
-#   ./scripts/flash-eq3.sh --app-only      # flash just the app
+#   ./scripts/flash-eq3.sh --web-only      # write just the littlefs partition
+#   ./scripts/flash-eq3.sh --app-only      # write just the app; both still build
 #   ./scripts/flash-eq3.sh --target pros3  # other bench board
 #
 # It never touches the lock: it sends no BLE command and no actuation request.
@@ -188,17 +188,19 @@ fi
 
 # `build`, deliberately not `app`: only this target runs the webui step
 # (bun install && bun run build) and regenerates the littlefs image.
-if [ "$MODE" != web ]; then
-  echo "building $TARGET (log: $LOG_DIR/${TARGET}_build.log)"
-  "${IDF_CMD[@]}" -B "$BUILD" -D SDKCONFIG="$SDKCONFIG" build \
-    >"$LOG_DIR/${TARGET}_build.log" 2>&1 || {
-    grep -E 'error:|FAILED:' "$LOG_DIR/${TARGET}_build.log" | head -10
-    echo "build failed, nothing flashed" >&2
-    exit 1
-  }
-else
-  echo "using the existing $IMAGE (no build)"
-fi
+#
+# The build always runs, including for --web-only and --app-only: those choose
+# which partitions get written, not whether the artifacts are current. A
+# --web-only that skipped the build would write whatever spiffs.bin happens to be
+# on disk, and the freshness check would then refuse to flash at all, which is
+# correct but not what anyone meant. An up-to-date tree rebuilds in seconds.
+echo "building $TARGET (log: $LOG_DIR/${TARGET}_build.log)"
+"${IDF_CMD[@]}" -B "$BUILD" -D SDKCONFIG="$SDKCONFIG" build \
+  >"$LOG_DIR/${TARGET}_build.log" 2>&1 || {
+  grep -E 'error:|FAILED:' "$LOG_DIR/${TARGET}_build.log" | head -10
+  echo "build failed, nothing flashed" >&2
+  exit 1
+}
 
 verify_image || { echo "verification failed, nothing flashed" >&2; exit 1; }
 

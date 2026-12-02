@@ -267,8 +267,14 @@ faster while you watch).
 - Do not run the console capture in the middle of a pairing: opening the port
   resets the board, which is how a pending credential gets orphaned.
 - Do not re-flash while a session is in flight.
-- If something is half-done, clear it deliberately:
+- If something is half-done, clear it deliberately. From a phone, including one
+  joined to the board's own access point: **Misc -> Quick Actions -> Reset Lock**,
+  which names the lock address and user id in the confirmation before doing
+  anything. From a laptop on the same network, the same request:
 
   ```sh
   curl -s -X POST -H 'Content-Type: application/json' -d '{"confirm":true}' http://<board>/eqiva/forget
   ```
+
+  Either way it only forgets on the board. The lock keeps the user slot until a
+  user is deleted in the vendor app.

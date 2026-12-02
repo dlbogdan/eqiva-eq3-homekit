@@ -837,6 +837,95 @@ from the portal means BLE while the access point is up, on one shared S3 radio,
 with the AP pinned to channel 11 11b/g by the earlier boot fix. BENCH check 12
 and the access-point row of the connection-strategy table cover it.
 
+## Running with no NFC reader — 2026-12-02, and a safety gate that had to get narrower
+
+`nfcReaderType` gained `3 = none`, which is what the owner wants for the EQIVA
+build: no reader hardware, the lock operated from the Apple Home app only.
+`NFC_NONE` rather than `NONE` because `ReaderType` is an unscoped enum in the
+global namespace. The constructor returns before acquiring the SPI/I2C pins -
+claiming pins nothing will use removes them from the rest of the board - and
+before the `HK_INTERNAL_EVENT` subscription, whose only work is rebuilding the
+reader's ECP data and dropping the NFC auth cache. `begin()` logs one line and
+returns true: no reader is a configuration, not a fault, so no retry task and no
+`Error establishing PN532 connection` every five seconds, which is what the bench
+board has been printing all day. Misc saves reboot anyway, so `check_pin_reassignment`
+lets the NFC pin keys through when the reader is none - refusing a change to pins
+the board will never claim is refusing a change it will not use. The web UI hides
+the preset dropdown, the four pin fields, IRQ/VEN and the fast-polling toggle
+under it, and `HKInfo` says "Not configured" instead of "Disconnected".
+
+**The part that was actually broken.** Asking for "HomeKit only" showed that
+HomeKit could not actuate at all with `autoActuation` off. `LockManager::setTargetState`
+stamped every `HW_ACTION` publish with `source = INTERNAL`, so a Home app button
+press was indistinguishable from the boot notification and the momentary re-lock
+timer, and the gate added in the previous section had to refuse the three of them
+as a group. It now forwards the real source and the gate moved to what is unsafe:
+
+| target state from | `autoActuation` off | on |
+| --- | --- | --- |
+| Home app, NFC tag, MQTT, `/eqiva/action` | actuates | actuates |
+| boot notification, momentary re-lock timer | read only | actuates |
+
+`overrideState` still stamps `INTERNAL` on purpose: it reports state rather than
+asking for motion, and `HomeKitLock::LockMechanismService`'s constructor publishes
+an override at startup carrying `targetState=LOCKED` - the exact message that must
+never reach a motor. Lock-reported updates arrive over `LOCK_UPDATE_STATE`, which
+publishes no `HW_ACTION`, so a state we read cannot loop back into a command.
+Measured after flashing: the boot refusal is unchanged and now names the asker -
+
+```
+[4499][W][EqivaCtrl] the lock layer itself asked for locked; auto-actuation is off, so this is a read, not a command
+```
+
+The `None` path itself is compiled and flashed but not yet exercised: the stored
+config still says `NFC reader type: PN532 (SPI) (0)`, which is the proof the
+change is additive. BENCH check 13. A Home app press with auto-actuation off is
+check 14 and needs the board paired into Home.
+
+### "Reset Lock" in Quick Actions
+
+The owner wanted the board's forget endpoint as a button next to Reboot / Start AP
+/ Reset HomeKit / Reset WiFi. The endpoint already existed and is registered in
+both route tables, so this is UI: Misc -> Quick Actions -> **Reset Lock**, which
+calls `POST /eqiva/forget {"confirm":true}`.
+
+Two decisions in it worth keeping:
+
+- It reads `GET /eqiva/status` **first** and puts the answer in the confirmation -
+  `Forget 00:1A:22:18:44:E2, user 4?` - because the address is the only evidence
+  on screen that this is the right door, and if nothing is registered there is
+  nothing to confirm. One request on a deliberate click, no polling.
+- The confirmation says what the button does *not* do. **There is no lock-side
+  un-pair.** No message in the known EQIVA set deletes a user, so the board
+  erases its credential and the lock keeps the slot it handed out until a user is
+  removed in the vendor app, against a lock that has few slots. The pairing is
+  half-gone in a way that is invisible unless it is written down, which is also
+  why a note sits under the buttons distinguishing Reset Lock from Reset HomeKit.
+  Added to the protocol open questions.
+
+Verified: `bun run build` succeeds, `svelte-check` still reports 11 pre-existing
+errors in six upstream files and none in the touched ones, the regenerated image
+is cold-verified and written (`components-BScFqT36.js`, `Hash of data verified`).
+No browser is available to this agent, so the button has not been seen rendering;
+what is proven is that the bundle carrying it is on the board.
+
+### A wart in `flash-eq3.sh --web-only`, fixed
+
+`--web-only` skipped the build and wrote the `spiffs.bin` already on disk, which
+after a web-only change means writing the *previous* bundle - and the freshness
+check then correctly refused, so the mode could not do the one thing it is for.
+The build now always runs; the mode selects which partitions get written. An
+up-to-date tree rebuilds in seconds, and that run is what put the button on the
+board:
+
+```
+building tinys3 (log: /tmp/eqiva/tinys3_build.log)
+image verified offline:
+  index.html.gz -> components-BScFqT36.js ...
+flashing to /dev/cu.usbmodem2101: 0x620000 spiffs.bin
+Wrote 1835008 bytes (162858 compressed) at 0x00620000 in 9.1 seconds
+```
+
 ## Configuration as resolved for the bench target
 
 `sdkconfig.defaults` plus `sdkconfig.defaults.esp32s3` (both tracked) resolve to:

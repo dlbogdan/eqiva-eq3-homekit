@@ -68,6 +68,8 @@ export interface EqivaAck {
   queued?: boolean;
   message?: string;
   error?: string;
+  /** On /eqiva/forget: whether a credential is still stored afterwards. */
+  registered?: boolean;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -118,7 +120,11 @@ export function eqivaAction(action: 'status' | 'lock' | 'unlock'): Promise<Eqiva
   });
 }
 
-/** Deliberately requires a confirmation the UI has to earn: this erases credentials. */
+/**
+ * Erase the board's stored credential. Deliberately requires a confirmation the
+ * UI has to earn. This only forgets on the board's side: the lock is not sent a
+ * delete, it keeps the user slot, and no known EQIVA message removes a user.
+ */
 export function eqivaForget(): Promise<EqivaAck> {
   return request<EqivaAck>('/eqiva/forget', {
     method: 'POST',
