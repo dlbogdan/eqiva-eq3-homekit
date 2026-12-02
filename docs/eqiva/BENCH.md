@@ -2,6 +2,8 @@
 
 Nothing in this file is a measurement yet: every result cell is empty on
 purpose, and a cell is only filled with a number that came off the bench.
+For the run itself, at the door, see `FIELD.md` - this file is the plan and the
+results, that one is the procedure.
 
 ## Setup to record once
 

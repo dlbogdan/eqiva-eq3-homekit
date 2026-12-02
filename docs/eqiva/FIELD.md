@@ -1,0 +1,161 @@
+# At the door: milestone 1 in the field
+
+One-handed procedure. Everything is either pasted from the phone or a single
+keystroke. Run the commands from the repository root:
+
+```sh
+cd ~/Dev/GitHub/eqiva-eq3-homekit
+```
+
+## 0. Before leaving
+
+- Board flashed with the current `eqiva` build, and forget-verified clean:
+  `./scripts/status-eq3.sh` answers with `reg=false conf=false pend=false`.
+- Power: a USB power bank (no laptop cable needed), or the laptop's USB if you
+  also want the console log. The board joins the saved Wi-Fi on its own; it
+  does not need the phone nearby, only the laptop on the same network.
+- Optional console capture, only with the laptop cable attached. Start it
+  **before** the run, because opening the port resets the board once:
+
+  ```sh
+  ~/.espressif/python_env/idf5.5_py3.14_env/bin/python scripts/eqiva_console.py 600 --reset \
+    > /tmp/eqiva/tinys3_boot.log 2>&1 &
+  tail -F /tmp/eqiva/tinys3_boot.log
+  ```
+
+## 1. Find the board
+
+```sh
+./scripts/status-eq3.sh
+```
+
+Resolved from `EQ3_HOST`, then `~/.eq3host`, then the last `sta ip:` seen in the
+boot log, then one scan of the local /24. If you moved to another network and
+the scan misses it: `EQ3_HOST=10.9.30.x ./scripts/status-eq3.sh`.
+
+Expect `reg=false conf=false pend=false state=never`.
+
+## 2. Get the Key Card onto the laptop
+
+On the phone, in the eQ-3 app: open the lock → Key Card / share → **copy**. The
+payload is `M<12 hex>K<32 hex>NEQ<7>`, sometimes behind a QR code. Copy, do not
+retype. `pair-eq3.sh` reads the clipboard itself.
+
+## 3. Put the lock in registration mode
+
+Hold the lock's **open** button about 5 seconds, until it signals. The lock
+stays in this mode only briefly, so do this immediately before step 4.
+
+## 4. Pair
+
+```sh
+./scripts/pair-eq3.sh
+```
+
+What you see, in order:
+
+```
+parsed: address=A1B2C3D4E5F6  card key=…  serial=NEQ1234567
+board 10.9.30.144  registered=false  pending=false
+
+Put the lock in pairing mode: hold its open button about 5 s until it signals.
+Then press Enter to send the registration (Ctrl-C to abandon):
+```
+
+Press **Enter**. Then one summary line every 2 seconds until a verdict:
+
+```
+reg=true conf=false pend=true state=never addr=a1:b2:c3:d4:e5:f6 user=255 stage=none err=ok ...
+reg=true conf=true  pend=false state=never ... stage=done err=ok total=18340ms
+PASS credential confirmed: user=2  total=18340ms
+     check the eQ-3 app for a new user named ESP_HOMEKIT
+```
+
+Typical session: 10–40 s. The script gives up at 180 s
+(`EQ3_TIMEOUT=300` to change it).
+
+| What you see | What it means | Do |
+| --- | --- | --- |
+| `PASS credential confirmed` | the lock accepted the new user | go to step 5, and check the app shows `ESP_HOMEKIT` |
+| `FAIL ... stage=scan error=peer-not-found` | the board cannot see the lock | move the board within ~1 m, redo step 3, run again |
+| `FAIL ... stage=connect/session-init/...` | link came up, the request did not complete | move closer and retry **once**; nothing was stored, the slot was not burned |
+| `UNKNOWN ... kept pending ... run: act-eq3.sh s` | the request reached the lock and the outcome is unproven | **do not pair again**; run `./scripts/act-eq3.sh s` — a second pairing would take a second user slot |
+| `does not look like a Key Card payload` | the clipboard did not hold the full payload | copy again from the app; a bare 32-hex key is refused on purpose |
+
+## 5. Prove the credential, without moving the bolt
+
+```sh
+./scripts/act-eq3.sh s
+```
+
+Expect `PASS status read complete: lock reported locked|unlocked`. This is the
+first time the board authenticates with the credential the lock just accepted.
+
+## 6. Prove it survived a reboot
+
+Unplug and replug the board (or tap RESET). Then:
+
+```sh
+./scripts/status-eq3.sh
+```
+
+Expect `reg=true conf=true addr=<lock mac> user=<n>`. Then run
+`./scripts/act-eq3.sh s` again. Do not pair again - a second registration
+consumes another user slot on the lock.
+
+## 7. Motion test
+
+Stand where you can hear the bolt.
+
+```sh
+./scripts/act-eq3.sh u
+```
+
+Expect a motor sound, then `PASS lock reports unlocked`. Then:
+
+```sh
+./scripts/act-eq3.sh l
+```
+
+Expect `PASS lock reports locked`.
+
+Send `u` again while it is already unlocked: the board reads first, so there is
+**no motor sound** and it still reports unlocked. That is the reconcile rule
+passing, not a failure. If instead `UNKNOWN ... reported status is ...` appears,
+the command reached the lock but the lock reported something else - look at the
+bolt and note the line.
+
+## 8. HomeKit side
+
+The Home app lock state should follow the last verified read. The HomeKit
+service and HomeKey NFC path were already known working; what milestone 1 adds
+is that the state now comes from a real eQ-3 lock.
+
+## 9. Watch the polls
+
+```sh
+./scripts/status-eq3.sh -w
+```
+
+One line every 3 s until Ctrl-C. Polling runs at `pollIntervalSec` (default
+300 s; `POST /eqiva/settings {"pollIntervalSec":60}` to make the door move
+faster while you watch).
+
+## What is recorded, and where
+
+- `/tmp/eqiva/eq3_status.jsonl` - every snapshot; the timing and memory tables
+  in `BENCH.md` are built from this file.
+- `/tmp/eqiva/eq3_cli.log` - every command and its verdict.
+- `/tmp/eqiva/tinys3_boot.log` - the console, including the one-line-per-session
+  timing record from `EqivaBle`.
+
+## Mistakes worth avoiding
+
+- Do not run the console capture in the middle of a pairing: opening the port
+  resets the board, which is how a pending credential gets orphaned.
+- Do not re-flash while a session is in flight.
+- If something is half-done, clear it deliberately:
+
+  ```sh
+  curl -s -X POST -H 'Content-Type: application/json' -d '{"confirm":true}' http://<board>/eqiva/forget
+  ```
