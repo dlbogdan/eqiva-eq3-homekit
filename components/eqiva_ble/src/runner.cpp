@@ -194,6 +194,41 @@ std::string hexDump(const uint8_t *data, size_t len) {
   return out;
 }
 
+const char *messageName(uint8_t id) {
+  switch (id) {
+    case msg::kAnswerWithSecurity:
+      return "ANSWER_WITH_SECURITY";
+    case msg::kAnswerWithoutSecurity:
+      return "ANSWER_WITHOUT_SECURITY";
+    case msg::kCloseConnection:
+      return "CLOSE_CONNECTION";
+    case msg::kCommand:
+      return "COMMAND";
+    case msg::kConnectionInfo:
+      return "CONNECTION_INFO";
+    case msg::kConnectionRequest:
+      return "CONNECTION_REQUEST";
+    case msg::kFragmentAck:
+      return "FRAGMENT_ACK";
+    case msg::kMountOptionsSet:
+      return "MOUNT_OPTIONS_SET";
+    case msg::kPairingRequest:
+      return "PAIRING_REQUEST";
+    case msg::kStatusChangedNotification:
+      return "STATUS_CHANGED";
+    case msg::kStatusInfo:
+      return "STATUS_INFO";
+    case msg::kStatusRequest:
+      return "STATUS_REQUEST";
+    case msg::kUserInfo:
+      return "USER_INFO";
+    case msg::kUserNameSet:
+      return "USER_NAME_SET";
+    default:
+      return "UNKNOWN_MESSAGE";
+  }
+}
+
 bool isTerminal(LockStatus status) {
   return status == LockStatus::Unlocked || status == LockStatus::Locked || status == LockStatus::Opened;
 }
@@ -878,6 +913,8 @@ private:
     }
 
     const auto event = m_session->onMessage(framed.messageId, framed.data);
+    ESP_LOGI(TAG, "<- %s (0x%02x) %u byte(s)%s", messageName(framed.messageId), framed.messageId,
+             static_cast<unsigned>(framed.data.size()), msg::isSecure(framed.messageId) ? " secure" : "");
     if (event.kind == Session::Event::Kind::SecurityFailure) {
       ESP_LOGW(TAG, "security failure: %s", event.detail.c_str());
       result.error = event.detail.find("counter") != std::string::npos ? ErrorCode::SecurityReplay
@@ -912,6 +949,14 @@ private:
       if (!pumpInbound(timeoutMs - spent, result)) {
         return false;
       }
+      if (!linkUp()) {
+        // The lock ended the link. Waiting out the budget would report a timeout
+        // and hide the far more useful fact that the peer hung up mid-exchange.
+        ESP_LOGW(TAG, "lock closed the link while a message was expected (%" PRIu32 " ms of %" PRIu32 " left)",
+                 timeoutMs - spent, timeoutMs);
+        result.error = ErrorCode::LinkLost;
+        return false;
+      }
     }
   }
 
@@ -936,6 +981,13 @@ private:
     if (fragments.empty()) {
       result.error = ErrorCode::Protocol;
       return false;
+    }
+    if (!fragments.front().empty() && (fragments.front()[0] & eqiva::framing::kFirstFlag) != 0U &&
+        fragments.front().size() > 1) {
+      // Naming both directions is what makes one session legible in one screen of
+      // log: which message the lock answered, and which one it did not.
+      const uint8_t id = fragments.front()[1];
+      ESP_LOGI(TAG, "-> %s (0x%02x) in %u fragment(s)", messageName(id), id, static_cast<unsigned>(fragments.size()));
     }
     for (size_t index = 0; index < fragments.size(); ++index) {
       if (!writeFragment(fragments[index])) {

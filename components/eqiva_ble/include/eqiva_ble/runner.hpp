@@ -72,14 +72,16 @@ const char *actionName(Action action);
  * is not what a normal peripheral does: a GATT Write Request to the client
  * config descriptor of the notify characteristic is answered
  * ATT_INSUFFICIENT_AUTHEN, and the link is then dropped with HCI reason 0x0e
- * (connection rejected for security reasons). Whether the lock notifies without
- * that write, or only after some other step, decides how the central must
- * behave, so both variants have to be runnable against the same build.
+ * (connection rejected for security reasons). Measured on 2026-12-02 with the
+ * write skipped: the lock sends its replies as plain ATT Handle Notifications
+ * anyway - five of them in one registration, each a single 16-byte fragment -
+ * and the registration completed. So Skip is the default and Write remains
+ * selectable for other lock models.
  */
 enum class CccdMode : uint8_t {
-  /** Write 0x0001 to the CCCD; if refused, continue anyway. Default. */
+  /** Write 0x0001 to the CCCD; if refused, continue anyway. */
   Write,
-  /** Never touch the CCCD; see whether the lock notifies regardless. */
+  /** Never touch the CCCD. Default: measured to be what the lock accepts. */
   Skip,
 };
 
