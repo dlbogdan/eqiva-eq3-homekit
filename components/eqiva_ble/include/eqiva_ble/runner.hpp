@@ -24,12 +24,25 @@ struct Address {
  * seconds while the lock keeps its connection.
  */
 struct Budget {
-  uint16_t scanMs = 5000;
+  /**
+   * Measured on a real lock: after a session ends it stops advertising for
+   * several seconds, so a command issued right afterwards used to fail as
+   * scan/peer-not-found at exactly 5002 ms. The window is therefore longer than
+   * the observed gap; it only costs time when the lock is genuinely absent.
+   */
+  uint16_t scanMs = 10000;
   uint16_t connectMs = 8000;
   uint16_t discoverMs = 5000;
   uint16_t subscribeMs = 3000;
   uint16_t initMs = 6000;
+  /** Silence between two fragments of one message. */
   uint16_t fragmentAckMs = 2000;
+  /**
+   * Silence between two whole messages, during the exchange that precedes the
+   * action. Deliberately short: on this lock silence is normal (it volunteers no
+   * status while the motor runs), so callers treat one expiry as "ask again",
+   * never as a failure - see driveAction().
+   */
   uint16_t messageMs = 6000;
   /** How long to keep observing after a status request that only asks. */
   uint16_t statusMs = 12000;
