@@ -571,6 +571,9 @@ void WebServerManager::setupRoutes() {
  */
 static std::atomic<bool> captiveHandoffDone{false};
 
+// Defined with the captive handlers below; used by the page and status handlers.
+static void closeSetupApIfReachedOnLan(httpd_req_t *req);
+
 void WebServerManager::setupCaptivePortalRoutes() {
   ESP_LOGI(TAG, "Setting up captive portal routes...");
   captiveHandoffDone.store(false);
@@ -580,6 +583,7 @@ void WebServerManager::setupCaptivePortalRoutes() {
     httpd_method_t method;
     esp_err_t (*handler)(httpd_req_t *);
     void *ctx;
+    bool isWebSocket = false;
   };
 
   RouteConfig routes[] = {
@@ -617,6 +621,23 @@ void WebServerManager::setupCaptivePortalRoutes() {
       // sheet. Same shell handler as the portal: the SPA routes the path itself.
       {"/eqiva", HTTP_GET, handleRootOrHash, this},
 
+      // The log and status stream, so a laptop on the home network can watch an
+      // onboarding run while it is happening. Without this the one moment worth
+      // observing is the one moment that is blind: measured 2026-12-02, during a
+      // setup-access-point run the board answered plain HTTP on its LAN address
+      // (GET / -> 302 /captive-portal, /eqiva/status fine) while every WebSocket
+      // reconnect failed with close code 1002, because /ws was not on this table.
+      // Same exposure as the portal page itself, which already accepts Wi-Fi
+      // credentials from whoever is on that access point.
+      {"/ws", HTTP_GET, handleWebSocket, this, true},
+
+      // The handoff, served by the access point on purpose. This is the address the
+      // phone can certainly reach at that moment (the board does not forward between
+      // its interfaces, so the home-network address cannot be), and the visit is the
+      // signal that the person is ready to leave the access point: the handler tells
+      // the browser where the board really is and ends the access point's hold.
+      {"/join", HTTP_GET, handleHandoff, this},
+
       // Catch-all redirect to captive portal (must be last)
       {"/*", HTTP_GET, handleCaptivePortal, this}};
 
@@ -625,7 +646,7 @@ void WebServerManager::setupCaptivePortalRoutes() {
                        .method = r.method,
                        .handler = r.handler,
                        .user_ctx = r.ctx,
-                       .is_websocket = false,
+                       .is_websocket = r.isWebSocket,
                        .handle_ws_control_frames = false,
                        .supported_subprotocol = nullptr};
     esp_err_t err = httpd_register_uri_handler(m_server, &uri);
@@ -754,6 +775,10 @@ esp_err_t WebServerManager::handleStaticFiles(httpd_req_t *req) {
  */
 esp_err_t WebServerManager::handleRootOrHash(httpd_req_t *req) {
   WebServerManager* instance = getInstance(req);
+  // If this page load came in on the home-network address, the phone is already off
+  // the setup access point and that access point has no further use. No-op when no
+  // hold is running, which is the normal case on the LAN route table.
+  closeSetupApIfReachedOnLan(req);
   char sessionId[65] = {};
   size_t sessionIdLen = sizeof(sessionId);
   esp_err_t err = httpd_req_get_cookie_val(req, "sessionId", sessionId, &sessionIdLen);
@@ -1482,6 +1507,82 @@ static bool isConnectivityProbe(const char *uri) {
   return strcmp(uri, "/hotspot-detect.html") == 0 ||
          strcmp(uri, "/library/test/success.html") == 0 ||
          strcmp(uri, "/success_page.html") == 0;
+}
+
+/**
+ * @brief Did this request reach the board over its station interface?
+ *
+ * Yes when the `Host` header is the board's address on the home network: the board
+ * does not forward between its two interfaces (`CONFIG_LWIP_IP_FORWARD is not set`),
+ * so a client sitting on the setup access point cannot address that IP at all. A
+ * request carrying it therefore came from the home network, which is the proof that
+ * the person is off the access point and the access point can go.
+ */
+static void closeSetupApIfReachedOnLan(httpd_req_t *req) {
+  const std::string lan = WiFi.localIP().toString().c_str();
+  if (lan == "0.0.0.0") {
+    return;   // no station address, so nothing to match and nothing to close
+  }
+
+  char host[72] = {0};
+  const size_t len = httpd_req_get_hdr_value_len(req, "Host");
+  if (len == 0 || len >= sizeof(host)) {
+    return;
+  }
+  if (httpd_req_get_hdr_value_str(req, "Host", host, len + 1) != ESP_OK) {
+    return;
+  }
+
+  const std::string h(host);
+  if (h == lan || (h.size() > lan.size() && h.compare(0, lan.size(), lan) == 0 && h[lan.size()] == ':')) {
+    close_setup_ap_now("the phone reached the board on its home-network address");
+  }
+}
+
+esp_err_t WebServerManager::handleHandoff(httpd_req_t *req) {
+  const std::string lan = WiFi.localIP().toString().c_str();
+  httpd_resp_set_type(req, "text/html");
+
+  if (lan == "0.0.0.0") {
+    httpd_resp_sendstr(req,
+        "<!doctype html><meta charset=utf-8><title>No network yet</title>"
+        "<body style=\"font-family:-apple-system,sans-serif;margin:2rem auto;max-width:34rem\">"
+        "<h1>The board is not on your network yet</h1>"
+        "<p>It has no address on the home network, so there is nothing to hand you to. "
+        "Check the network name and password, then try again.</p></body>");
+    return ESP_OK;
+  }
+
+  const std::string target = "http://" + lan + "/eqiva";
+  std::string page =
+      "<!doctype html><html><head><meta charset=utf-8>"
+      "<meta name=viewport content=\"width=device-width, initial-scale=1\">"
+      "<title>Handing you to the board</title>"
+      "<style>body{font-family:-apple-system,sans-serif;margin:2rem auto;max-width:34rem;"
+      "padding:0 1rem;line-height:1.5}"
+      "a{display:inline-block;padding:.6rem 1.1rem;border-radius:.6rem;background:#0a84ff;"
+      "color:#fff;text-decoration:none;font-weight:600}"
+      "code{background:#f2f2f7;padding:.1rem .3rem;border-radius:.3rem}</style>"
+      "<script>setTimeout(function () { location.replace('" + target + "'); }, 6000);</script>"
+      "</head><body>"
+      "<h1>Handing you to the board</h1>"
+      "<p>The board&rsquo;s access point is closing, so your phone goes back to your own "
+      "network. That takes a couple of seconds; this page opens the board on its own as "
+      "soon as it can.</p>"
+      "<p><a href=\"" + target + "\">Open the board</a></p>"
+      "<p>If it does not load, wait a second and tap it again.</p>"
+      "<p style=\"opacity:.7\">The camera that reads the Key Card QR works in Safari, not "
+      "inside the window iOS opens for a network login.</p>"
+      "</body></html>";
+
+  const esp_err_t sent = httpd_resp_sendstr(req, page.c_str());
+
+  // After the answer, deliberately: the page above is what the person is reading while
+  // the access point goes away. close_setup_ap_now() only shortens a hold that is
+  // already running, so a /join pasted into Safari on a board with no pending hold
+  // changes nothing but the log.
+  close_setup_ap_now("the person asked to be handed to the board's address");
+  return sent;
 }
 
 esp_err_t WebServerManager::handleCaptivePortal(httpd_req_t *req) {

@@ -61,21 +61,13 @@
 	// svelte-ignore state_referenced_locally
 	let saveMessage = $state(saved ? 'Configuration saved successfully.' : '');
 
-	// Fallback for when the automatic handoff does not happen, and the only path
-	// that survives the access point closing underneath the phone: the board's
-	// address on the home network as something the Camera app can read.
+	// The board's address on the home network, as text. Not a QR: at this moment the
+	// phone is still on the setup access point, and the board does not forward between
+	// its access point interface and its station interface (CONFIG_LWIP_IP_FORWARD is
+	// not set), so a code pointing at that address scans to a page the phone cannot
+	// reach - measured on the bench (2026-12-02), "awkward and useless".
 	const boardUrl = $derived(
 		acquiredIP && acquiredIP !== '0.0.0.0' ? `http://${acquiredIP}/eqiva` : ''
-	);
-	const boardQr = $derived(
-		boardUrl
-			? (() => {
-					const qr = qrcode(0, 'M');
-					qr.addData(boardUrl);
-					qr.make();
-					return qr.createSvgTag({ cellSize: 4, margin: 4, scalable: true });
-				})()
-			: null
 	);
 
 	// Derived values for NFC/Ethernet presets
@@ -284,35 +276,28 @@
 				<div>
 					<span class="font-bold">The board is on your network at {acquiredIP}</span>
 					<div class="text-sm mt-1">
-						Its access point closes shortly. Register the lock on the board's own
-						page, in <span class="font-semibold">Safari</span>: that is the only
-						place the camera for the QR code works.
+						To register the lock, open the board in
+						<span class="font-semibold">Safari</span>: the camera that reads the
+						lock’s QR code does not work in this iOS window.
 					</div>
 				</div>
 				{#if acquiredIP && acquiredIP !== '0.0.0.0'}
-					<!-- Relative, and no target attribute, both deliberately. Relative
-					     because while the phone is still on the setup access point this is
-					     the only address it can reach: the board does not forward between
-					     its access point interface and its station interface
-					     (CONFIG_LWIP_IP_FORWARD is not set), so the LAN address in the line
-					     above is unreachable from here - that is the blank page seen on the
-					     bench (2026-12-02). No target because `target="_blank"` and
-					     `target="_system"` both keep the link inside iOS's portal window;
-					     a plain link is what leaves that window for Safari, once the board
-					     answers the connectivity probe as connected. -->
-					<a class="btn btn-primary" href={`/eqiva?joined=1&lan=${encodeURIComponent(acquiredIP)}`}>
-						Continue to the board
-					</a>
+					<!-- The link goes to the access point's own /join, not to the home-network
+					     address, and that is not a detail: while the phone is still on the
+					     setup access point the home-network address is unreachable, because the
+					     board does not forward between its two interfaces
+					     (CONFIG_LWIP_IP_FORWARD is not set) - linking there is the blank page
+					     seen on the bench (2026-12-02). /join is served by the access point, so
+					     it always loads; the visit is what tells the board the person is ready,
+					     it answers with the home-network address, and it closes the access point
+					     so the phone goes home and can actually reach that address. No target
+					     attribute: `target="_blank"` and `target="_system"` both keep a link
+					     inside iOS's window. -->
+					<a class="btn btn-primary" href="/join">Open the board in Safari</a>
 					<div class="text-sm">
-						If this window has already closed, scan this with the camera instead.
-						It works from your own network, without the access point.
+						Its access point closes as soon as you do, and the page then moves to
+						<span class="font-mono select-all">{boardUrl}</span>
 					</div>
-					{#if boardQr}
-						<div class="bg-white p-2 rounded-lg w-40 h-40 self-start [&>svg]:w-full [&>svg]:h-full">
-							{@html boardQr}
-						</div>
-						<div class="text-xs opacity-70 font-mono select-all">{boardUrl}</div>
-					{/if}
 				{:else}
 					<div class="text-sm">
 						No address was assigned, so there is nothing to open. Check the network
