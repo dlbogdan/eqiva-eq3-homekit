@@ -23,6 +23,46 @@ cd ~/Dev/GitHub/eqiva-eq3-homekit
   tail -F /tmp/eqiva/tinys3_boot.log
   ```
 
+## 0a. Will this board ever lock the door by itself?
+
+No, and it is now a switch rather than a property of the code. Check it any time:
+
+```sh
+curl -s http://10.9.30.144/eqiva/status | jq .autoActuation
+```
+
+`false` is the shipped default. At `false`, a target state coming from the lock
+layer - the boot notification, the momentary re-lock timer, the NFC
+`lockAlwaysLock` option - buys a **read** and nothing else, and the log says so:
+
+```
+[W][EqivaCtrl] Auto-actuation is OFF: a target state from the lock layer only refreshes what we report, the board does not move the bolt on its own
+[W][EqivaCtrl] Lock layer asked for locked; auto-actuation is off, so this is a read, not a command
+```
+
+Every bench line ends with `auto=off` so it is visible without asking.
+
+Why this exists: before the flag, the inherited lock layer published
+`targetState=LOCKED` at every boot, our reconcile obeyed it, and a board that had
+just been flashed, had its serial port opened, or hit a watchdog **locked an
+unlocked door about twenty seconds later**. Two real lockings on 2026-12-02 were
+that. See `docs/eqiva/BUILD_RECORD.md`.
+
+If the bolt still moves on its own with `autoActuation:false` and nobody has sent
+a command, it is the **lock's own** auto-lock, configured in the vendor app, not
+the board - and the board's log will show that as a read that found the bolt
+already where it wasn't before.
+
+For someone who does want board-driven re-locking, deliberately:
+
+```sh
+curl -s -X POST http://10.9.30.144/eqiva/settings -H 'Content-Type: application/json' \
+  -d '{"autoActuation":true}'
+```
+
+That is opt-in, persisted in NVS, logged as `ENABLED` at every boot, and it also
+enables HomeKit-originated target states once those are wired up.
+
 ## 1. Find the board
 
 ```sh

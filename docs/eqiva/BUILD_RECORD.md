@@ -640,6 +640,74 @@ called `workerStackFreeWords`, but ESP-IDF's `uxTaskGetStackHighWaterMark()`
 returns bytes, and the numbers were being recorded as bytes all along. It is now
 `workerStackFreeBytes`.
 
+## The board locked the door by itself — 2026-12-02, found, switched off, and owned
+
+Reported at the door: the bolt locked itself twice, about a minute after the
+owner had unlocked it by hand. It was the board. This is the archived evidence,
+one boot of the board, from `lastJob` snapshots:
+
+```
+11:14:06  jobs=1  trigger=reconcile  stage=close/ok  lock=unlocked  act=3
+11:14:22  jobs=2  trigger=reconcile  stage=close/ok  lock=locked    act=7603
+```
+
+`applyResult()` is what increments `jobsRun`, and a reconcile that decides to
+actuate calls it twice - once for its read, once for its command - so those two
+rows are **one job**: read the bolt (unlocked), decide it was not where it should
+be, run the motor for 7.6 s, report locked. Nothing else was in flight.
+
+The mechanism is inherited, not EQIVA-specific, and it was never reviewed:
+
+- `LockManager`'s constructor initialises current **and target** state to LOCKED.
+- `LockManager::begin()` publishes an `HW_ACTION` carrying that target state.
+- `EqivaController::begin()` subscribes to `HW_ACTION` and turns any such message
+  into a reconcile job.
+- Reconcile means: read, and if the read disagrees with the target, command.
+- `main.cpp` starts the controller before the lock manager, so the boot
+  notification is never missed.
+
+Consequence: **every board restart with the bolt unlocked ends with a lock
+command about twenty seconds later.** The board restarts on every flash, every
+time the serial console opens (the S3's USB-Serial-JTAG ties DTR to IO0), and on
+any watchdog. "About a minute after I unlocked it" is the Wi-Fi bring-up plus the
+scan and connect of the session, and that is why it looked like the lock's own
+behaviour rather than ours.
+
+Two further auto-lock paths live in the same layer: the momentary-unlock timer,
+whose callback calls `setTargetState(LOCKED, INTERNAL)` (off by default,
+`GPIO_ACTION_MOMENTARY_STATE = M_DISABLED`, but its timeout default is 5000 ms,
+so one web-UI setting turns it into a re-lock every five seconds), and an NFC tap
+under `lockAlwaysLock`.
+
+The fix is a named switch that ships off, rather than a patch that makes the
+behaviour less likely. `EqivaStore::Settings::autoActuation` defaults to 0, and
+the `HW_ACTION` subscriber now splits in two: a target-state broadcast from the
+lock layer always buys a fresh read of the truth, and it only becomes a command
+when an owner has turned the flag on. The refusal is logged
+(`Lock layer asked for locked; auto-actuation is off, so this is a read, not a
+command`), the policy is logged at every boot, and `/eqiva/status` reports it as
+`autoActuation` with the bench line ending `auto=off`.
+
+Honest limit of that gate: `LockManager` labels the source of every published
+action `INTERNAL`, so the origin cannot be recovered from the payload, and with
+the flag off a HomeKit-originated target state is refused too. Milestone 2 has to
+carry the real source through `setTargetState` so HomeKit can be allowed while
+the boot notification and the timer stay forbidden. Until then, an explicit
+`POST /eqiva/action` is the only path that commands the bolt, which for
+milestone 1 is exactly what is wanted.
+
+Two defects this exposed in the bench itself, both fixed in the same commit:
+
+- `act-eq3.sh` decided PASS or FAIL from whatever `lastJob` happened to be
+  current. The status read at 11:14 printed `PASS status read complete: lock
+  reported locked` about a job it had not asked for - the boot reconcile's
+  actuation. It now checks the job's trigger and says when a job in flight is not
+  its own.
+- Follow-up reads were scheduled even for a session that never reached the lock,
+  so an unreachable lock was retried every five seconds: two consecutive 17.6 s
+  sessions of pure scanning in the console log. A session that failed at radio,
+  scan or connect says nothing about the bolt and now schedules nothing.
+
 ## Configuration as resolved for the bench target
 
 `sdkconfig.defaults` plus `sdkconfig.defaults.esp32s3` (both tracked) resolve to:
