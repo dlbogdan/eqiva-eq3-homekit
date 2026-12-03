@@ -58,6 +58,11 @@
 	// load is the one that follows a successful save, which cannot change later.
 	// svelte-ignore state_referenced_locally
 	let saved = $state(acquiredIP !== '' && acquiredIP !== '0.0.0.0');
+	// A lock was already on the board when this save ran, so there is no pairing step
+	// to send anyone to: giving the board working credentials is the whole visit. The
+	// board says so in the save answer; the marker rides through the reload, which is
+	// what makes the card survive it.
+	let alreadyRegistered = $state(false);
 	// Whoever served this page. The access point's address while the board is in
 	// configuration mode, the board's own LAN address afterwards; hard-coding
 	// 192.168.4.1 would be a lie the moment the board has joined a network.
@@ -82,6 +87,14 @@
 		apHost
 			? `${apHost.startsWith('http') ? apHost : `http://${apHost}`}/eqiva`
 			: '/eqiva'
+	);
+
+	// Where the board lives once it is an ordinary station. Absolute, for the same
+	// reason as eqivaUrl. This is the address the person opens after the board restarts
+	// and the phone is back on the home network; it cannot be reached while the setup
+	// access point is up, because the board does not forward between its interfaces.
+	const boardHomeUrl = $derived(
+		acquiredIP && acquiredIP !== '0.0.0.0' ? `http://${acquiredIP}/` : ''
 	);
 
 	// Derived values for NFC/Ethernet presets
@@ -241,6 +254,7 @@
 			if (result.success) {
 				acquiredIP = result.data.ip_addr;
 				apHost = result.data.ap_url ?? '';
+				alreadyRegistered = result.data.onboarding_complete === true;
 				saveMessage = result.message;
 				saved = true;
 				// Reload this page, on the same origin, carrying the address along. Two
@@ -256,7 +270,13 @@
 				//    (WebServerManager.cpp, handleCaptivePortal), which turns the portal
 				//    window's Cancel into Done - and only then does a link leave the
 				//    window for Safari.
-				if (acquiredIP && acquiredIP !== '0.0.0.0') {
+				if (alreadyRegistered) {
+					// No reload here. This page is finished, the board is restarting within
+					// two seconds, and a navigation issued into that restart is how the
+					// card gets replaced by a browser error - the blank page seen on the
+					// bench (2026-12-03). Everything the card shows is already in this
+					// answer, so it is drawn from state and never asks the board again.
+				} else if (acquiredIP && acquiredIP !== '0.0.0.0') {
 					const next = `${window.location.pathname}?joined=1&ip=${encodeURIComponent(acquiredIP)}${apHost ? `&ap=${encodeURIComponent(apHost)}` : ''}`;
 					setTimeout(() => window.location.replace(next), 300);
 				}
@@ -286,6 +306,37 @@
 				{/if}
 			</div>
 		</div>
+		{#if alreadyRegistered}
+		<!-- A lock was already on the board, so there is nothing to register and the
+		     pairing page is skipped: this card is the end of the visit. The board is
+		     closing its access point and restarting, so nothing here is fetched again -
+		     the address came with the save answer. -->
+		<div class="alert alert-info mb-4">
+			<div class="flex flex-col gap-3">
+				<div>
+					<span class="font-bold">The board is on your network at {acquiredIP}</span>
+					<div class="text-sm mt-1">
+						A lock is already registered on it, so there is nothing left to set up.
+						The board is closing its access point and restarting now.
+					</div>
+				</div>
+				{#if boardHomeUrl}
+					<a class="btn btn-primary" href={boardHomeUrl}>Open the board</a>
+					<div class="text-sm">
+						Once the board has restarted, your phone is back on your own network and
+						that address serves the full dashboard, including HomeKit pairing. If
+						the button does not open, copy this address into Safari:
+						<span class="font-mono select-all">{boardHomeUrl}</span>
+					</div>
+				{:else}
+					<div class="text-sm">
+						No address was assigned. Check the network name and password, then try
+						again.
+					</div>
+				{/if}
+			</div>
+		</div>
+		{:else}
 		<div class="alert alert-info mb-4">
 			<div class="flex flex-col gap-3">
 				<div>
@@ -327,6 +378,7 @@
 				{/if}
 			</div>
 		</div>
+		{/if}
 		{:else}
 			<h2 class="card-title text-2xl justify-center mb-2">Configure Your Device</h2>
 			<p class="text-base-content/70 text-center mb-4">

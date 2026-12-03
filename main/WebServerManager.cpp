@@ -1804,9 +1804,25 @@ void WebServerManager::captivePortalSaveTask(void *pvParameters) {
     // through our DNS), but copying it and pasting it into Safari was useless.
     const std::string apUrl = std::string("http://") + WiFi.softAPIP().toString().c_str();
 
+    // Whether a lock is already on the board, and so whether anything is left to do
+    // here. A board that is already onboarded and has just been given working network
+    // credentials has no pairing step to visit: sending the person to the lock page
+    // would be a call to action for work that is finished.
+    bool lockRegistered = false;
+    if (params->instance->m_eqivaController) {
+      lockRegistered = params->instance->m_eqivaController->snapshot().registered;
+    }
+
     res.withObject("data", [&](JsonBuilder &data) {
       data.addString("ip_addr", ipAddr.c_str());
       data.addString("ap_url", apUrl.c_str());
+      data.addBool("registered", lockRegistered);
+      if (lockRegistered) {
+        // The page draws its ending card from this answer, before the board goes away:
+        // everything it shows - the address, the link - has to be in the answer it
+        // already holds.
+        data.addBool("onboarding_complete", true);
+      }
     });
 
     std::string response = res.toStringUnformatted();
@@ -1814,12 +1830,20 @@ void WebServerManager::captivePortalSaveTask(void *pvParameters) {
 
     httpd_req_async_handler_complete(params->req);
 
-    // And that is all this path does to the access point: it leaves it up. The phone
-    // is still working over it - the board does not forward between its two
-    // interfaces, so the access point's address is that browser's only working
-    // address - and the lock still has to be registered. Nothing here starts a clock.
-    // The access point ends when that registration completes over it, in
-    // finish_setup_ap_after_registration().
+    if (lockRegistered) {
+      // Ending the visit: the setup access point has nothing left to serve, and a
+      // restart is what turns the board back into an ordinary station with the full
+      // route table and HomeKit running. The teardown waits two seconds precisely so
+      // the answer above, and this page's reload of itself, reach the browser first.
+      ESP_LOGI(TAG, "Wi-Fi saved and a lock is already registered: closing the setup "
+                    "access point and restarting");
+      finish_setup_ap_after_registration();
+    }
+    // A board with no lock registered is the opposite case, and nothing here is done
+    // to the access point: the phone still has to reach the pairing page through it
+    // (the board does not forward between its interfaces, so the access point's
+    // address is that browser's only working address). That ending is the registration
+    // itself, in handleEqivaStatus. Nothing in either path is a clock.
 
     delete params;
   } else {

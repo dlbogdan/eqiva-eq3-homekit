@@ -109,6 +109,12 @@ hand-over, the pairing in Safari) are each measured. What the phone sees, in ord
    button, **Register the lock in Safari**. The access point stays up - nothing
    closes it on a timer, and nothing closes it because the board got onto your
    network.
+   - **Already have a lock on this board?** There is nothing to register, so the
+     portal does not send you to the lock page. The card says the board is on your
+     network, gives `http://<board-ip>/` as a link and as selectable text, and the
+     board closes its access point and restarts a couple of seconds later. That is
+     the end of the visit - skip steps 5-7. The card is drawn from the save answer
+     and asks the board for nothing, so it stays readable while the board is down.
 4. Tap it. iOS offers to open the link in Safari (measured 2026-12-02: it does so
    straight away, no copy-paste). Safari loads `http://192.168.4.1/eqiva` - the
    **access point's** address, deliberately: while the phone is on that access point
