@@ -602,8 +602,6 @@ static std::atomic<bool> onboardingEndAnnounced{false};
 // the access point", and it is cleared when the registration ends.
 static std::atomic<bool> wasUnpairedOverSetupAp{false};
 
-// Defined with the captive handlers below; used by the page and status handlers.
-static void closeSetupApIfReachedOnLan(httpd_req_t *req);
 
 void WebServerManager::setupCaptivePortalRoutes() {
   ESP_LOGI(TAG, "Setting up captive portal routes...");
@@ -666,14 +664,6 @@ void WebServerManager::setupCaptivePortalRoutes() {
       // credentials from whoever is on that access point.
       {"/ws", HTTP_GET, handleWebSocket, this, true},
 
-      // The handoff, served by the access point on purpose. This is the address the
-      // phone can certainly reach at that moment (the board does not forward between
-      // its interfaces, so the home-network address cannot be), and the visit is the
-      // signal that the person is ready to leave the access point: the handler tells
-      // the browser where the board really is and ends the access point's hold.
-      {"/join/starting", HTTP_GET, handleHandoffStarting, this},
-      {"/join/ready", HTTP_GET, handleHandoffReady, this},
-      {"/join", HTTP_GET, handleHandoff, this},
 
       // Catch-all redirect to captive portal (must be last)
       {"/*", HTTP_GET, handleCaptivePortal, this}};
@@ -812,10 +802,6 @@ esp_err_t WebServerManager::handleStaticFiles(httpd_req_t *req) {
  */
 esp_err_t WebServerManager::handleRootOrHash(httpd_req_t *req) {
   WebServerManager* instance = getInstance(req);
-  // If this page load came in on the home-network address, the phone is already off
-  // the setup access point and that access point has no further use. No-op when no
-  // hold is running, which is the normal case on the LAN route table.
-  closeSetupApIfReachedOnLan(req);
   char sessionId[65] = {};
   size_t sessionIdLen = sizeof(sessionId);
   esp_err_t err = httpd_req_get_cookie_val(req, "sessionId", sessionId, &sessionIdLen);
@@ -1547,48 +1533,14 @@ static bool isConnectivityProbe(const char *uri) {
 }
 
 /**
- * @brief Did this request reach the board over its station interface?
- *
- * Yes when the `Host` header is the board's address on the home network: the board
- * does not forward between its two interfaces (`CONFIG_LWIP_IP_FORWARD is not set`),
- * so a client sitting on the setup access point cannot address that IP at all. A
- * request carrying it therefore came from the home network, which is the proof that
- * the person is off the access point and the access point can go.
- */
-static void closeSetupApIfReachedOnLan(httpd_req_t *req) {
-  const std::string lan = WiFi.localIP().toString().c_str();
-  if (lan == "0.0.0.0") {
-    return;   // no station address, so nothing to match and nothing to close
-  }
-
-  char host[72] = {0};
-  const size_t len = httpd_req_get_hdr_value_len(req, "Host");
-  if (len == 0 || len >= sizeof(host)) {
-    return;
-  }
-  if (httpd_req_get_hdr_value_str(req, "Host", host, len + 1) != ESP_OK) {
-    return;
-  }
-
-  const std::string h(host);
-  if (h == lan || (h.size() > lan.size() && h.compare(0, lan.size(), lan) == 0 && h[lan.size()] == ':')) {
-    // This is the arrival the handoff is waiting for, and it is proof rather than
-    // inference: the board does not forward between its interfaces, so a request
-    // carrying the home-network address can only have come from the home network.
-    handoff_arrived();
-    close_setup_ap_now("the phone reached the board on its home-network address");
-  }
-}
-
-/**
  * @brief Did this request reach the board over its setup access point interface?
  *
- * Yes when the `Host` header is the access point's own address (`192.168.4.1`). That
- * is the mirror of closeSetupApIfReachedOnLan(): the board does not forward between
- * its two interfaces, so each address is only reachable from the side that owns it,
- * and the header says which side the person is on. It is what lets the end-of-
- * onboarding landing page appear only for someone finishing a setup, and never for
- * someone managing an already-onboarded board from the home network.
+ * Yes when the `Host` header is the access point's own address (`192.168.4.1`). The
+ * board does not forward between its two interfaces, so each address is only
+ * reachable from the side that owns it, and the header says which side the person is
+ * on. It is what lets the end-of-onboarding landing page appear only for someone
+ * finishing a setup, and never for someone managing an already-onboarded board from
+ * the home network.
  */
 static bool requestCameOverSetupAp(httpd_req_t *req) {
   const std::string ap = WiFi.softAPIP().toString().c_str();
@@ -1609,133 +1561,6 @@ static bool requestCameOverSetupAp(httpd_req_t *req) {
   return h == ap || (h.size() > ap.size() && h.compare(0, ap.size(), ap) == 0 && h[ap.size()] == ':');
 }
 
-esp_err_t WebServerManager::handleHandoff(httpd_req_t *req) {
-  const std::string lan = WiFi.localIP().toString().c_str();
-  httpd_resp_set_type(req, "text/html");
-
-  if (lan == "0.0.0.0") {
-    httpd_resp_sendstr(req,
-        "<!doctype html><meta charset=utf-8><title>No network yet</title>"
-        "<body style=\"font-family:-apple-system,sans-serif;margin:2rem auto;max-width:34rem\">"
-        "<h1>The board is not on your network yet</h1>"
-        "<p>It has no address on the home network, so there is nothing to hand you to. "
-        "Check the network name and password, then try again.</p></body>");
-    return ESP_OK;
-  }
-
-  const std::string target = "http://" + lan + "/eqiva";
-
-  // How long the page waits before it moves on its own. Not decoration: the phone has
-  // to leave the access point, associate with the home network and get an address
-  // there before the address below answers at all. Jumping straight away is the blank
-  // "waiting to respond" page seen on the bench (2026-12-02).
-  constexpr int kHandoffCountdownSec = 6;
-
-  // Placeholders substituted by hand rather than fmt::format, because this is CSS and
-  // JavaScript and full of braces. The countdown is visible, and when it runs out the
-  // number is replaced by a button BEFORE the automatic jump: if the board does not
-  // answer in time (the phone is still roaming), Safari shows its own error page and
-  // going Back restores this one - with something to press, instead of a page whose
-  // only action had already been spent.
-  static const char *const PAGE = R"HTML(<!doctype html><html><head><meta charset=utf-8>
-<meta name=viewport content="width=device-width, initial-scale=1">
-<title>Handing you to the board</title>
-<style>
-body{font-family:-apple-system,sans-serif;margin:2rem auto;max-width:34rem;padding:0 1rem;
-line-height:1.5}
-h1{font-size:1.4rem}
-#count{font-size:3rem;font-weight:700;font-variant-numeric:tabular-nums;line-height:1.1}
-#countlab{opacity:.65;margin-bottom:1rem}
-a{display:inline-block;padding:.6rem 1.1rem;border-radius:.6rem;background:#0a84ff;color:#fff;
-text-decoration:none;font-weight:600}
-code{background:#f2f2f7;padding:.1rem .3rem;border-radius:.3rem;word-break:break-all}
-.dim{opacity:.7;font-size:.9rem}
-</style>
-</head><body>
-<h1>Handing you to the board</h1>
-<p>The board&rsquo;s access point is closing, so your phone goes back to your own network.
-That takes a few seconds; this page opens the board as soon as it can.</p>
-<div id=count>@@SECS@@</div>
-<div id=countlab>seconds, then this page opens the board on its own</div>
-<p><a id=go href="@@TARGET@@">Open the board now</a></p>
-<p class=dim>Or copy this address into Safari: <code>@@TARGET@@</code></p>
-<p class=dim>The camera that reads the Key Card QR works in Safari, not inside the window
-iOS opens for a network login.</p>
-<script>
-(function () {
-  var target = "@@TARGET@@";
-  var left = @@SECS@@;
-  var num = document.getElementById('count');
-  var lab = document.getElementById('countlab');
-  var go = document.getElementById('go');
-  go.style.display = 'none';
-  // Note for the log that this page is rendered and its script runs. The access point
-  // was already taken down by then, by the press or by the request for this page.
-  try { fetch('/join/ready', {cache:'no-store'}); } catch (e) {}
-  function letThrough() {
-    num.textContent = '0';
-    lab.textContent = 'The board is not answering yet - open it yourself:';
-    go.style.display = 'inline-block';
-    location.replace(target);
-  }
-  var tick = setInterval(function () {
-    left -= 1;
-    if (left <= 0) {
-      clearInterval(tick);
-      letThrough();
-      return;
-    }
-    num.textContent = String(left);
-  }, 1000);
-})();
-</script>
-</body></html>)HTML";
-
-  std::string page(PAGE);
-  const auto substitute = [](std::string &s, const char *token, const std::string &value) {
-    const std::string::size_type tokenLen = std::string(token).size();
-    for (std::string::size_type pos = 0; (pos = s.find(token, pos)) != std::string::npos;
-         pos += value.size()) {
-      s.replace(pos, tokenLen, value);
-    }
-  };
-  substitute(page, "@@SECS@@", std::to_string(kHandoffCountdownSec));
-  substitute(page, "@@TARGET@@", target);
-
-  // The answer is out. Nothing is closed here when the portal's button already
-  // reported the press (the normal case); this is the fallback arming, for the case
-  // where that fetch was lost with the webview.
-  const esp_err_t sent = httpd_resp_sendstr(req, page.c_str());
-  if (close_setup_ap_now("the handoff page was requested")) {
-    handoff_expected();
-  }
-  return sent;
-}
-
-esp_err_t WebServerManager::handleHandoffReady(httpd_req_t *req) {
-  // Diagnostic only: reaching here proves the counter page is rendered and its script
-  // is running. The closing and the waiting are armed earlier, by the portal's button
-  // (handleHandoffStarting) or by this page's own request for /join.
-  ESP_LOGI("Main", "Handoff page is on screen in the browser");
-  return httpd_resp_sendstr(req, "{\"success\":true}");
-}
-
-esp_err_t WebServerManager::handleHandoffStarting(httpd_req_t *req) {
-  // Reported by the portal's own button, at the moment it is pressed. This is as close
-  // to "the person tapped" as the board ever gets, and it is the earliest moment the
-  // phone can be told to move: closing the access point here is what pushes the phone
-  // onto the home network while iOS is opening Safari, and the countdown page then
-  // lands on an address that answers.
-  //
-  // A fetch issued at the same instant iOS switches apps can be lost with the webview,
-  // so /join arms the same thing if this never arrives. If neither arrives, nothing was
-  // closed and the access point keeps working - the safe failure.
-  const esp_err_t sent = httpd_resp_sendstr(req, "{\"success\":true}");
-  if (close_setup_ap_now("the person pressed the handoff button")) {
-    handoff_expected();
-  }
-  return sent;
-}
 
 esp_err_t WebServerManager::handleCaptivePortal(httpd_req_t *req) {
   // The access point is still up and the person's phone is still on it, but the
@@ -1989,22 +1814,12 @@ void WebServerManager::captivePortalSaveTask(void *pvParameters) {
 
     httpd_req_async_handler_complete(params->req);
 
-    // The answer is out, so the access point has done its job as a way in - and
-    // for as long as it keeps beaconing the phone stays on it instead of going back
-    // to the network the board has just joined, which is what makes the handoff look
-    // broken. Start closing it, but hold for as long as the person might still be
-    // registering the lock: the board does not forward between its two interfaces
-    // (CONFIG_LWIP_IP_FORWARD is not set), so that browser's only working address is
-    // the access point's, and cutting it mid-pairing is a failed pairing. The grace
-    // period and the "did the station connection hold" re-check live inside
-    // dismiss_setup_ap(); the hold ends early in close_setup_ap_now(), which the lock
-    // status endpoint calls once the lock is registered. This path calls it as well
-    // as the Wi-Fi callback because a join that this path started is not something
-    // the callback can be relied upon to have noticed - measured on the bench
-    // (2026-12-02) after a portal save: the board was on Skynet-Machines at
-    // `wifi_rssi:-59` in its own metrics while the setup access point was still up
-    // and the phone had not moved over.
-    dismiss_setup_ap(SETUP_AP_HOLD_UNTIL_PAIRED_MS);
+    // And that is all this path does to the access point: it leaves it up. The phone
+    // is still working over it - the board does not forward between its two
+    // interfaces, so the access point's address is that browser's only working
+    // address - and the lock still has to be registered. Nothing here starts a clock.
+    // The access point ends when that registration completes over it, in
+    // finish_setup_ap_after_registration().
 
     delete params;
   } else {
@@ -3183,33 +2998,25 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
   // access point. Everything about the end of onboarding depends on the answer.
   const bool viaSetupAp = requestCameOverSetupAp(req);
 
-  // Someone is working with the pairing page right now. Push the access point's
-  // shutdown back so the network they are working over cannot expire in the middle of
-  // scanning a Key Card or putting the lock into registration mode.
-  extend_setup_ap_hold(SETUP_AP_ACTIVITY_HOLD_MS);
-
   // Onboarding is over the moment the credential is on the board, and while the person
   // is on the setup access point that is also the moment the access point has served
   // its purpose: end it, and restart the board so it comes back as an ordinary station
-  // with HomeKit running and the normal route table.
+  // with HomeKit running and the normal route table. This is the only thing that ever
+  // closes that access point - there is no clock behind it.
   //
   // `wasUnpairedOverSetupAp` is what makes this mean "the registration happened here",
   // rather than "this board happens to be registered". Without it, someone who joins
   // the access point for recovery on an already-onboarded board - network changed,
   // DHCP moved, whatever - would open the lock page and be met with an access point
-  // closing and a board restarting under them, which is not their session at all.
+  // closing and a board restarting under them, which is not their session at all. That
+  // is not a hypothetical: the bench board is registered, and before this guard existed
+  // any status poll there would have torn the network down.
   if (viaSetupAp && !snap.registered) {
     wasUnpairedOverSetupAp.store(true);
   }
   const bool onboardingEndsHere = snap.registered && viaSetupAp && wasUnpairedOverSetupAp.exchange(false);
-  if (onboardingEndsHere) {
-    if (!onboardingEndAnnounced.exchange(true)) {
-      finish_setup_ap_after_registration();
-    }
-  } else if (snap.registered) {
-    // A LAN visit that finds a registered lock while an access point is still up and
-    // waiting: end the wait. Does nothing when nothing is scheduled.
-    close_setup_ap_now("the lock is registered");
+  if (onboardingEndsHere && !onboardingEndAnnounced.exchange(true)) {
+    finish_setup_ap_after_registration();
   }
 
   JsonBuilder response = JsonBuilder::object();
@@ -3337,10 +3144,11 @@ esp_err_t WebServerManager::handleEqivaPair(httpd_req_t *req) {
   if (!instance->m_eqivaController) {
     return sendJsonError(req, "EQIVA controller is not running", "503 Service Unavailable");
   }
-  // A registration attempt is the clearest possible sign that someone is mid-
-  // onboarding; whatever it costs afterwards, pulling the access point out from under
-  // it would orphan a lock left half-registered.
-  extend_setup_ap_hold(SETUP_AP_ACTIVITY_HOLD_MS);
+  // A registration attempt over the access point is what marks this as an onboarding
+  // session: the status endpoint ends the access point, and restarts the board, when a
+  // registered lock shows up in a session that started unpaired or that asked for a
+  // pairing here. Nothing here starts a clock, and nothing here can pull the network
+  // out from under the attempt in progress.
   if (requestCameOverSetupAp(req)) {
     wasUnpairedOverSetupAp.store(true);
   }

@@ -29,7 +29,7 @@
 
 	let timer: ReturnType<typeof setInterval> | undefined;
 	let deadline = 0;
-	let fileInput: HTMLInputElement | undefined;
+	let fileInput = $state<HTMLInputElement | undefined>();
 
 	function note(text: string, isError = false) {
 		message = text;

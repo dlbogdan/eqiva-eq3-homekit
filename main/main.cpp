@@ -65,28 +65,22 @@ static void dhcp_set_captiveportal_url(void) {
 }
 
 /**
- * How long the setup access point stays up after the station associates.
+ * Is the setup access point's teardown already running? Guards against two teardowns
+ * racing each other; cleared by the teardown itself and by a fresh bring-up.
  *
- * It has to cover a person, not a browser. Once the portal has saved the
- * credentials, the phone is asked to leave the portal window for Safari (iOS does
- * that itself once the board answers its connectivity probe as connected), and that
- * is a tap someone has to find and make. Twelve seconds was measured to be too
- * short for it: the access point vanished before the tap, the phone went back to
- * the home network on its own, and the portal page - the only thing that knew the
- * board's new address - was gone with it.
+ * There is no timer here, and deliberately so. The access point has one ending
+ * condition - the lock was registered over it - and no clock of any kind is allowed
+ * to close it. Four were tried and all four failed a real run: a 12 s grace to let the
+ * handoff page load, then 45 s when that proved too short, then a 300 s cap on an
+ * abandoned setup, then an activity extension. The 45 s one is what closed the access
+ * point under a pairing page in progress, twice, on 2026-12-03.
  */
-static constexpr int SETUP_AP_GRACE_MS = 45000;
-static std::atomic<bool> apShutdownScheduled{false};
-
-/** Set by close_setup_ap_now() to stop the hold short of its full length. */
-static std::atomic<bool> apOffRequested{false};
+static std::atomic<bool> apTeardownRunning{false};
 
 static void start_captive_portal(void)
 {
-    // The access point is back, so the shutdown that a previous association
-    // scheduled must be allowed to run again on the next one.
-    apShutdownScheduled.store(false);
-    apOffRequested.store(false);
+    // The access point is back, so a later teardown can be scheduled again.
+    apTeardownRunning.store(false);
     dhcp_set_captiveportal_url();
 
     dns_server_config_t dns_config = DNS_SERVER_CONFIG_SINGLE("*", "WIFI_AP_DEF");
@@ -227,18 +221,7 @@ static void ap_state_watchdog(void *)
   vTaskDelete(nullptr);
 }
 
-/**
- * @brief Is a handoff waiting for the phone to arrive at the home-network address?
- *
- * Set when the handoff page is sent, cleared by the first request that reaches the
- * board over its station interface (WebServerManager.cpp, closeSetupApIfReachedOnLan).
- * ap_off_task watches it after closing the access point and re-raises that access
- * point if it is still set after HANDOFF_ARRIVAL_WAIT_MS.
- */
-static std::atomic<bool> handoffAwaited{false};
-
-// Guards against two access-point bring-ups running at once. Declared here because
-// ap_off_task clears it before re-raising the access point after a lost handoff.
+// Guards against two access-point bring-ups running at once.
 static std::atomic<bool> apStartInProgress{false};
 
 // Neither `MqttManager::begin()` nor `WebServerManager::begin()` is idempotent - the
@@ -247,111 +230,69 @@ static std::atomic<bool> apStartInProgress{false};
 static std::atomic<bool> mqttUp{false};
 static std::atomic<bool> webServerUp{false};
 
-// When the access point goes away, in milliseconds since boot. ap_off_task watches this
-// instead of a fixed countdown so that activity on the lock endpoints can push it back
-// (extend_setup_ap_hold): a person mid-pairing must not have the network they are
-// working over pulled out from under them at an arbitrary wall-clock moment.
-static std::atomic<int64_t> apHoldDeadlineMs{0};
-
-// Set when the shutdown was asked for by a completed registration: after the access
-// point is down and the route table re-picked, the board restarts. That is the end of
-// onboarding, and a restart is the only way to be sure nothing is left in the half
-// state between captive and normal service.
-static std::atomic<bool> apRebootAfterClose{false};
-
-void extend_setup_ap_hold(int ms)
-{
-  if (!apShutdownScheduled.load()) {
-    return;   // no hold running; nothing to extend
-  }
-  const int64_t want = esp_timer_get_time() / 1000 + ms;
-  int64_t current = apHoldDeadlineMs.load();
-  while (current < want && !apHoldDeadlineMs.compare_exchange_weak(current, want)) {
-    // `current` is refreshed by the failed exchange; loop until we win or we are
-    // already past the requested deadline.
-  }
-}
-
-void handoff_expected()
-{
-  if (handoffAwaited.exchange(true)) {
-    return;   // already waiting; the first report wins and its log stands
-  }
-  ESP_LOGI("Main", "Handoff started: waiting up to %d s for the browser to reach %s",
-           HANDOFF_ARRIVAL_WAIT_MS / 1000, WiFi.localIP().toString().c_str());
-}
-
-void handoff_arrived()
-{
-  if (handoffAwaited.exchange(false)) {
-    ESP_LOGI("Main", "Handoff confirmed: a request reached the board at %s",
-             WiFi.localIP().toString().c_str());
-  }
-}
-
-// Defined below with the access-point bring-up; ap_off_task uses it to recover a
-// handoff nobody arrived on.
+// Defined below with the access-point bring-up; the Wi-Fi callback starts it.
 static void start_setup_ap(void *);
 
 /**
- * @brief Waits out the hold, then closes the setup access point.
+ * @brief How long the teardown waits before taking the access point down.
  *
- * Waits in one-second ticks rather than one long sleep so that
- * close_setup_ap_now() can end the hold as soon as the lock is registered. Task
- * parameter: a heap `int` with the hold length in milliseconds, taken by value
- * here so each scheduled shutdown carries its own.
+ * Not a grace period and not a hold: it is the time the web server needs to finish
+ * sending the answer that asked for this teardown in the first place. That answer is
+ * what draws the browser's landing page, so pulling the network out while it is still
+ * in flight loses the page - the failure measured on the bench (2026-12-03).
  */
+static constexpr int AP_TEARDOWN_FLUSH_MS = 2000;
+
+static void ap_off_task(void *);
+
 /**
- * @brief End the setup access point and restart the board, because onboarding is over.
+ * @brief Close the setup access point and restart the board: onboarding is over.
  *
- * Called when a status report shows the credential on the board while the person is
- * working over the setup access point. The restart is what makes the hand-over to the
- * home network clean: the board comes back as an ordinary station - access point off,
- * full route table, HomeKit running - instead of a half-state with the web server
- * still serving the captive route table. The credential is already in NVS before the
- * pairing answer is sent, so restarting cannot lose it.
+ * The access point's one ending condition, and there is no clock in it - deliberately.
+ * Four were tried (a 12 s association grace, then 45 s, then a 300 s cap on an
+ * abandoned setup, then an activity extension) and each one closed an open setup
+ * network underneath a person who was still working. The 45 s grace is what killed a
+ * pairing page in progress twice on 2026-12-03.
  *
- * The web server must have sent its answer first: ap_off_task waits two seconds after
- * the access point goes down precisely because the request that asked for this may
- * still be in flight, and the browser needs that answer to draw its landing page.
+ * Called from the lock status endpoint when a status report shows a credential on the
+ * board and this session reached that endpoint over the access point - which is what
+ * makes it mean "this person finished" rather than "this board happens to be
+ * registered" (WebServerManager.cpp).
+ *
+ * The restart is what makes the hand-over clean: the board comes back as an ordinary
+ * station - access point off, full route table, HomeKit running - instead of in the
+ * half state of a web server still serving the captive route table. The credential is
+ * in NVS before the pairing answer is sent, so restarting cannot lose it.
  */
 void finish_setup_ap_after_registration()
 {
-  apRebootAfterClose.store(true);
-  if (!apShutdownScheduled.load()) {
-    // Nothing was waiting. Arm a zero-length hold so the same teardown path runs - it
-    // is the one that stops the DNS server, drops the access point and re-picks the
-    // route table.
-    dismiss_setup_ap(0);
+  wifi_mode_t mode = WIFI_MODE_NULL;
+  if (esp_wifi_get_mode(&mode) != ESP_OK || (mode != WIFI_MODE_AP && mode != WIFI_MODE_APSTA)) {
+    return;   // no setup access point up, so nothing to end
   }
-  apOffRequested.store(true);
+  if (apTeardownRunning.exchange(true)) {
+    return;   // already tearing down; the status endpoint is polled, so this is normal
+  }
   ESP_LOGI("Main", "Lock registered: closing the setup access point and restarting");
+  // 8 KB: this task stops the DNS server, drops the soft-AP and restarts the board,
+  // which is the kind of work that overflowed the 4 KB `hs_cmd` stack on 2026-12-02.
+  if (xTaskCreate(ap_off_task, "ap_off", 8192, nullptr, 2, nullptr) != pdPASS) {
+    apTeardownRunning.store(false);
+    ESP_LOGE("Main", "Could not schedule the setup access point teardown");
+  }
 }
 
-static void ap_off_task(void *arg)
+/**
+ * @brief Tear the setup access point down, then restart the board.
+ *
+ * One pass, started only by finish_setup_ap_after_registration(). Nothing in here
+ * decides whether the access point should still be up: that question was answered when
+ * a registration completed over it.
+ */
+static void ap_off_task(void *)
 {
-  const int holdMs = *static_cast<int *>(arg);
-  delete static_cast<int *>(arg);
+  vTaskDelay(pdMS_TO_TICKS(AP_TEARDOWN_FLUSH_MS));
 
-  // The deadline, not a countdown, so activity can push it back: while a person is
-  // working with the pairing page - scanning a Key Card, putting the lock into
-  // registration mode - the access point must not disappear under them. Each request
-  // to the lock endpoints extends it (extend_setup_ap_hold).
-  const int64_t startMs = esp_timer_get_time() / 1000;
-  apHoldDeadlineMs.store(startMs + holdMs);
-
-  while (!apOffRequested.load() && esp_timer_get_time() / 1000 < apHoldDeadlineMs.load()) {
-    vTaskDelay(pdMS_TO_TICKS(500));
-  }
-
-  if (WiFi.status() != WL_CONNECTED) {
-    // The station dropped. The access point is the only way back in, so keep it
-    // and allow a later successful connection to schedule this again.
-    apShutdownScheduled.store(false);
-    ESP_LOGI("Main", "Setup access point kept: the station connection did not hold");
-    vTaskDelete(nullptr);
-    return;
-  }
   if (dns_server != NULL) {
     stop_dns_server(dns_server);
     dns_server = NULL;
@@ -361,113 +302,11 @@ static void ap_off_task(void *arg)
   WiFi.mode(WIFI_STA);
   ESP_LOGI("Main", "Setup access point is off; the board is reachable at %s",
            WiFi.localIP().toString().c_str());
-  // The web server picked its route table for access-point mode when it started, and
-  // that table has no /config and no /ws on it - which is why, with the access point
-  // gone and no reboot, the board's LAN address still answers `GET /` with a redirect
-  // to the portal. Re-pick it here so the address the phone is about to move to serves
-  // the normal UI, without asking anyone to reboot the board.
-  //
-  // The delay is not decoration: whichever request asked for this shutdown (the /join
-  // handoff, or a first arrival at the home-network address) is still being served by
-  // the very server that is about to be taken down.
-  vTaskDelay(pdMS_TO_TICKS(2000));
-  webServerManager.end();
-  webServerManager.begin();
+  apTeardownRunning.store(false);
 
-  // The hold has run its course, so a later access-point bring-up must be able to arm
-  // its own. Left set, these say a shutdown is still pending forever and
-  // dismiss_setup_ap() refuses to schedule a new one.
-  apShutdownScheduled.store(false);
-  apOffRequested.store(false);
-
-  // A completed registration ends onboarding: restart so the board comes back as an
-  // ordinary station with the normal route table and HomeKit running. The delay above
-  // is what lets the browser keep the answer that told it to show its landing page.
-  if (apRebootAfterClose.exchange(false)) {
-    ESP_LOGI("Main", "Restarting after the registration; the board will be at %s",
-             WiFi.localIP().toString().c_str());
-    esp_restart();
-  }
-
-  // A handoff that was started and never landed. The countdown page was served by the
-  // access point that has just gone away, and the browser then has to leave it,
-  // associate with the home network and come back to the address above. If nobody
-  // arrives, the person is left looking at a page that cannot load with no way back
-  // in, so the access point is raised again: iOS rejoins a network it already knows,
-  // and that opens the portal once more. Bounded - this happens once per handoff, and
-  // the access point that comes back is dismissed again by the station-up callback.
-  if (handoffAwaited.load()) {
-    int waited = 0;
-    while (waited < HANDOFF_ARRIVAL_WAIT_MS && handoffAwaited.load()) {
-      vTaskDelay(pdMS_TO_TICKS(1000));
-      waited += 1000;
-    }
-    if (!handoffAwaited.load()) {
-      ESP_LOGI("Main", "Handoff completed %d s after the access point closed",
-               waited / 1000);
-      vTaskDelete(nullptr);
-      return;
-    }
-    ESP_LOGW("Main",
-             "Nobody reached the board at %s within %d s: raising the setup access "
-             "point again so the phone has a way back in",
-             WiFi.localIP().toString().c_str(), HANDOFF_ARRIVAL_WAIT_MS / 1000);
-    handoffAwaited.store(false);
-    apStartInProgress.store(false);
-    if (xTaskCreate(start_setup_ap, "ap_start", 8192, nullptr, 2, nullptr) != pdPASS) {
-      ESP_LOGE("Main", "Could not raise the setup access point again");
-    }
-  }
-  vTaskDelete(nullptr);
-}
-
-/**
- * @brief Turn the setup access point off once the board is on the home network.
- *
- * The setup AP exists to put credentials on a board that has no network. Once the
- * station has associated it is a liability: a broadcast network called HK_XXXX,
- * and phones that sit on it instead of the home network - which is also how the
- * board ends up answering on two addresses at once. HomeSpan's Wi-Fi callback
- * fires with status 1 exactly when the station is up, so that is where the AP is
- * dismissed.
- *
- * Not instantly. The browser that just submitted the form is still associated
- * with the access point and is being handed the board's LAN address; cutting the
- * AP mid-navigation is how you get a "cannot connect" page and a retry. So there
- * is a grace period, and the AP is only actually shut down if the station
- * connection held when the grace period ends - otherwise the access point is the
- * only way back into the board and it stays.
- */
-void dismiss_setup_ap(int holdMs)
-{
-  wifi_mode_t mode = WIFI_MODE_NULL;
-  if (esp_wifi_get_mode(&mode) != ESP_OK || (mode != WIFI_MODE_AP && mode != WIFI_MODE_APSTA)) {
-    return;   // no access point to dismiss
-  }
-  if (apShutdownScheduled.exchange(true)) {
-    return;   // already waiting
-  }
-  apOffRequested.store(false);
-  ESP_LOGI("Main", "Station is up: closing the setup access point in %d s", holdMs / 1000);
-  int *waitMs = new int(holdMs);
-  // 8 KB, not the 3 KB this started at: the task ends up taking the web server down and
-  // rebuilding its route table, which is the same kind of work that overflowed the 4 KB
-  // `hs_cmd` stack on 2026-12-02.
-  if (xTaskCreate(ap_off_task, "ap_off", 8192, waitMs, 2, nullptr) != pdPASS) {
-    ESP_LOGW("Main", "Could not schedule the setup access point shutdown");
-    apShutdownScheduled.store(false);
-    delete waitMs;
-  }
-}
-
-bool close_setup_ap_now(const char *reason)
-{
-  if (!apShutdownScheduled.load()) {
-    return false;   // nothing was waiting: no access point to hurry along
-  }
-  apOffRequested.store(true);
-  ESP_LOGI("Main", "Setup access point closing now: %s", reason);
-  return true;
+  ESP_LOGI("Main", "Restarting after the registration; the board will be at %s",
+           WiFi.localIP().toString().c_str());
+  esp_restart();
 }
 
 /**
@@ -525,9 +364,9 @@ static void start_setup_ap(void *)
 std::function<void(int)> lambda = [](int status) {
   // HomeSpan reports (connected + 1) / 2, where `connected` counts up across the
   // process's life: the first connection is 1, the next one 2, then 3. Treating only
-  // the value 1 as "connected" meant every reconnect after the first was ignored -
-  // which is how a board left in access-point mode stayed there, web server on the
-  // captive route table and MQTT down, indefinitely.
+  // the value 1 as "connected" meant every reconnect after the first was ignored, so
+  // a board whose station dropped came back with MQTT down and its web server still on
+  // the captive route table, until someone rebooted it.
   if (status != 0) {
     // Started once and once only: neither begin() is idempotent, so a reconnect must
     // not subscribe MQTT twice or start a second listener on port 80.
@@ -543,9 +382,11 @@ std::function<void(int)> lambda = [](int status) {
         mqttUp.store(false);
       }
     }
-    // What every reconnect was supposed to do and, before the fix above, did not:
-    // stop the setup access point beaconing once the board is on the home network.
-    dismiss_setup_ap(SETUP_AP_GRACE_MS);
+    // Deliberately nothing about the setup access point here. The station being up is
+    // not evidence about what a person at a phone is doing, and this callback used to
+    // close the access point on exactly that reasoning: that is what took the network
+    // away from a pairing page in progress. The access point ends when a registration
+    // completes over it - finish_setup_ap_after_registration().
   } else if (status == 0){
     // Moved off this stack on purpose; see start_setup_ap().
     if (apStartInProgress.exchange(true)) {
