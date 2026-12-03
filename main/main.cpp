@@ -299,9 +299,11 @@ static void ap_off_task(void *)
     dns_server = NULL;
     ESP_LOGI("Main", "Captive-portal DNS server stopped");
   }
+  const int modeBefore = static_cast<int>(WiFi.getMode());
   WiFi.softAPdisconnect(true);
   WiFi.mode(WIFI_STA);
-  ESP_LOGI("Main", "Setup access point is off; the board is reachable at %s",
+  ESP_LOGI("Main", "Setup access point is off (mode %d -> %d); the board is reachable at %s",
+           modeBefore, static_cast<int>(WiFi.getMode()),
            WiFi.localIP().toString().c_str());
   apTeardownRunning.store(false);
 

@@ -47,6 +47,13 @@
 	let acquiredIP = $state(
 		handoff?.get('joined') === '1' ? (handoff.get('ip') ?? '') : ''
 	);
+	// The address this page was served from while the access point was up, sent by the
+	// board in the save answer and carried through the reload. Absolute because the
+	// page sits inside iOS's captive window, whose document host is Apple's: anything
+	// relative there copies out as a link to captive.apple.com (measured 2026-12-02).
+	let apHost = $state(
+		handoff?.get('joined') === '1' ? (handoff.get('ap') ?? '') : ''
+	);
 	// Both deliberately read the value from the URL once: they say whether this page
 	// load is the one that follows a successful save, which cannot change later.
 	// svelte-ignore state_referenced_locally
@@ -64,26 +71,29 @@
 	// svelte-ignore state_referenced_locally
 	let saveMessage = $state(saved ? 'Configuration saved successfully.' : '');
 
-	// The board's address on the home network. Absolute and named by the board in the
-	// save answer, because inside iOS's captive-network window the document's host is
-	// Apple's: a relative href there copies out as a link to captive.apple.com, and a
-	// link to the access point's address stops working the moment the access point
-	// closes. This is the only address the person can keep using after that.
-	const continueUrl = $derived(
-		acquiredIP && acquiredIP !== '0.0.0.0' ? `http://${acquiredIP}/captive-portal?continue=1` : ''
+	// The link goes to the access point's address, and that is forced: the board does
+	// not forward between its two interfaces (CONFIG_LWIP_IP_FORWARD is unset), so while
+	// the phone is still associated with the setup access point the home-network address
+	// is unreachable from it - confirmed twice, the blank "waiting to respond" page on
+	// 2026-12-02 and, at the door on 2026-12-03, a continue link to `http://<board-ip>/`
+	// that no phone on the access point could open. So the page that ends the visit is
+	// reached over the access point, and it hands the browser to the home-network
+	// address only after the access point is gone and the phone has roamed.
+	const apOrigin = $derived(apHost && (apHost.startsWith('http://') ? apHost : `http://${apHost}`));
+	const lanUrl = $derived(
+		acquiredIP && acquiredIP !== '0.0.0.0' ? `http://${acquiredIP}/` : ''
 	);
-	let boardUrl = $state('');
+	const continueUrl = $derived(apOrigin ? `${apOrigin}/captive-portal?continue=1` : '');
 	let continueError = $state('');
 
 	onMount(() => {
 		if (!continuingToSetup) return;
-		// This page is the proof the hand-off landed: it is open in the browser, on the
-		// board's own address. So the access point has nothing left to do, whether or
-		// not a lock is registered - the board serves the lock page on this address too.
-		// The request is relative and reaches the board over the access point, which is
-		// still the only path to it at this moment; the answer hands back the address
-		// this page is already loaded from.
-		boardUrl = typeof window === 'undefined' ? '' : window.location.origin + '/';
+		// This page is the proof the hand-off landed: it is open in the browser. So the
+		// access point has nothing left to do, whether or not a lock is registered - the
+		// board serves the lock page and every other setting on its home-network address.
+		// The request is relative, and this page is only reachable over the access point
+		// while the phone is on it, which is exactly the origin the board requires
+		// before it closes that network.
 		void fetch('/setup/finish', { method: 'POST' })
 			.then(async (response) => {
 				if (!response.ok) {
@@ -252,6 +262,9 @@
 			const result = await saveCaptivePortalConfig(payload);
 			if (result.success) {
 				acquiredIP = result.data.ip_addr;
+				// Carried through the reload for the same reason as acquiredIP: the link
+				// has to be an absolute one, and after a reload nothing is left of state.
+				apHost = result.data.ap_url ?? '';
 				saveMessage = result.message;
 				saved = true;
 				// Reload this page, on the same origin, carrying the board's new address
@@ -284,13 +297,18 @@
 		{#if continuingToSetup}
 			<h2 class="card-title">Wi-Fi setup complete.</h2>
 			<p class="text-sm text-base-content/70">
-				The board closed its access point and is restarting on your network.
+				The board closed its access point and is restarting on your network. Your
+				phone goes back to your own Wi-Fi.
 			</p>
 			{#if continueError}
 				<p role="alert">{continueError}</p>
 				<a class="link link-primary" href="?continue=1">Try again</a>
+			{:else if lanUrl}
+				<SetupContinue boardUrl={lanUrl} readyUrl={`${lanUrl}setup/ready`} />
 			{:else}
-				<SetupContinue {boardUrl} readyUrl="/setup/ready" />
+				<p>Your network did not give the board an address, so its access point
+				stays up: there is nothing to hand you over to.</p>
+				<a class="link link-primary" href="/eqiva">Register the lock here</a>
 			{/if}
 		{:else if saved && continueUrl}
 			<h2 class="card-title">Wi-Fi setup complete.</h2>

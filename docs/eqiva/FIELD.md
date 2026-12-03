@@ -107,17 +107,18 @@ pairing in Safari) are each measured. What the phone sees, in order:
 2. Join the board's access point (`HK_…`, password from **Misc** if you changed it).
    iOS opens its own portal window.
 3. Enter the home Wi-Fi credentials and save. **Wi-Fi setup complete.** and one link:
-   **Continue to main setup**, pointing at the board's address on your network
-   (`http://<board-ip>/captive-portal?continue=1`). Tap it and accept iOS's **Open in
-   Safari**. The same link in both cases - a board with a lock on it and a board without
-   one are handed to the same address.
-4. The page that opens is already on the board's address, and it is what asks the board
-   to finish (`POST /setup/finish`): the access point closes, the board restarts as an
-   ordinary station. The page waits for the board to answer - the phone has to rejoin
-   your network, the board has to come back - and then opens the main setup by itself,
-   with **Open main setup** on screen the whole time. A fresh board is sent to the lock
-   page from there; a board that already has a lock shows its dashboard. Same address,
-   both cases.
+   **Continue to main setup**. It points at the **access point's** address
+   (`http://192.168.4.1/captive-portal?continue=1`), and that is forced rather than
+   chosen: the board does not forward between its two interfaces, so while the phone is
+   still associated with the setup access point the home-network address is not
+   reachable from it at all - a link to `http://<board-ip>/` is a page that never loads
+   (measured at the door, 2026-12-03). Same link whether or not a lock is on the board.
+4. The page that opens asks the board to finish (`POST /setup/finish`, same origin): the
+   access point closes, the board restarts as an ordinary station, and your phone goes
+   back to your own Wi-Fi. The page then waits for the board to answer on its
+   home-network address and opens it by itself, with **Open main setup** on screen the
+   whole time. A fresh board is sent on to the lock page from there; a board that
+   already has a lock shows its dashboard. Same address, both cases.
 5. Hold the lock's button until it signals registration mode (step 3 below).
 6. Tap **Scan Key Card**. The phone's own camera sheet opens. Fill the frame with
    the QR, shoot. The page decodes it on the phone and shows the address and serial

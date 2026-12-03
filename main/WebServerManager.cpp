@@ -1550,9 +1550,41 @@ static bool requestCameOverSetupAp(httpd_req_t *req) {
 
 esp_err_t WebServerManager::handleFinishWifiSetup(httpd_req_t *req) {
   const std::string lan = WiFi.localIP().toString().c_str();
-  if (!captiveHandoffDone.load() || !requestCameOverSetupAp(req) ||
-      WiFi.status() != WL_CONNECTED || lan == "0.0.0.0") {
-    return sendJsonError(req, "Wi-Fi setup is not ready to finish", "409 Conflict");
+  const std::string ap = WiFi.softAPIP().toString().c_str();
+
+  // What the request itself says, logged before any decision: which address the
+  // browser used, and which condition failed. At the door this is the only way to see
+  // whether the phone could reach the page at all, and on which of the board's two
+  // addresses it thought the board lived.
+  char finishHost[72] = {0};
+  const size_t hostLen = httpd_req_get_hdr_value_len(req, "Host");
+  if (hostLen > 0 && hostLen < sizeof(finishHost)) {
+    httpd_req_get_hdr_value_str(req, "Host", finishHost, hostLen + 1);
+  }
+
+  // The page asking is one of ours and it is loaded in a browser, which is all the
+  // evidence anyone needs that the access point has done its job. Deliberately not a
+  // check that the request came to the access point's address: a phone that has already
+  // roamed to the home network reaches this page over its own Wi-Fi (measured at the
+  // door, 2026-12-03, when the person switched networks by hand and reloaded), and
+  // refusing then is a refusal to close a network that closing helps nothing - it only
+  // leaves the person staring at an error. The Host header still has to name one of
+  // the board's own addresses: that is what says the browser reached the board, rather
+  // than something pretending to be a page of ours.
+  const bool hostIsOurs = std::string(finishHost) == ap || std::string(finishHost) == lan ||
+      (hostLen > 0 && finishHost[0] != '\0' && strncmp(finishHost, ap.c_str(), ap.size()) == 0 && finishHost[ap.size()] == ':') ||
+      (hostLen > 0 && finishHost[0] != '\0' && strncmp(finishHost, lan.c_str(), lan.size()) == 0 && finishHost[lan.size()] == ':');
+  const bool stationUp = WiFi.status() == WL_CONNECTED && lan != "0.0.0.0";
+  const bool handoffSeen = captiveHandoffDone.load();
+
+  ESP_LOGI(TAG, "Finish requested: host='%s' lan=%s ap=%s mode=%d apClients=%d handoff=%d station=%d",
+           finishHost, lan.c_str(), ap.c_str(), static_cast<int>(WiFi.getMode()),
+           WiFi.softAPgetStationNum(), static_cast<int>(handoffSeen), static_cast<int>(stationUp));
+
+  if (!handoffSeen || !stationUp || !hostIsOurs) {
+    ESP_LOGW(TAG, "Refusing to finish the setup: handoffSeen=%d stationHasAddress=%d hostIsOurs=%d",
+             static_cast<int>(handoffSeen), static_cast<int>(stationUp), static_cast<int>(hostIsOurs));
+    return sendJsonError(req, "The board is not on your network yet", "409 Conflict");
   }
 
   // Whether a lock is on the board does not enter into it. The person has reached the
@@ -1584,16 +1616,22 @@ esp_err_t WebServerManager::handleSetupReady(httpd_req_t *req) {
 }
 
 esp_err_t WebServerManager::handleCaptivePortal(httpd_req_t *req) {
-  // The access point is still up and the person's phone is still on it, but the
-  // board is now on the home network too. Say so, so iOS stops treating the
-  // network as captive and hands links over to Safari.
-  if (captiveHandoffDone.load() && isConnectivityProbe(req->uri)) {
-    static bool logged = false;
-    if (!logged) {
-      logged = true;
-      ESP_LOGI(TAG, "Connectivity probe answered as connected: iOS now leaves the "
-                    "portal window for Safari on the next link");
-    }
+  // Logged on each change of answer, and not per request: iOS probes every ~40 s
+  // while it is attached, so this is the trace of what the phone thought of the
+  // network over a run - when it decided the network was connected, and whether it
+  // ever probed again after the access point was taken away.
+  static int lastAnswer = -1;
+  static char lastUri[128] = "";
+  const int answer = (captiveHandoffDone.load() && isConnectivityProbe(req->uri)) ? 1 : 0;
+  if (answer != lastAnswer || strncmp(lastUri, req->uri, sizeof(lastUri)) != 0) {
+    lastAnswer = answer;
+    snprintf(lastUri, sizeof(lastUri), "%.*s", 100, req->uri);
+    ESP_LOGI(TAG, "Connectivity probe '%s' answered as %s", lastUri,
+             answer == 1 ? "connected (iOS leaves the portal window for Safari)"
+                         : "captive (302 to the portal)");
+  }
+
+  if (answer == 1) {
     httpd_resp_set_type(req, "text/html");
     httpd_resp_send(req, APPLE_PROBE_SUCCESS, HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
