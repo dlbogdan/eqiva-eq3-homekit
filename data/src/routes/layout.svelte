@@ -4,6 +4,7 @@
 	import { getLoadingState, systemInfo, updateSystemInfo } from '$lib/stores/system.svelte.js';
 	import { initTheme, logoSrc } from '$lib/stores/theme.svelte.js';
 	import { setupHandoff } from '$lib/stores/setupHandoff.svelte';
+	import SetupHandoff from '$lib/components/SetupHandoff.svelte';
 	import ws, { type WebSocketEvent } from '$lib/services/ws.js';
 	import Logo from '$lib/assets/favicon.png';
 	import NavigationMenu from '$lib/components/NavigationMenu.svelte';
@@ -83,8 +84,20 @@
 </svelte:head>
 
 {#if isSetupSurface}
-  <!-- Captive Portal: Minimal layout without navbar/sidebar -->
-  {@render children()}
+  <!-- Minimal surface: no navbar, no WebSocket. It carries the captive portal page, and
+       it carries the Wi-Fi hand-over in place of whatever page was asked for - the
+       hand-over was reached over the board's access point, and the pages it would
+       otherwise render cannot be served from there. -->
+  {#if setupHandoff.phase !== 'idle'}
+    <div class="card bg-base-200 shadow-xl border border-base-300">
+      <div class="card-body gap-3">
+        <h2 class="card-title">Setup continues on your network.</h2>
+        <SetupHandoff />
+      </div>
+    </div>
+  {:else}
+    {@render children()}
+  {/if}
 {:else}
   <!-- Normal App Layout -->
   <div class="flex flex-col h-dvh">

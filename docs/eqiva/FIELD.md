@@ -108,11 +108,16 @@ pairing in Safari) are each measured. What the phone sees, in order:
    iOS opens its own portal window.
 3. Enter the home Wi-Fi credentials and save. **Wi-Fi setup complete.** and one link:
    **Continue to main setup**. Tap it and accept iOS's **Open in Safari**.
-   - It points at the **access point's** address, `http://192.168.4.1/?continue=1`, and
-     that is forced rather than chosen: the board does not forward between its two
-     interfaces, so while the phone is still on the setup access point the home-network
-     address is not reachable from it at all - a link to `http://<board-ip>/` is a page
-     that never loads (measured at the door, 2026-12-03).
+   - It points at `http://192.168.4.1/eqiva?continue=1`, and both halves of that are
+     forced. **The access point's address**, because the board does not forward between
+     its two interfaces, so while the phone is still on the setup access point the
+     home-network address is not reachable from it at all - a link to `http://<board-ip>/`
+     is a page that never loads (measured at the door, 2026-12-03). **`/eqiva`**, because
+     over the access point that is the only path that serves the app: the captive route
+     table answers `/` with a 302 back to the portal (iOS depends on that for the portal
+     window) and lists `/captive-portal` and `/eqiva` as the only app shells. A link on `/`
+     lands you back on the portal and never asks the board to finish (measured the same
+     day: `'/?continue=1' answered as captive (302 to the portal)`, access point still up).
    - **The tap is the hand-off; nothing else can be.** A page that navigates itself stays
      inside iOS's captive window - measured the same day, a page reached by the page's own
      countdown redirect still read `captive.apple.com` / **Captive Wi-Fi**, and that window

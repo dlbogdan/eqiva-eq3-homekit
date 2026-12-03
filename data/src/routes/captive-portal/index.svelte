@@ -84,7 +84,13 @@
 	//   hand-off is `?continue=1`, and the app at that address does the ending and the
 	//   waiting, in the page the person wants to be in.
 	const apOrigin = $derived(apHost && (apHost.startsWith('http://') ? apHost : `http://${apHost}`));
-	const continueUrl = $derived(apOrigin ? `${apOrigin}/?continue=1` : '');
+	// `/eqiva`, not `/`, because that is where the access point serves the app: the
+	// captive route table answers `/` with a 302 back to the portal (iOS needs that, it is
+	// how the portal window gets its page), and lists only `/captive-portal` and `/eqiva`
+	// as shells. Measured on the phone, 2026-12-03, with the link on `/`: the board logged
+	// `'/?continue=1' answered as captive (302 to the portal)`, the person landed back on
+	// the portal, and the access point stayed up because nothing ever asked it to finish.
+	const continueUrl = $derived(apOrigin ? `${apOrigin}/eqiva?continue=1` : '');
 
 	// Derived values for NFC/Ethernet presets
 	let nfcPresets : NfcGpioPinsPreset = $derived(route.meta.captivePortalData?.nfcPresets ?? { presets: [] });
