@@ -95,36 +95,46 @@ printed line. `pair-eq3.sh` reads the clipboard itself.
 
 ## 2a. Pairing from the phone alone, no laptop
 
-Measured with an iPhone on 2026-12-02, end to end, on the build that hands the phone
-over by itself. What the phone sees, in order:
+Written for the build that keeps the phone on the board's own access point for the
+whole registration. Not yet walked end to end on that build - the sequence below is
+what the code does, and the pieces it is built from (the portal save, the Safari
+hand-over, the pairing in Safari) are each measured. What the phone sees, in order:
 
 1. Bring the **board** to the lock - the board does the Bluetooth, roughly a metre
    or two away. The phone only has to be talking to the board.
 2. Join the board's access point (`HK_…`, password from **Misc** if you changed it).
    iOS opens its own portal window.
 3. If the board has no network yet: enter the home Wi-Fi credentials and save. The
-   board associates **before** it answers, then the page reloads and shows the
-   address it took on your network and one button, **Open the board in Safari**.
-   The access point does not close yet: it holds for up to 5 minutes, or until you
-   tap that button, or until the lock is registered - whichever comes first.
-4. Tap it. iOS offers to open the link in Safari (measured: it did so straight
-   away, no copy-paste needed). Safari loads `http://192.168.4.1/join` - the
-   **access point's** address, deliberately: while the phone is still on that
-   access point your home-network address cannot be reached, because the board does
-   not forward between its two interfaces. That visit closes the access point, so
-   the phone goes back to your own network, and the page counts down and then moves
-   to `http://<board-ip>/eqiva`. If the count runs out before the board answers,
-   the page has already put **Open the board now** on screen - tap it.
-5. Door-only path, no home network involved at all: join `HK_…` and open
-   `http://192.168.4.1/eqiva` in Safari. **Not** `http://<board-ip>`: raising the
-   access point drops the board's own Wi-Fi connection (BENCH check 19), so while
-   it is up the home-network address answers nothing.
-6. Hold the lock's button until it signals registration mode (step 3 below).
-7. Tap **Scan Key Card**. The phone's own camera sheet opens. Fill the frame with
+   board associates **before** it answers, then the page reloads and shows one
+   button, **Register the lock in Safari**. The access point stays up - nothing
+   closes it on a timer, and nothing closes it because the board got onto your
+   network.
+4. Tap it. iOS offers to open the link in Safari (measured 2026-12-02: it does so
+   straight away, no copy-paste). Safari loads `http://192.168.4.1/eqiva` - the
+   **access point's** address, deliberately: while the phone is on that access point
+   your home-network address cannot be reached, because the board does not forward
+   between its two interfaces. `192.168.4.1` keeps working after the board joins your
+   network, because both interfaces are then up (measured: station associated at
+   -59 dBm while the access point beaconed).
+5. Hold the lock's button until it signals registration mode (step 3 below).
+6. Tap **Scan Key Card**. The phone's own camera sheet opens. Fill the frame with
    the QR, shoot. The page decodes it on the phone and shows the address and serial
    it is about to register.
-8. Tap **Register** and wait about ten seconds. The lock beeps; the card then
-   reports the user id the lock assigned.
+7. Tap **Register** and wait about ten seconds. The lock beeps; the card then
+   reports the user id the lock assigned. That registration is the end of the
+   onboarding: the page draws its landing card with `http://<board-ip>/` as a link,
+   and the board closes the access point and restarts about two seconds later so it
+   comes back as an ordinary station with HomeKit running. Tap the link once it is
+   back.
+
+One case that is not designed yet, and is left plain rather than half-handled: if the
+board has no address on your network - no credentials, or a DHCP problem - the landing
+card says so and offers nothing.
+
+Door-only, no home network involved at all: join `HK_…` and open
+`http://192.168.4.1/eqiva` in Safari. **Not** `http://<board-ip>`: raising the
+access point with `Start AP` drops the board's own Wi-Fi connection (BENCH check 19),
+so while it is up the home-network address answers nothing.
 
 Two rules that came from measuring rather than guessing:
 
@@ -137,11 +147,17 @@ Two rules that came from measuring rather than guessing:
   else. Links with `target="_blank"` or `target="_system"` do **not** escape that
   window; the hand-off that does work is the board answering Apple's connectivity
   probe as connected, which is what the success panel triggers.
-- The setup access point is not simply disabled after setup. It is what gets you
-  back into a board whose network stopped working, so it returns whenever the
-  station is down, and Misc -> **Start AP** raises it deliberately. Note what that
-  costs while it is up: the station interface is dropped, so the board is only at
-  `192.168.4.1` (BENCH check 19).
+- The setup access point is not simply disabled after setup: Misc -> **Start AP**
+  raises it deliberately, and it then stays up until a registration completes over it.
+  No clock closes it, and no clock raises it.
+- What is **not** true: that it returns by itself whenever the station is down. This
+  HomeSpan build only considers it during boot, under its own conditions
+  (`components/HomeSpan/upstream/src/HomeSpan.cpp`); a station that drops later leaves
+  the board silent at its home address with no access point to fall back on, and a
+  dropped station is not reconnected on its own either. Reach such a board at its home
+  address, or reboot it, or press **Start AP** from the dashboard if it is still
+  answering there. Note what raising it costs: the station interface is dropped, so the
+  board is only at `192.168.4.1` (BENCH check 19).
 
 Notes from the way the code is written:
 
