@@ -654,6 +654,14 @@ void WebServerManager::setupCaptivePortalRoutes() {
       // sheet. Same shell handler as the portal: the SPA routes the path itself.
       {"/eqiva", HTTP_GET, handleRootOrHash, this},
 
+      // The ending page, and it is served here rather than by the app for two
+      // reasons: the access point is being taken down while it is read, so it must
+      // need nothing else from this server, and the app's hashed assets are exactly
+      // what fails to arrive when that happens. Self-contained HTML, substituted
+      // here: the countdown is the phone's journey off this network and back to the
+      // board's home address, and the address is on screen before anything moves.
+      {"/go", HTTP_GET, handleSetupDone, this},
+
       // The log and status stream, so a laptop on the home network can watch an
       // onboarding run while it is happening. Without this the one moment worth
       // observing is the one moment that is blind: measured 2026-12-02, during a
@@ -1562,6 +1570,104 @@ static bool requestCameOverSetupAp(httpd_req_t *req) {
 }
 
 
+/**
+ * @brief How long the ending page waits before opening the board's home address.
+ *
+ * The wait is for the phone, not for a person: the access point has to go away, iOS
+ * has to rejoin the home network, and the board has to come back from its restart with
+ * its web server listening. Measured on 2026-12-02 the phone-side part alone landed
+ * 7-10 s after a page was served; a restart is a few seconds more. The address is on
+ * screen the whole time, so a slow phone has the link rather than a dead end.
+ */
+static constexpr int SETUP_DONE_COUNTDOWN_S = 12;
+
+/**
+ * @brief The ending page, served by the setup access point at `/go`.
+ *
+ * Self-contained on purpose: no `/assets`, no stylesheet, no fetch. This page is read
+ * while the network it came from is being taken down, so anything it had to download
+ * is a way for it to turn into a blank page - the failure measured on 2026-12-03 when
+ * an SPA shell arrived and its scripts did not.
+ *
+ * `%BOARD_URL%` and `%SECONDS%` are substituted by handleSetupDone().
+ */
+static constexpr char SETUP_DONE_PAGE[] =
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+    "<title>The board is on your network</title><style>"
+    "body{font:16px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;margin:0;padding:24px;background:#f4f5f7;color:#1f2428}"
+    "main{max-width:34rem;margin:0 auto;background:#fff;border-radius:12px;padding:24px;box-shadow:0 1px 3px rgba(0,0,0,.12)}"
+    "h1{font-size:1.25rem;margin:0 0 12px}"
+    "p{margin:12px 0}"
+    "a.btn{display:inline-block;background:#2563eb;color:#fff;text-decoration:none;padding:12px 18px;border-radius:8px;font-weight:600}"
+    ".mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;-webkit-user-select:all;user-select:all;word-break:break-all}"
+    "#count{color:#4b5563;font-size:.9rem}"
+    "</style></head><body><main>"
+    "<h1>The board is on your network</h1>"
+    "<p>The board&rsquo;s access point is closing and the board is restarting. Your phone goes back to your own network.</p>"
+    "<p><a class=\"btn\" href=\"%BOARD_URL%\">Open the board now</a></p>"
+    "<p>If it does not open by itself, copy this address into Safari:<br><span class=\"mono\">%BOARD_URL%</span></p>"
+    "<p id=\"count\"></p>"
+    "<script>(function(){var link=document.querySelector('a.btn');"
+    "var el=document.getElementById('count');var left=%SECONDS%;"
+    "function say(t){el.textContent=t;}"
+    "function jump(){say('opening now');window.location.replace(link.href);}"
+    "function tick(){left-=1;if(left>0){say('opening in '+left+'\\u2026');window.setTimeout(tick,1000);}else{jump();}}"
+    "say('opening in '+left+'\\u2026');window.setTimeout(tick,1000);})();</script>"
+    "</main></body></html>";
+
+/**
+ * @brief The same page when the board has no address to hand over.
+ *
+ * Reached only if the station has no lease. Ending the access point here would leave
+ * the person with neither, so the access point stays and the page says so plainly.
+ */
+static constexpr char SETUP_NO_ADDRESS_PAGE[] =
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+    "<title>No address yet</title><style>"
+    "body{font:16px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;margin:0;padding:24px;background:#f4f5f7;color:#1f2428}"
+    "main{max-width:34rem;margin:0 auto;background:#fff;border-radius:12px;padding:24px;box-shadow:0 1px 3px rgba(0,0,0,.12)}"
+    "h1{font-size:1.25rem;margin:0 0 12px}p{margin:12px 0}"
+    ".mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;-webkit-user-select:all;user-select:all}"
+    "</style></head><body><main>"
+    "<h1>The board has no address yet</h1>"
+    "<p>Your network accepted the credentials but has not given the board an address, so "
+    "there is nothing to open. Stay on this access point and try the network name and "
+    "password again, or check the router.</p>"
+    "<p>This page is still at <span class=\"mono\">/go</span> on the board&rsquo;s own "
+    "access point address.</p>"
+    "</main></body></html>";
+
+esp_err_t WebServerManager::handleSetupDone(httpd_req_t *req) {
+  const std::string lan = WiFi.localIP().toString().c_str();
+  std::string page;
+  if (lan == "0.0.0.0") {
+    page = SETUP_NO_ADDRESS_PAGE;
+  } else {
+    const std::string url = "http://" + lan + "/";
+    page = SETUP_DONE_PAGE;
+    for (size_t pos = page.find("%BOARD_URL%"); pos != std::string::npos;
+         pos = page.find("%BOARD_URL%")) {
+      page.replace(pos, std::string("%BOARD_URL%").length(), url);
+    }
+    page.replace(page.find("%SECONDS%"), std::string("%SECONDS%").length(),
+                 std::to_string(SETUP_DONE_COUNTDOWN_S));
+  }
+
+  httpd_resp_set_type(req, "text/html");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  const esp_err_t sent = httpd_resp_send(req, page.c_str(), page.length());
+
+  // The page is out, and its countdown is the phone's journey back to the home
+  // network, so this is the moment the access point's job is done. Not armed when
+  // there is no address to hand over: that case needs the access point to stay.
+  if (lan != "0.0.0.0") {
+    end_setup_ap("the ending page was served");
+  }
+  return sent;
+}
+
 esp_err_t WebServerManager::handleCaptivePortal(httpd_req_t *req) {
   // The access point is still up and the person's phone is still on it, but the
   // board is now on the home network too. Say so, so iOS stops treating the
@@ -1835,9 +1941,9 @@ void WebServerManager::captivePortalSaveTask(void *pvParameters) {
       // restart is what turns the board back into an ordinary station with the full
       // route table and HomeKit running. The teardown waits two seconds precisely so
       // the answer above, and this page's reload of itself, reach the browser first.
-      ESP_LOGI(TAG, "Wi-Fi saved and a lock is already registered: closing the setup "
-                    "access point and restarting");
-      finish_setup_ap_after_registration();
+      ESP_LOGI(TAG, "Wi-Fi saved and a lock is already registered: ending the setup "
+                    "access point");
+      end_setup_ap("the network was saved and a lock is already registered");
     }
     // A board with no lock registered is the opposite case, and nothing here is done
     // to the access point: the phone still has to reach the pairing page through it
@@ -3040,7 +3146,10 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
   }
   const bool onboardingEndsHere = snap.registered && viaSetupAp && wasUnpairedOverSetupAp.exchange(false);
   if (onboardingEndsHere && !onboardingEndAnnounced.exchange(true)) {
-    finish_setup_ap_after_registration();
+    // Armed, but not racing the page. The page's next move is to load /go, which is
+    // where the ending is shown and counted; the teardown's own flush is what keeps
+    // this answer and that page load alive.
+    end_setup_ap("a lock was registered over the setup access point");
   }
 
   JsonBuilder response = JsonBuilder::object();

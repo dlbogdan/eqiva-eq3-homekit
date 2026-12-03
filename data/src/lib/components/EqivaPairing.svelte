@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import { getEqivaStatus, eqivaPair, explainEqivaError, type EqivaStatus } from '$lib/services/eqiva';
-	import OnboardingLanding from '$lib/components/OnboardingLanding.svelte';
 	import { decodeQrFromPhoto, QrImageError } from '$lib/utils/qrDecode';
 	import { describeKeyCard } from '$lib/utils/keyCard';
 
@@ -15,11 +14,11 @@
 	let statusError = $state('');
 
 	// Latched when the board reports that onboarding is complete while this page is
-	// being served over its own setup access point. It never clears: the board restarts
-	// a second later, and a page that keeps polling an absent board would replace the
-	// landing card with an error. Everything the card shows came with that answer.
+	// One-shot: the board has the credential and this page was served over its own
+	// setup access point, so onboarding is over and the board is about to go away.
+	// Nothing is asked of it again; the page moves to the ending page, which needs
+	// nothing from the board and counts while the phone finds the home network.
 	let onboardingDone = $state(false);
-	let landingBoardUrl = $state('');
 
 	const preview = $derived(code.trim() === '' ? null : describeKeyCard(code));
 	const registered = $derived(status?.registered ?? false);
@@ -47,8 +46,12 @@
 			// board is about to restart.
 			if (next.onboardingComplete && !onboardingDone) {
 				onboardingDone = true;
-				landingBoardUrl = next.boardUrl ?? '';
 				stopPolling();
+				// The ending page lives on this same origin, so it loads even as the board
+				// is closing this network around it: it is plain HTML the board already
+				// served, with no assets to fetch. It carries the address, the countdown
+				// and the jump to the board on the home network.
+				window.setTimeout(() => window.location.replace('/go'), 300);
 			}
 			return next;
 		} catch (err) {
@@ -236,9 +239,6 @@
 	onDestroy(stopPolling);
 </script>
 
-{#if onboardingDone}
-	<OnboardingLanding boardUrl={landingBoardUrl} />
-{:else}
 <div class="card bg-base-100 shadow-md">
 	<div class="card-body gap-3">
 		<h3 class="card-title text-xl justify-center">Register a lock</h3>
@@ -346,4 +346,4 @@
 		{/if}
 	</div>
 </div>
-{/if}
+

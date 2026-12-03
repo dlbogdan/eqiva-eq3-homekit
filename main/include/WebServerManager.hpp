@@ -155,6 +155,7 @@ private:
   static void captivePortalSaveTask(void* pvParameters);
   static void captivePortalEthSaveTask(void* pvParameters);
   static esp_err_t handleCaptivePortal(httpd_req_t *req);
+  static esp_err_t handleSetupDone(httpd_req_t *req);
   static esp_err_t handleGetCaptivePortalConfig(httpd_req_t *req);
   static esp_err_t handleSaveCaptivePortalConfig(httpd_req_t *req);
   static esp_err_t handleWifiScan(httpd_req_t *req);

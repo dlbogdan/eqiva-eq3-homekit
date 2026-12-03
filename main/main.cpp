@@ -246,7 +246,7 @@ static constexpr int AP_TEARDOWN_FLUSH_MS = 2000;
 static void ap_off_task(void *);
 
 /**
- * @brief Close the setup access point and restart the board: onboarding is over.
+ * @brief End the setup access point and restart the board: onboarding is over.
  *
  * The access point's one ending condition, and there is no clock in it - deliberately.
  * Four were tried (a 12 s association grace, then 45 s, then a 300 s cap on an
@@ -254,26 +254,26 @@ static void ap_off_task(void *);
  * network underneath a person who was still working. The 45 s grace is what killed a
  * pairing page in progress twice on 2026-12-03.
  *
- * Called from the lock status endpoint when a status report shows a credential on the
- * board and this session reached that endpoint over the access point - which is what
- * makes it mean "this person finished" rather than "this board happens to be
- * registered" (WebServerManager.cpp).
+ * Three events ask for it, all of them "there is nothing left to do over this access
+ * point": a registration completes over it, a network save lands on a board that
+ * already has a lock, or the ending page itself is served (WebServerManager.cpp).
  *
- * The restart is what makes the hand-over clean: the board comes back as an ordinary
- * station - access point off, full route table, HomeKit running - instead of in the
- * half state of a web server still serving the captive route table. The credential is
- * in NVS before the pairing answer is sent, so restarting cannot lose it.
+ * The restart is what makes the hand-over clean. Doing it in place - dropping the
+ * beacon and re-picking the route table - was what the earlier handoff did, and it
+ * works for the web server, but `start_setup_ap()` stops HomeSpan polling
+ * (`pollHS = false`) and nothing resumes it, so HomeKit would stay down until a
+ * reboot. Restarting also brings MQTT and the advertiser back in a known state.
  */
-void finish_setup_ap_after_registration()
+void end_setup_ap(const char *reason)
 {
   wifi_mode_t mode = WIFI_MODE_NULL;
   if (esp_wifi_get_mode(&mode) != ESP_OK || (mode != WIFI_MODE_AP && mode != WIFI_MODE_APSTA)) {
     return;   // no setup access point up, so nothing to end
   }
   if (apTeardownRunning.exchange(true)) {
-    return;   // already tearing down; the status endpoint is polled, so this is normal
+    return;   // already tearing down; several events ask, and the first one wins
   }
-  ESP_LOGI("Main", "Lock registered: closing the setup access point and restarting");
+  ESP_LOGI("Main", "Ending the setup access point: %s", reason);
   // 8 KB: this task stops the DNS server, drops the soft-AP and restarts the board,
   // which is the kind of work that overflowed the 4 KB `hs_cmd` stack on 2026-12-02.
   if (xTaskCreate(ap_off_task, "ap_off", 8192, nullptr, 2, nullptr) != pdPASS) {
@@ -285,9 +285,8 @@ void finish_setup_ap_after_registration()
 /**
  * @brief Tear the setup access point down, then restart the board.
  *
- * One pass, started only by finish_setup_ap_after_registration(). Nothing in here
- * decides whether the access point should still be up: that question was answered when
- * a registration completed over it.
+ * One pass, started only by end_setup_ap(). Nothing in here decides whether the access
+ * point should still be up: that question was answered by the event that got here.
  */
 static void ap_off_task(void *)
 {
@@ -304,8 +303,7 @@ static void ap_off_task(void *)
            WiFi.localIP().toString().c_str());
   apTeardownRunning.store(false);
 
-  ESP_LOGI("Main", "Restarting after the registration; the board will be at %s",
-           WiFi.localIP().toString().c_str());
+  ESP_LOGI("Main", "Restarting; the board will be at %s", WiFi.localIP().toString().c_str());
   esp_restart();
 }
 

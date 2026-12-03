@@ -110,11 +110,10 @@ hand-over, the pairing in Safari) are each measured. What the phone sees, in ord
    closes it on a timer, and nothing closes it because the board got onto your
    network.
    - **Already have a lock on this board?** There is nothing to register, so the
-     portal does not send you to the lock page. The card says the board is on your
-     network, gives `http://<board-ip>/` as a link and as selectable text, and the
-     board closes its access point and restarts a couple of seconds later. That is
-     the end of the visit - skip steps 5-7. The card is drawn from the save answer
-     and asks the board for nothing, so it stays readable while the board is down.
+     portal does not send you to the lock page. It moves itself to the board's
+     **ending page** (`http://192.168.4.1/go`) - no button to find - and that page
+     names the board's home address, counts, and opens it for you. The board closes
+     its access point and restarts while the countdown runs. Skip steps 5-7.
 4. Tap it. iOS offers to open the link in Safari (measured 2026-12-02: it does so
    straight away, no copy-paste). Safari loads `http://192.168.4.1/eqiva` - the
    **access point's** address, deliberately: while the phone is on that access point
@@ -128,10 +127,10 @@ hand-over, the pairing in Safari) are each measured. What the phone sees, in ord
    it is about to register.
 7. Tap **Register** and wait about ten seconds. The lock beeps; the card then
    reports the user id the lock assigned. That registration is the end of the
-   onboarding: the page draws its landing card with `http://<board-ip>/` as a link,
-   and the board closes the access point and restarts about two seconds later so it
-   comes back as an ordinary station with HomeKit running. Tap the link once it is
-   back.
+   onboarding: the page moves itself to the board's ending page (`/go`), which
+   names `http://<board-ip>/`, counts while the board closes its access point,
+   restarts and your phone finds your own network, then opens that address. The
+   address is on screen, as a button and as copyable text, before anything moves.
 
 One case that is not designed yet, and is left plain rather than half-handled: if the
 board has no address on your network - no credentials, or a DHCP problem - the landing

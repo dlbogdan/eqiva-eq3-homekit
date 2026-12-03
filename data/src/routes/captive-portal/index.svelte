@@ -271,11 +271,12 @@
 				//    window's Cancel into Done - and only then does a link leave the
 				//    window for Safari.
 				if (alreadyRegistered) {
-					// No reload here. This page is finished, the board is restarting within
-					// two seconds, and a navigation issued into that restart is how the
-					// card gets replaced by a browser error - the blank page seen on the
-					// bench (2026-12-03). Everything the card shows is already in this
-					// answer, so it is drawn from state and never asks the board again.
+					// No button here, and no reload of this page either: the ending page is
+					// on this same origin, so it loads, and it carries the countdown, the
+					// address and the jump. A reload of this page instead races the board's
+					// restart and leaves a browser error where the card was - the blank page
+					// seen on the bench (2026-12-03).
+					window.setTimeout(() => window.location.replace('/go'), 200);
 				} else if (acquiredIP && acquiredIP !== '0.0.0.0') {
 					const next = `${window.location.pathname}?joined=1&ip=${encodeURIComponent(acquiredIP)}${apHost ? `&ap=${encodeURIComponent(apHost)}` : ''}`;
 					setTimeout(() => window.location.replace(next), 300);
@@ -308,24 +309,26 @@
 		</div>
 		{#if alreadyRegistered}
 		<!-- A lock was already on the board, so there is nothing to register and the
-		     pairing page is skipped: this card is the end of the visit. The board is
-		     closing its access point and restarting, so nothing here is fetched again -
-		     the address came with the save answer. -->
+		     pairing page is skipped. Normally the script has already moved this page to
+		     /go, the ending page; what is here is for the case where that move did not
+		     happen, so the person still has the address in front of them. The board is
+		     restarting, so nothing here asks it for anything. -->
 		<div class="alert alert-info mb-4">
 			<div class="flex flex-col gap-3">
 				<div>
 					<span class="font-bold">The board is on your network at {acquiredIP}</span>
 					<div class="text-sm mt-1">
 						A lock is already registered on it, so there is nothing left to set up.
-						The board is closing its access point and restarting now.
+						This page is taking you to the board now; if nothing happens, tap
+						open.
 					</div>
 				</div>
 				{#if boardHomeUrl}
 					<a class="btn btn-primary" href={boardHomeUrl}>Open the board</a>
 					<div class="text-sm">
-						Once the board has restarted, your phone is back on your own network and
-						that address serves the full dashboard, including HomeKit pairing. If
-						the button does not open, copy this address into Safari:
+						The board closes its access point and restarts, and your phone goes back
+						to your own network. If the button does not open, copy this address
+						into Safari:
 						<span class="font-mono select-all">{boardHomeUrl}</span>
 					</div>
 				{:else}

@@ -1,17 +1,17 @@
 #pragma once
 
 /**
- * @brief End onboarding: close the setup access point and restart the board.
+ * @brief End the setup access point and restart the board.
  *
  * Defined in main.cpp. This is the setup access point's only ending condition, and it
- * is an event rather than a clock: the access point is up until a lock registration
- * completes over it, and then the board restarts so it comes back as an ordinary
- * station with the full route table and HomeKit running.
+ * is an event rather than a clock: the access point stays up until the board has
+ * nothing left to do over it, and then the board restarts as an ordinary station with
+ * the full route table, HomeKit and MQTT running.
  *
- * Called from the lock status endpoint when a status report shows a credential on the
- * board and this session reached that endpoint over the setup access point - the
- * session part matters, because a board that is simply already registered is not
- * evidence that anyone finished anything.
+ * Three events ask for it: a lock registration completes over the access point, a
+ * network save lands on a board that already has a lock, or the ending page (/go) is
+ * served. `reason` is what lands in the log, because "why did that network disappear"
+ * is asked from the phone and only ever answered here.
  *
  * Timers were tried here first and all four failed a real run: a 12 s association
  * grace, then 45 s when 12 s measured too short, then a 300 s cap on an abandoned
@@ -19,4 +19,4 @@
  * carrying the 45 s grace closed the access point under a pairing page in progress,
  * twice, on 2026-12-03.
  */
-void finish_setup_ap_after_registration();
+void end_setup_ap(const char *reason);
