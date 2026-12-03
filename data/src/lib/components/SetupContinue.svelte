@@ -1,19 +1,14 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 
-	// boardUrl is where the dashboard will live once the board is back as an ordinary
-	// station. finishUrl is a path on the page's own origin - the board's setup access
-	// point - and passing it means "this page holds the destination, so finish the
-	// setup now": that request is the only thing that closes the access point. Leave it
-	// empty when the finish already happened elsewhere, as on the portal's continue
-	// page, which needs the answer's boardUrl before it can render this component.
-	// Relative and same-origin on purpose: this page runs on the access point's own
-	// address, and a cross-origin POST from iOS's captive window would be a preflighted
-	// request the board does not answer.
-	let { boardUrl, finishUrl = '' }: { boardUrl: string; finishUrl?: string } = $props();
+	// The address the board answers on once it is an ordinary station on the home
+	// network, and the readiness probe on that same address. The probe, not a clock,
+	// is what decides when this page moves: the access point has to close, the phone
+	// has to rejoin the home network, and the board has to come back from its restart
+	// with its web server listening.
+	let { boardUrl, readyUrl }: { boardUrl: string; readyUrl: string } = $props();
 
 	onMount(() => {
-		const readyUrl = new URL('/setup/ready', boardUrl);
 		let retry: ReturnType<typeof setTimeout>;
 		let active = true;
 		let waitedMs = 0;
@@ -31,7 +26,9 @@
 					return;
 				}
 			} catch {
-				// The board is restarting or the phone is still switching networks.
+				// The board is restarting, or the phone has not left the setup access
+				// point yet: the address is not reachable this second, and the next
+				// attempt says so.
 			}
 			if (!active) return;
 			waitedMs += 1000;
@@ -42,25 +39,6 @@
 			retry = setTimeout(openWhenReady, 1000);
 		}
 
-		if (finishUrl) {
-			// The hand-off is in this page's hands now, so this is the moment the
-			// access point's job is done. The board refuses when it has no
-			// home-network address to hand over, and then it deliberately keeps the
-			// access point up: without an address there is nowhere to be handed to.
-			void fetch(finishUrl, { method: 'POST', credentials: 'same-origin' })
-				.then(async (response) => {
-					if (!response.ok) {
-						const body = await response.json().catch(() => ({}));
-						throw new Error(body?.error ?? 'The board refused to finish the setup.');
-					}
-				})
-				.catch((err) => {
-					if (active) {
-						finishError = err instanceof Error ? err.message : 'The board refused to finish the setup.';
-					}
-				});
-		}
-
 		void openWhenReady();
 		return () => {
 			active = false;
@@ -68,13 +46,10 @@
 		};
 	});
 
-	let finishError = $state('');
 	let gaveUp = $state(false);
 </script>
 
-{#if finishError}
-	<p role="alert">{finishError}</p>
-{:else if gaveUp}
+{#if gaveUp}
 	<p role="alert">
 		The board is not answering at <span class="font-mono select-all">{boardUrl}</span> yet.
 		Open it in Safari when it does.

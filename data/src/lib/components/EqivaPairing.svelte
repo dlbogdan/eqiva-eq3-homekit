@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import { getEqivaStatus, eqivaPair, explainEqivaError, type EqivaStatus } from '$lib/services/eqiva';
-	import SetupContinue from '$lib/components/SetupContinue.svelte';
 	import { decodeQrFromPhoto, QrImageError } from '$lib/utils/qrDecode';
 	import { describeKeyCard } from '$lib/utils/keyCard';
 
@@ -14,8 +13,10 @@
 	let replaceConfirmed = $state(false);
 	let statusError = $state('');
 
-	// Keep the dashboard link visible after the board restarts.
-	let onboardingResult = $state<EqivaStatus | null>(null);
+	// Set when a registration this page started ends with the credential on the board.
+	// It is the pairing card's own record of the outcome: the board keeps its access
+	// point up here (no home network involved), so nothing about this page expires.
+	let justRegistered = $state<EqivaStatus | null>(null);
 
 	const preview = $derived(code.trim() === '' ? null : describeKeyCard(code));
 	const registered = $derived(status?.registered ?? false);
@@ -37,8 +38,8 @@
 			const next = await getEqivaStatus();
 			status = next;
 			statusError = '';
-			if (next.onboardingComplete && next.credentialConfirmed && !next.pendingPairing) {
-				onboardingResult = next;
+			if (next.credentialConfirmed && !(next.pendingPairing || next.pairingInProgress)) {
+				justRegistered = next;
 				stopPolling();
 			}
 			return next;
@@ -112,7 +113,7 @@
 				}
 				return;
 			}
-			if (onboardingResult) {
+			if (justRegistered) {
 				return;
 			}
 			if (next.pairingInProgress ?? next.pendingPairing) {
@@ -236,14 +237,25 @@
 	onDestroy(stopPolling);
 </script>
 
-{#if onboardingResult}
+{#if justRegistered}
 	<div class="card bg-base-100 shadow-md">
 		<div class="card-body gap-3">
 			<h3 class="card-title text-xl justify-center">Lock registered</h3>
-			{#if onboardingResult.boardUrl}
-				<SetupContinue boardUrl={onboardingResult.boardUrl} finishUrl="/setup/finish" />
+			<p class="text-sm text-base-content/70">
+				The lock confirmed the credential and the board saved it
+				{#if justRegistered.userId !== undefined}as user id {justRegistered.userId}{/if}.
+			</p>
+			{#if justRegistered.boardUrl}
+				<p class="text-sm">
+					Continue over your own network at
+					<a class="link font-mono" href={justRegistered.boardUrl}>{justRegistered.boardUrl}</a>
+					&mdash; the board&rsquo;s access point stays up until that page is opened.
+				</p>
 			{:else}
-				<p>No home-network address is available.</p>
+				<p class="text-sm">
+					This board has no address on your network, so its access point stays up
+					and there is nothing to hand you over to.
+				</p>
 			{/if}
 		</div>
 	</div>

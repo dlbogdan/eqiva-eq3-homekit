@@ -42,7 +42,6 @@ public:
     bool credentialConfirmed = false;
     bool pendingPairing = false;
     bool pairingInProgress = false;
-    bool setupPairingCompleted = false;
     bool linkUp = false;
     std::array<uint8_t, 6> address{};
     /** Slot the lock assigned to this device; 255 until a session ran. */
@@ -117,7 +116,7 @@ public:
    * @param cardKeyHex 32 hex characters recovered from the card.
    * @param name user name the lock should store for this device.
    */
-  bool enqueuePair(const std::string &cardKeyHex, const std::string &name, bool duringSetup = false);
+  bool enqueuePair(const std::string &cardKeyHex, const std::string &name);
 
   /** 0 disables polling: commands only. */
   void setPollInterval(uint16_t seconds);
@@ -167,7 +166,6 @@ private:
     std::array<uint8_t, 6> address{};
     std::array<char, 16> serial{};
     std::array<char, 24> name{};
-    bool duringSetup = false;
   };
 
   static void workerThunk(void *arg);
@@ -179,7 +177,7 @@ private:
   void applyResult(const Job &job, const eqiva::ble::Result &result);
   void publishVerified(const eqiva::StatusInfo &status);
   void markCredentialSuspect(bool suspect);
-  void refreshSnapshotRecord(bool setupPairingCompleted = false);
+  void refreshSnapshotRecord();
 
   static const char *TAG;
   static constexpr uint32_t kCommandExpiryMs = 15000;

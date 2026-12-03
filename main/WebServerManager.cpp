@@ -1549,23 +1549,18 @@ static bool requestCameOverSetupAp(httpd_req_t *req) {
 }
 
 esp_err_t WebServerManager::handleFinishWifiSetup(httpd_req_t *req) {
-  auto *instance = getInstance(req);
   const std::string lan = WiFi.localIP().toString().c_str();
   if (!captiveHandoffDone.load() || !requestCameOverSetupAp(req) ||
-      WiFi.status() != WL_CONNECTED || lan == "0.0.0.0" || !instance->m_eqivaController) {
+      WiFi.status() != WL_CONNECTED || lan == "0.0.0.0") {
     return sendJsonError(req, "Wi-Fi setup is not ready to finish", "409 Conflict");
   }
-  // Two ways this is a real ending, and both are the browser asking rather than the
-  // board guessing: a credential already confirmed on the board (the lock was on it
-  // before this visit, so registration was never part of it), or a registration that
-  // completed over this access point, which the worker latched when it saved the key.
-  // The second is what lets a fresh pairing finish: until the restart, the confirmed
-  // record is still the staged one the store has not rewritten yet.
-  const auto snap = instance->m_eqivaController->snapshot();
-  if (snap.pairingInProgress || !(snap.credentialConfirmed || snap.setupPairingCompleted)) {
-    return sendJsonError(req, "Lock registration is not complete", "409 Conflict");
-  }
 
+  // Whether a lock is on the board does not enter into it. The person has reached the
+  // page that carries the board's home-network address, which is the whole job of the
+  // access point: from here the lock page, HomeKit pairing and every other setting are
+  // served by the board on that address. The one refusal above is the case with no
+  // address to hand over - ending the access point there would leave the person with
+  // neither.
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   const auto response = JsonBuilder::object()
@@ -1574,7 +1569,7 @@ esp_err_t WebServerManager::handleFinishWifiSetup(httpd_req_t *req) {
                             .toStringUnformatted();
   const esp_err_t sent = httpd_resp_send(req, response.c_str(), response.length());
   if (sent == ESP_OK) {
-    end_setup_ap("the browser continued after Wi-Fi setup");
+    end_setup_ap("the browser reached the Wi-Fi setup landing page");
   }
   return sent;
 }
@@ -1811,8 +1806,11 @@ void WebServerManager::captivePortalSaveTask(void *pvParameters) {
 
     std::string ipAddr = WiFi.localIP().toString().c_str();
 
-    // Let iOS offer the Safari handoff on the next link. The AP stays up
-    // through registration, or until Safari continues after a Wi-Fi-only save.
+    // Let iOS offer its Safari hand-off on the next link: the answer is about to make
+    // this page reload, and that request is what prompts the connectivity probe
+    // again. The access point itself stays up until the landing page reached the
+    // browser and asks the board to finish (handleFinishWifiSetup) - not until any
+    // lock work is done.
     captiveHandoffDone.store(true);
 
     httpd_resp_set_type(params->req, "application/json");
@@ -1824,13 +1822,16 @@ void WebServerManager::captivePortalSaveTask(void *pvParameters) {
     // the document's host is Apple's: a relative href in that window copies out as
     // `http://captive.apple.com/join` - a link to Apple. Measured on the bench
     // (2026-12-02): tapping it still reached the board (that window resolves names
-    // through our DNS), but copying it and pasting it into Safari was useless.
+    // through our DNS), but copying it and pasting it into Safari was useless. The
+    // page no longer links to it - the landing link is the board's home-network
+    // address, which outlives the access point - but it comes back in the answer
+    // because "which origin served this page" is the question a run log asks.
     const std::string apUrl = std::string("http://") + WiFi.softAPIP().toString().c_str();
 
-    // Whether a lock is already on the board, and so whether anything is left to do
-    // here. A board that is already onboarded and has just been given working network
-    // credentials has no pairing step to visit: sending the person to the lock page
-    // would be a call to action for work that is finished.
+    // Says whether a lock is already on the board. Reported for the bench and for the
+    // page's own copy; it decides nothing about the access point, which ends when the
+    // landing page asks it to, and the board serves the lock page on its own address
+    // either way.
     bool lockRegistered = false;
     if (params->instance->m_eqivaController) {
       const auto snap = params->instance->m_eqivaController->snapshot();
@@ -3021,13 +3022,10 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
   const EqivaController::Snapshot snap = instance->m_eqivaController->snapshot();
 
   const bool viaSetupAp = requestCameOverSetupAp(req);
-  // True once a registration completed over the setup access point in this boot. It
-  // is reported, never acted on: this is a GET, polled by the page and by anything
-  // else watching the board, and a status read that closes a network or reboots a
-  // board is a status read that fires before the page holding the result has a place
-  // to go (measured at the door, 2026-12-03). The ending is the explicit
-  // POST /setup/finish, which carries the destination.
-  const bool onboardingEndsHere = viaSetupAp && snap.setupPairingCompleted;
+  // Reported, never acted on. This is a GET, polled by the page and by anything else
+  // watching the board, and a status read that closed a network or rebooted a board
+  // fired before the page holding the result had anywhere to go (measured at the door,
+  // 2026-12-03). The access point ends on the explicit POST /setup/finish.
 
   JsonBuilder response = JsonBuilder::object();
   response.addBool("registered", snap.registered);
@@ -3039,12 +3037,6 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
     response.addString("boardUrl", (std::string("http://") + lan + "/").c_str());
   }
   response.addBool("viaSetupAp", viaSetupAp);
-  if (onboardingEndsHere) {
-    // Tells the page its job here is done and that it may ask the board to finish
-    // the setup, using the boardUrl above. Nothing else in this answer changes the
-    // board's state.
-    response.addBool("onboardingComplete", true);
-  }
   response.addBool("credentialConfirmed", snap.credentialConfirmed);
   response.addBool("pendingPairing", snap.pendingPairing);
   response.addBool("pairingInProgress", snap.pairingInProgress);
@@ -3181,9 +3173,7 @@ esp_err_t WebServerManager::handleEqivaPair(httpd_req_t *req) {
   const std::string user = name != nullptr ? name : "ESP_HOMEKIT";
 
   ESP_LOGI(TAG, "Registration requested for card ending %.4s", card + (strlen(card) > 4 ? strlen(card) - 4 : 0));
-  const bool duringSetup =
-      requestCameOverSetupAp(req) && !instance->m_eqivaController->snapshot().credentialConfirmed;
-  const bool queued = instance->m_eqivaController->enqueuePair(card, user, duringSetup);
+  const bool queued = instance->m_eqivaController->enqueuePair(card, user);
   return sendQueued(req, queued, "Key Card rejected or worker queue full");
 }
 

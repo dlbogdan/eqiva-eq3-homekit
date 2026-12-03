@@ -47,22 +47,10 @@
 	let acquiredIP = $state(
 		handoff?.get('joined') === '1' ? (handoff.get('ip') ?? '') : ''
 	);
-	// The access point's own address, sent by the board in the save answer and carried
-	// through the reload. Needed because this page is rendered inside iOS's
-	// captive-network window, whose document host is Apple's: anything relative here
-	// copies out of that window as a `captive.apple.com` link. Measured on the bench
-	// (2026-12-02), when the link copied from the button read
-	// `http://captive.apple.com/join`.
-	let apHost = $state(
-		handoff?.get('joined') === '1' ? (handoff.get('ap') ?? '') : ''
-	);
 	// Both deliberately read the value from the URL once: they say whether this page
 	// load is the one that follows a successful save, which cannot change later.
 	// svelte-ignore state_referenced_locally
 	let saved = $state(acquiredIP !== '' && acquiredIP !== '0.0.0.0');
-	let alreadyRegistered = $state(
-		handoff?.get('joined') === '1' && handoff?.get('registered') === '1'
-	);
 	const continuingToSetup = handoff?.get('continue') === '1';
 	// Whoever served this page. The access point's address while the board is in
 	// configuration mode, the board's own LAN address afterwards; hard-coding
@@ -76,30 +64,35 @@
 	// svelte-ignore state_referenced_locally
 	let saveMessage = $state(saved ? 'Configuration saved successfully.' : '');
 
-	// Safari needs an absolute link to the still-reachable AP address.
-	const apOrigin = $derived(
-		apHost && (apHost.startsWith('http://') ? apHost : `http://${apHost}`)
-	);
+	// The board's address on the home network. Absolute and named by the board in the
+	// save answer, because inside iOS's captive-network window the document's host is
+	// Apple's: a relative href there copies out as a link to captive.apple.com, and a
+	// link to the access point's address stops working the moment the access point
+	// closes. This is the only address the person can keep using after that.
 	const continueUrl = $derived(
-		alreadyRegistered ? `${apOrigin}/captive-portal?continue=1` : `${apOrigin}/eqiva`
+		acquiredIP && acquiredIP !== '0.0.0.0' ? `http://${acquiredIP}/captive-portal?continue=1` : ''
 	);
 	let boardUrl = $state('');
 	let continueError = $state('');
 
 	onMount(() => {
 		if (!continuingToSetup) return;
-		// The Wi-Fi-only link has arrived in the browser. Ask the board to
-		// restart only now, when the landing page is already loaded.
+		// This page is the proof the hand-off landed: it is open in the browser, on the
+		// board's own address. So the access point has nothing left to do, whether or
+		// not a lock is registered - the board serves the lock page on this address too.
+		// The request is relative and reaches the board over the access point, which is
+		// still the only path to it at this moment; the answer hands back the address
+		// this page is already loaded from.
+		boardUrl = typeof window === 'undefined' ? '' : window.location.origin + '/';
 		void fetch('/setup/finish', { method: 'POST' })
 			.then(async (response) => {
-				const result = await response.json();
-				if (!response.ok || !result.boardUrl) {
-					throw new Error(result.error ?? 'Could not open main setup.');
+				if (!response.ok) {
+					const result = await response.json().catch(() => ({}));
+					throw new Error(result.error ?? 'The board refused to finish the setup.');
 				}
-				boardUrl = result.boardUrl;
 			})
 			.catch((err) => {
-				continueError = err instanceof Error ? err.message : 'Could not open main setup.';
+				continueError = err instanceof Error ? err.message : 'The board refused to finish the setup.';
 			});
 	});
 
@@ -259,17 +252,18 @@
 			const result = await saveCaptivePortalConfig(payload);
 			if (result.success) {
 				acquiredIP = result.data.ip_addr;
-				apHost = result.data.ap_url ?? '';
-				alreadyRegistered = result.data.registered === true;
 				saveMessage = result.message;
 				saved = true;
-				// Prompt iOS to recheck connectivity before the person taps the link.
-				if (apHost && acquiredIP && acquiredIP !== '0.0.0.0') {
+				// Reload this page, on the same origin, carrying the board's new address
+				// along: the reload is what makes iOS send its connectivity probe again,
+				// and the probe being answered as connected is what lets the link below
+				// leave the captive window for Safari. The address itself has to ride in
+				// the URL because a reload loses everything held in state.
+				if (acquiredIP && acquiredIP !== '0.0.0.0') {
 					const query = new URLSearchParams({
 						joined: '1',
 						ip: acquiredIP,
-						ap: apHost,
-						registered: alreadyRegistered ? '1' : '0',
+						ap: result.data.ap_url ?? '',
 					});
 					const next = `${window.location.pathname}?${query}`;
 					setTimeout(() => window.location.replace(next), 300);
@@ -289,25 +283,36 @@
 	<div class="card-body">
 		{#if continuingToSetup}
 			<h2 class="card-title">Wi-Fi setup complete.</h2>
-			{#if boardUrl}
-				<SetupContinue {boardUrl} />
-			{:else if continueError}
+			<p class="text-sm text-base-content/70">
+				The board closed its access point and is restarting on your network.
+			</p>
+			{#if continueError}
 				<p role="alert">{continueError}</p>
 				<a class="link link-primary" href="?continue=1">Try again</a>
 			{:else}
-				<p role="status">Opening main setup…</p>
+				<SetupContinue {boardUrl} readyUrl="/setup/ready" />
 			{/if}
-		{:else if saved && apOrigin}
+		{:else if saved && continueUrl}
 			<h2 class="card-title">Wi-Fi setup complete.</h2>
-			<a class="link link-primary" href={continueUrl}>
-				{alreadyRegistered ? 'Continue to main setup' : 'Continue to lock registration'}
-			</a>
+			<p class="text-sm text-base-content/70">
+				The board is on your network at <span class="font-mono select-all">http://{acquiredIP}/</span>.
+				{saveMessage}
+			</p>
+			<a class="link link-primary" href={continueUrl}>Continue to main setup</a>
+			<p class="text-sm text-base-content/60">
+				Open it in <span class="font-semibold">Safari</span>. Registering a lock needs
+				the phone camera, which this window cannot open.
+			</p>
 		{:else if saved}
 			<h2 class="card-title">Configuration saved.</h2>
 			<p>{saveMessage}</p>
-			{#if acquiredIP && acquiredIP !== '0.0.0.0'}
-				<a class="link link-primary" href={`http://${acquiredIP}/`}>Open main setup</a>
-			{/if}
+			<!-- No address, so there is nothing to be handed to: the board keeps its
+			     access point up rather than leaving the person with neither. -->
+			<p class="text-sm">
+				Your network did not give the board an address, so it is still reachable at
+				<a class="link font-mono" href="/eqiva">{boardHost}/eqiva</a>. Check the
+				network name and password, then try again.
+			</p>
 		{:else}
 			<h2 class="card-title text-2xl justify-center mb-2">Configure Your Device</h2>
 			<p class="text-base-content/70 text-center mb-4">

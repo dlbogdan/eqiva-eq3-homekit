@@ -347,7 +347,7 @@ void EqivaController::handleJob(const Job &job) {
     } else {
       m_store.discard(slotIndex);
     }
-    refreshSnapshotRecord(committed && job.duringSetup);
+    refreshSnapshotRecord();
     xSemaphoreTake(m_snapMutex, portMAX_DELAY);
     m_last.pairingInProgress = false;
     xSemaphoreGive(m_snapMutex);
@@ -458,7 +458,7 @@ void EqivaController::markCredentialSuspect(bool suspect) {
   }
 }
 
-void EqivaController::refreshSnapshotRecord(bool setupPairingCompleted) {
+void EqivaController::refreshSnapshotRecord() {
   EqivaStore::LockRecord record{};
   xSemaphoreTake(m_snapMutex, portMAX_DELAY);
   const bool found = m_store.primary(record);
@@ -476,8 +476,6 @@ void EqivaController::refreshSnapshotRecord(bool setupPairingCompleted) {
     m_last.credentialConfirmed = false;
     m_last.pendingPairing = false;
   }
-  m_last.setupPairingCompleted =
-      m_last.credentialConfirmed && (m_last.setupPairingCompleted || setupPairingCompleted);
   m_last.pollIntervalSec = m_pollIntervalSec.load();
   m_last.persistentLink = m_runner.persistentConnection();
   m_last.cccdMode = static_cast<int>(m_runner.cccdMode());
@@ -547,7 +545,7 @@ bool EqivaController::enqueueReconcile(uint8_t targetState) {
   return xQueueSend(m_queue, &job, 0) == pdTRUE;
 }
 
-bool EqivaController::enqueuePair(const std::string &cardPayload, const std::string &name, bool duringSetup) {
+bool EqivaController::enqueuePair(const std::string &cardPayload, const std::string &name) {
   if (m_queue == nullptr) {
     return false;
   }
@@ -566,7 +564,6 @@ bool EqivaController::enqueuePair(const std::string &cardPayload, const std::str
 
   Job job{};
   job.trigger = Trigger::Pair;
-  job.duringSetup = duringSetup;
   job.enqueuedAtMs = uptimeMs();
   job.cardKey = parsed.card.cardKey;
   job.address = parsed.card.address;

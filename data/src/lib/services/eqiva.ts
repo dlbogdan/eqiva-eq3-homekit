@@ -64,7 +64,6 @@ export interface EqivaStatus {
    * and restarts a second later, so anything the page still needs must be in this
    * answer.
    */
-  onboardingComplete?: boolean;
   lastJob: EqivaJob;
   counters: { jobsRun: number; jobsFailed: number; jobsDropped: number };
   memory?: {
