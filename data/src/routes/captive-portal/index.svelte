@@ -70,41 +70,19 @@
 	// svelte-ignore state_referenced_locally
 	let saveMessage = $state(saved ? 'Configuration saved successfully.' : '');
 
-	// The board's address on the home network, as text. Not a QR: at this moment the
-	// phone is still on the setup access point, and the board does not forward between
-	// its access point interface and its station interface (CONFIG_LWIP_IP_FORWARD is
-	// not set), so a code pointing at that address scans to a page the phone cannot
-	// reach - measured on the bench (2026-12-02), "awkward and useless".
-	const boardUrl = $derived(
-		acquiredIP && acquiredIP !== '0.0.0.0' ? `http://${acquiredIP}/eqiva` : ''
-	);
-
-	// The handoff link, absolute on purpose (see apHost): relative, and iOS's captive
-	// window copies it as a link to captive.apple.com.
-	const joinUrl = $derived(
+	// The pairing page, on the access point's own address, absolute on purpose (see
+	// apHost): relative, and iOS's captive window copies it as a link to
+	// captive.apple.com - measured on the bench (2026-12-02). Everything from here on
+	// is served from that address, and that is not a compromise: the board does not
+	// forward between its two interfaces, so this is the only address the phone can
+	// certainly reach while it is on the setup access point, and it stays reachable
+	// after the board joins the home network because both interfaces are then up
+	// (measured: station associated at -59 dBm with the access point beaconing).
+	const eqivaUrl = $derived(
 		apHost
-			? `${apHost.startsWith('http') ? apHost : `http://${apHost}`}/join`
-			: '/join'
+			? `${apHost.startsWith('http') ? apHost : `http://${apHost}`}/eqiva`
+			: '/eqiva'
 	);
-
-	// Tell the board the moment the button is pressed. This is the earliest it can know
-	// the person is moving, and it is what starts the clock that brings the access
-	// point back if the page never lands - the failure measured on the bench
-	// (2026-12-02): a press that closed the access point and never showed anything.
-	// Relative, so it goes to the board through the same name the portal page was
-	// served under. keepalive so it survives the app switch as long as the browser
-	// lets it; a lost request is not fatal, because the handoff page arms the same
-	// clock itself.
-	let pressReported = false;
-	function announceHandoffPress() {
-		if (pressReported) return;
-		pressReported = true;
-		try {
-			fetch('/join/starting', { cache: 'no-store', keepalive: true });
-		} catch (e) {
-			// Nothing to recover: /join reports the same thing when the page loads.
-		}
-	}
 
 	// Derived values for NFC/Ethernet presets
 	let nfcPresets : NfcGpioPinsPreset = $derived(route.meta.captivePortalData?.nfcPresets ?? { presets: [] });
@@ -319,31 +297,27 @@
 					</div>
 				</div>
 				{#if acquiredIP && acquiredIP !== '0.0.0.0'}
-					<!-- The link goes to the access point's own /join, not to the home-network
-					     address, and that is not a detail: while the phone is still on the
-					     setup access point the home-network address is unreachable, because the
-					     board does not forward between its two interfaces
-					     (CONFIG_LWIP_IP_FORWARD is not set) - linking there is the blank page
-					     seen on the bench (2026-12-02). /join is served by the access point, so
-					     it always loads; the visit is what tells the board the person is ready,
-					     it answers with the home-network address, and it closes the access point
-					     so the phone goes home and can actually reach that address. Absolute
-					     rather than relative, because in iOS's captive window the document host
-					     is Apple's and a relative href copies out as
-					     `http://captive.apple.com/join` - measured on the bench (2026-12-02).
+					<!-- The link points at the access point's own address, and the pairing
+					     happens there. That is forced, not a preference: the board does not
+					     forward between its two interfaces (CONFIG_LWIP_IP_FORWARD is not set),
+					     so while the phone is on the setup access point the home-network address
+					     is unreachable - the blank page seen on the bench (2026-12-02). The
+					     access point deliberately stays up for the whole registration and ends
+					     when the lock reports itself registered, which is also when the board
+					     restarts. Absolute rather than relative, because in iOS's captive window
+					     the document host is Apple's and a relative href copies out as
+					     `http://captive.apple.com/...` - measured on the bench (2026-12-02).
 					     No target attribute: `target="_blank"` and `target="_system"` both keep
 					     a link inside iOS's window. -->
-					<a class="btn btn-primary" href={joinUrl} onpointerdown={announceHandoffPress}
-						onclick={announceHandoffPress}>Open the board in Safari</a>
+					<a class="btn btn-primary" href={eqivaUrl}>Register the lock in Safari</a>
 					<div class="text-sm">
-						That closes the board&rsquo;s access point, so your phone goes back to
-						your own network, and the page then moves to
-						<span class="font-mono select-all">{boardUrl}</span>
+						The board&rsquo;s access point stays up while you register the lock. It
+						closes, and the board restarts, the moment the lock is registered.
 					</div>
 					<div class="text-sm">
 						If the button stays inside this window, copy this address into Safari
 						instead:
-						<span class="font-mono select-all">{joinUrl}</span>
+						<span class="font-mono select-all">{eqivaUrl}</span>
 					</div>
 				{:else}
 					<div class="text-sm">

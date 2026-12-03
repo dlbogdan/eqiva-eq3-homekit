@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import { getEqivaStatus, eqivaPair, explainEqivaError, type EqivaStatus } from '$lib/services/eqiva';
+	import OnboardingLanding from '$lib/components/OnboardingLanding.svelte';
 	import { decodeQrFromPhoto, QrImageError } from '$lib/utils/qrDecode';
 	import { describeKeyCard } from '$lib/utils/keyCard';
 
@@ -12,6 +13,13 @@
 	let failure = $state(false);
 	let replaceConfirmed = $state(false);
 	let statusError = $state('');
+
+	// Latched when the board reports that onboarding is complete while this page is
+	// being served over its own setup access point. It never clears: the board restarts
+	// a second later, and a page that keeps polling an absent board would replace the
+	// landing card with an error. Everything the card shows came with that answer.
+	let onboardingDone = $state(false);
+	let landingBoardUrl = $state('');
 
 	const preview = $derived(code.trim() === '' ? null : describeKeyCard(code));
 	const registered = $derived(status?.registered ?? false);
@@ -33,6 +41,15 @@
 			const next = await getEqivaStatus();
 			status = next;
 			statusError = '';
+			// The board says so, and only when this page reached it over the setup
+			// access point: someone managing an onboarded board from the home network
+			// never sees it. Take what the answer carries and stop asking, because the
+			// board is about to restart.
+			if (next.onboardingComplete && !onboardingDone) {
+				onboardingDone = true;
+				landingBoardUrl = next.boardUrl ?? '';
+				stopPolling();
+			}
 			return next;
 		} catch (err) {
 			statusError = err instanceof Error ? err.message : 'Could not read the board status.';
@@ -219,6 +236,9 @@
 	onDestroy(stopPolling);
 </script>
 
+{#if onboardingDone}
+	<OnboardingLanding boardUrl={landingBoardUrl} />
+{:else}
 <div class="card bg-base-100 shadow-md">
 	<div class="card-body gap-3">
 		<h3 class="card-title text-xl justify-center">Register a lock</h3>
@@ -326,3 +346,4 @@
 		{/if}
 	</div>
 </div>
+{/if}

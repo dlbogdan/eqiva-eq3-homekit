@@ -15,6 +15,18 @@
 inline constexpr int SETUP_AP_HOLD_UNTIL_PAIRED_MS = 300000;
 
 /**
+ * @brief How far each request to the lock endpoints pushes back the access point's
+ * shutdown.
+ *
+ * The hold above is a limit on an abandoned setup, not a timer a person has to beat:
+ * putting a lock into registration mode, scanning a Key Card and waiting for the motor
+ * routinely takes longer than five minutes of wall clock if the phone is being held in
+ * the wrong place. So the deadline moves while the page is in use and the access point
+ * goes away a couple of minutes after nobody is asking anything.
+ */
+inline constexpr int SETUP_AP_ACTIVITY_HOLD_MS = 120000;
+
+/**
  * @brief Start closing the setup access point after `holdMs`.
  *
  * Defined in main.cpp. It does not close anything immediately: there is a grace
@@ -78,3 +90,21 @@ void handoff_expected();
  * is proof the phone made the move.
  */
 void handoff_arrived();
+
+/**
+ * @brief End onboarding: close the setup access point and restart the board.
+ *
+ * Called once, from the lock status endpoint, when a status report shows a registered
+ * lock while the person is working over the setup access point. The restart is what
+ * guarantees the board comes back as an ordinary station rather than in a half state.
+ */
+void finish_setup_ap_after_registration();
+
+/**
+ * @brief Push back the moment the setup access point closes, by `ms`.
+ *
+ * The hold exists so an open setup network does not outlive onboarding. It must not
+ * expire in the middle of someone scanning a Key Card, so the lock endpoints extend it
+ * while they are being used. No-op when no hold is running.
+ */
+void extend_setup_ap_hold(int ms);

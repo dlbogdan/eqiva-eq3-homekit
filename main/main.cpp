@@ -241,6 +241,37 @@ static std::atomic<bool> handoffAwaited{false};
 // ap_off_task clears it before re-raising the access point after a lost handoff.
 static std::atomic<bool> apStartInProgress{false};
 
+// Neither `MqttManager::begin()` nor `WebServerManager::begin()` is idempotent - the
+// first re-subscribes to the event loop, the second starts another listener - so what
+// is already up is tracked here and only the missing piece is started on a reconnect.
+static std::atomic<bool> mqttUp{false};
+static std::atomic<bool> webServerUp{false};
+
+// When the access point goes away, in milliseconds since boot. ap_off_task watches this
+// instead of a fixed countdown so that activity on the lock endpoints can push it back
+// (extend_setup_ap_hold): a person mid-pairing must not have the network they are
+// working over pulled out from under them at an arbitrary wall-clock moment.
+static std::atomic<int64_t> apHoldDeadlineMs{0};
+
+// Set when the shutdown was asked for by a completed registration: after the access
+// point is down and the route table re-picked, the board restarts. That is the end of
+// onboarding, and a restart is the only way to be sure nothing is left in the half
+// state between captive and normal service.
+static std::atomic<bool> apRebootAfterClose{false};
+
+void extend_setup_ap_hold(int ms)
+{
+  if (!apShutdownScheduled.load()) {
+    return;   // no hold running; nothing to extend
+  }
+  const int64_t want = esp_timer_get_time() / 1000 + ms;
+  int64_t current = apHoldDeadlineMs.load();
+  while (current < want && !apHoldDeadlineMs.compare_exchange_weak(current, want)) {
+    // `current` is refreshed by the failed exchange; loop until we win or we are
+    // already past the requested deadline.
+  }
+}
+
 void handoff_expected()
 {
   if (handoffAwaited.exchange(true)) {
@@ -270,15 +301,47 @@ static void start_setup_ap(void *);
  * parameter: a heap `int` with the hold length in milliseconds, taken by value
  * here so each scheduled shutdown carries its own.
  */
+/**
+ * @brief End the setup access point and restart the board, because onboarding is over.
+ *
+ * Called when a status report shows the credential on the board while the person is
+ * working over the setup access point. The restart is what makes the hand-over to the
+ * home network clean: the board comes back as an ordinary station - access point off,
+ * full route table, HomeKit running - instead of a half-state with the web server
+ * still serving the captive route table. The credential is already in NVS before the
+ * pairing answer is sent, so restarting cannot lose it.
+ *
+ * The web server must have sent its answer first: ap_off_task waits two seconds after
+ * the access point goes down precisely because the request that asked for this may
+ * still be in flight, and the browser needs that answer to draw its landing page.
+ */
+void finish_setup_ap_after_registration()
+{
+  apRebootAfterClose.store(true);
+  if (!apShutdownScheduled.load()) {
+    // Nothing was waiting. Arm a zero-length hold so the same teardown path runs - it
+    // is the one that stops the DNS server, drops the access point and re-picks the
+    // route table.
+    dismiss_setup_ap(0);
+  }
+  apOffRequested.store(true);
+  ESP_LOGI("Main", "Lock registered: closing the setup access point and restarting");
+}
+
 static void ap_off_task(void *arg)
 {
   const int holdMs = *static_cast<int *>(arg);
   delete static_cast<int *>(arg);
 
-  int waited = 0;
-  while (waited < holdMs && !apOffRequested.load()) {
-    vTaskDelay(pdMS_TO_TICKS(1000));
-    waited += 1000;
+  // The deadline, not a countdown, so activity can push it back: while a person is
+  // working with the pairing page - scanning a Key Card, putting the lock into
+  // registration mode - the access point must not disappear under them. Each request
+  // to the lock endpoints extends it (extend_setup_ap_hold).
+  const int64_t startMs = esp_timer_get_time() / 1000;
+  apHoldDeadlineMs.store(startMs + holdMs);
+
+  while (!apOffRequested.load() && esp_timer_get_time() / 1000 < apHoldDeadlineMs.load()) {
+    vTaskDelay(pdMS_TO_TICKS(500));
   }
 
   if (WiFi.status() != WL_CONNECTED) {
@@ -316,6 +379,15 @@ static void ap_off_task(void *arg)
   // dismiss_setup_ap() refuses to schedule a new one.
   apShutdownScheduled.store(false);
   apOffRequested.store(false);
+
+  // A completed registration ends onboarding: restart so the board comes back as an
+  // ordinary station with the normal route table and HomeKit running. The delay above
+  // is what lets the browser keep the answer that told it to show its landing page.
+  if (apRebootAfterClose.exchange(false)) {
+    ESP_LOGI("Main", "Restarting after the registration; the board will be at %s",
+             WiFi.localIP().toString().c_str());
+    esp_restart();
+  }
 
   // A handoff that was started and never landed. The countdown page was served by the
   // access point that has just gone away, and the browser then has to leave it,
@@ -416,6 +488,7 @@ static void start_setup_ap(void *)
 {
   pollHS = false;
   mqttManager->end();
+  mqttUp.store(false);   // brought back by the Wi-Fi callback when the station is up
   webServerManager.end();
   WiFi.mode(WIFI_AP_STA);
   uint8_t mac[6];
@@ -450,11 +523,28 @@ static void start_setup_ap(void *)
 }
 
 std::function<void(int)> lambda = [](int status) {
-  if (status == 1) {
-    char identifier[18];
-    sprintf(identifier, "%.2s%.2s%.2s%.2s%.2s%.2s", HAPClient::accessory.ID, HAPClient::accessory.ID + 3, HAPClient::accessory.ID + 6, HAPClient::accessory.ID + 9, HAPClient::accessory.ID + 12, HAPClient::accessory.ID + 15);
-    mqttManager->begin(std::string(identifier));
-    webServerManager.begin();
+  // HomeSpan reports (connected + 1) / 2, where `connected` counts up across the
+  // process's life: the first connection is 1, the next one 2, then 3. Treating only
+  // the value 1 as "connected" meant every reconnect after the first was ignored -
+  // which is how a board left in access-point mode stayed there, web server on the
+  // captive route table and MQTT down, indefinitely.
+  if (status != 0) {
+    // Started once and once only: neither begin() is idempotent, so a reconnect must
+    // not subscribe MQTT twice or start a second listener on port 80.
+    if (!webServerUp.exchange(true)) {
+      webServerManager.begin();
+    }
+    if (!mqttUp.exchange(true)) {
+      char identifier[18];
+      sprintf(identifier, "%.2s%.2s%.2s%.2s%.2s%.2s", HAPClient::accessory.ID, HAPClient::accessory.ID + 3, HAPClient::accessory.ID + 6, HAPClient::accessory.ID + 9, HAPClient::accessory.ID + 12, HAPClient::accessory.ID + 15);
+      if (!mqttManager->begin(std::string(identifier))) {
+        // Not started (no broker configured). Leave the flag clear so a later
+        // reconnect tries again once a broker exists.
+        mqttUp.store(false);
+      }
+    }
+    // What every reconnect was supposed to do and, before the fix above, did not:
+    // stop the setup access point beaconing once the board is on the home network.
     dismiss_setup_ap(SETUP_AP_GRACE_MS);
   } else if (status == 0){
     // Moved off this stack on purpose; see start_setup_ap().

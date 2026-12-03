@@ -53,6 +53,17 @@ export interface EqivaStatus {
   persistentLink: boolean;
   cccdMode: string;
   followUpInMs?: number;
+  /** Where the board lives on the home network, e.g. `http://10.9.30.144/`. */
+  boardUrl?: string;
+  /** Whether this answer came from a client on the board's own setup access point. */
+  viaSetupAp?: boolean;
+  /**
+   * Present once, on the answer that ends onboarding: the lock is registered and this
+   * page was reached over the setup access point. The board closes that access point
+   * and restarts a second later, so anything the page still needs must be in this
+   * answer.
+   */
+  onboardingComplete?: boolean;
   lastJob: EqivaJob;
   counters: { jobsRun: number; jobsFailed: number; jobsDropped: number };
   memory?: {
