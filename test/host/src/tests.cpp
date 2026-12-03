@@ -11,6 +11,7 @@
 #include <string_view>
 #include <vector>
 
+#include "PairingSlots.hpp"
 #include "SetupFinish.hpp"
 #include "eqiva/crypto.hpp"
 #include "eqiva/framing.hpp"
@@ -444,6 +445,62 @@ void testSessionGuards() {
 // home network (so the person got an error for doing the right thing), and before that
 // ending the network while the page holding the result still needed it. Both shapes are
 // pinned here so the next change answers to a check and not to a door test.
+// Which slot a pairing candidate takes, and what is protected while it waits. The
+// defect this pins: re-registration used to stage the candidate over the confirmed
+// record for the same address (so that a repeated Key Card would not cost a second
+// user id), and a scan or connect failure then discarded that slot - leaving the
+// board with neither the old key nor a new one, and the lock it had been working
+// with unreachable until a fresh registration burned a second user id.
+void testPairingSlotPolicy() {
+  using namespace eqiva::store;
+  const std::array<uint8_t, 6> lockA{0x00, 0x1a, 0x22, 0x18, 0x44, 0xe2};
+  const std::array<uint8_t, 6> lockB{0x00, 0x1a, 0x22, 0x18, 0x44, 0xe3};
+
+  // A credential the lock already accepted is never the staging slot: the candidate
+  // goes beside it, so a failed attempt still has something to discard.
+  std::vector<SlotFacts> records{SlotFacts{true, true, lockA, false}};
+  size_t slot = 0;
+  CHECK(pickStageSlot(records, 4, lockA, slot) == StageSlot::UseFree);
+  CHECK(slot == 1);
+
+  // The old behaviour, expressed as the invariant it broke: no decision may hand
+  // back the index of a confirmed record.
+  for (size_t extra = 0; extra < 2; ++extra) {   // the store fills to 4 records, which is kMaxLocks
+    size_t chosen = 0;
+    const StageSlot decision = pickStageSlot(records, 4, lockA, chosen);
+    CHECK(decision == StageSlot::NoFreeSlot || chosen >= records.size() || !records[chosen].valid ||
+          !records[chosen].hasAddress || records[chosen].pending);
+    records.push_back(SlotFacts{true, true, lockB, false});
+  }
+
+  // A pairing that is still pending for this address is re-staged in its own slot:
+  // a repeated Key Card for an unconfirmed pairing costs no second user id.
+  records.push_back(SlotFacts{true, true, lockA, true});
+  CHECK(pickStageSlot(records, 4, lockA, slot) == StageSlot::ReusePending);
+  CHECK(slot == 3);
+
+  // A full store with nothing pending for that address refuses, rather than
+  // destroying a working credential to make room.
+  std::vector<SlotFacts> full{SlotFacts{true, true, lockA, false}, SlotFacts{true, true, lockB, false},
+                              SlotFacts{true, true, lockB, false}, SlotFacts{true, true, lockB, false}};
+  CHECK(pickStageSlot(full, 4, lockA, slot) == StageSlot::NoFreeSlot);
+
+  // Once the lock confirms the candidate, the credential it replaced goes away -
+  // and only the confirmed one for the same lock. Pending duplicates stay for the
+  // recovery path, other locks stay untouched, the committed slot is never listed.
+  const std::vector<SlotFacts> both{SlotFacts{true, true, lockA, false}, SlotFacts{true, true, lockA, true},
+                                    SlotFacts{true, true, lockB, false}};
+  const auto superseded = supersededOnCommit(both, 1, lockA);
+  CHECK(superseded.size() == 1);
+  CHECK(!superseded.empty() && superseded[0] == 0);
+  CHECK(supersededOnCommit(both, 0, lockA).empty());
+  // Another lock confirming replaces only its own older credential, never this one.
+  CHECK(supersededOnCommit(both, 2, lockB).empty());
+
+  // A first registration replaces nothing.
+  CHECK(supersededOnCommit({SlotFacts{true, true, lockA, true}}, 0, lockA).empty());
+}
+
 void testSetupFinishGate() {
   using namespace setup_finish;
   constexpr std::string_view kAp = "192.168.4.1";
@@ -501,6 +558,7 @@ int main() {
   testStatusDecoding();
   testKeyCardParsing();
   testSessionGuards();
+  testPairingSlotPolicy();
   testSetupFinishGate();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);

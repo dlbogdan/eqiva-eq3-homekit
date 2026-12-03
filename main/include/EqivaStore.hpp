@@ -2,8 +2,12 @@
 
 #include <array>
 #include <cstdint>
-#include <nvs.h>
 #include <string>
+#include <vector>
+
+#include "PairingSlots.hpp"
+
+#include <nvs.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -146,6 +150,9 @@ public:
   /**
    * @brief Reserve a slot for a pairing that has not happened yet.
    *
+   * Never overwrites a credential the lock has already accepted: the candidate
+   * goes beside it and the older one is dropped by commit(), not here.
+   *
    * The candidate key is stored before the request goes out: if power is lost
    * after the lock committed the slot, the reboot still knows which key to try
    * instead of burning another slot.
@@ -172,7 +179,9 @@ private:
   bool loadLocked();
   bool writeCountLocked();
   bool writeRecordLocked(size_t index);
-  int freeSlotLocked() const;
+  // Slot state in the shape the pairing-slot policy reasons about (PairingSlots.hpp);
+  // taken under m_mutex, so the decision and the write see the same store.
+  std::vector<eqiva::store::SlotFacts> slotFactsLocked() const;
   void compactLocked();
 
   mutable SemaphoreHandle_t m_mutex = nullptr;

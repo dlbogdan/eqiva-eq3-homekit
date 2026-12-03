@@ -1,7 +1,9 @@
 #include "EqivaStore.hpp"
+#include "PairingSlots.hpp"
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 #include "esp_log.h"
 
@@ -141,18 +143,6 @@ bool EqivaStore::writeRecordLocked(size_t index) {
   return nvs_commit(m_handle) == ESP_OK;
 }
 
-int EqivaStore::freeSlotLocked() const {
-  for (size_t index = 0; index < kMaxLocks; ++index) {
-    if (index >= m_count) {
-      return static_cast<int>(index);
-    }
-    if (!m_records[index].valid()) {
-      return static_cast<int>(index);
-    }
-  }
-  return -1;
-}
-
 void EqivaStore::compactLocked() {
   size_t kept = 0;
   for (size_t index = 0; index < m_count; ++index) {
@@ -239,6 +229,16 @@ bool EqivaStore::primary(LockRecord &out) const {
   return found;
 }
 
+std::vector<eqiva::store::SlotFacts> EqivaStore::slotFactsLocked() const {
+  std::vector<eqiva::store::SlotFacts> facts;
+  facts.reserve(m_count);
+  for (size_t index = 0; index < m_count; ++index) {
+    const LockRecord &record = m_records[index];
+    facts.push_back(eqiva::store::SlotFacts{record.valid(), record.hasAddress(), record.address, record.pending()});
+  }
+  return facts;
+}
+
 bool EqivaStore::stagePending(const LockRecord &record, size_t &indexOut) {
   if (m_mutex == nullptr) {
     return false;
@@ -253,21 +253,22 @@ bool EqivaStore::stagePending(const LockRecord &record, size_t &indexOut) {
       ESP_LOGE(TAG, "Refusing to stage an incomplete pairing record");
       break;
     }
-    // Re-registering a lock we already hold a credential for reuses its slot,
-    // so a repeated Key Card does not consume a second user id.
-    int slot = -1;
-    for (size_t index = 0; index < m_count; ++index) {
-      if (m_records[index].valid() && m_records[index].hasAddress() && m_records[index].address == record.address) {
-        slot = static_cast<int>(index);
-        break;
-      }
+    // Where the candidate goes, and what is deliberately left alone: a credential the
+    // lock already accepted is never the staging slot, because a re-registration that
+    // fails before it reaches the lock discards what it staged - overwriting the
+    // working record there meant the board was left with neither key (PairingSlots.hpp).
+    // A pending record for the same address is still reused, so a repeated Key Card for
+    // a pairing that never confirmed costs no second user id.
+    size_t slot = kMaxLocks;
+    const auto decision = eqiva::store::pickStageSlot(slotFactsLocked(), kMaxLocks, record.address, slot);
+    if (decision == eqiva::store::StageSlot::NoFreeSlot) {
+      ESP_LOGW(TAG, "No free slot: %zu locks already stored, and none of them is a candidate to overwrite",
+               kMaxLocks);
+      break;
     }
-    if (slot < 0) {
-      slot = freeSlotLocked();
-      if (slot < 0) {
-        ESP_LOGW(TAG, "No free slot: %zu locks already stored", kMaxLocks);
-        break;
-      }
+    if (decision == eqiva::store::StageSlot::ReusePending) {
+      ESP_LOGI(TAG, "Re-staging the pairing already pending for %s in slot %u",
+               eqiva::formatAddress(record.address).c_str(), static_cast<unsigned>(slot));
     }
 
     LockRecord staged = record;
@@ -276,16 +277,16 @@ bool EqivaStore::stagePending(const LockRecord &record, size_t &indexOut) {
     staged.flags |= LockRecord::HasAddress | LockRecord::HasUserKey | LockRecord::Pending;
     staged.reserved = 0;
     m_records[slot] = staged;
-    if (static_cast<size_t>(slot) >= m_count) {
-      m_count = static_cast<size_t>(slot) + 1;
+    if (slot >= m_count) {
+      m_count = slot + 1;
       if (!writeCountLocked()) {
         break;
       }
     }
-    if (!writeRecordLocked(static_cast<size_t>(slot))) {
+    if (!writeRecordLocked(slot)) {
       break;
     }
-    indexOut = static_cast<size_t>(slot);
+    indexOut = slot;
     stored = true;
     ESP_LOGI(TAG, "Staged pairing for %s as slot %u, awaiting lock confirmation",
              eqiva::formatAddress(staged.address).c_str(), static_cast<unsigned>(slot));
@@ -320,8 +321,27 @@ bool EqivaStore::commit(size_t index, const eqiva::Credentials &credentials, con
       break;
     }
     stored = true;
+    const std::array<uint8_t, 6> address = record.address;
     ESP_LOGI(TAG, "Lock %u registered: user id %u, credential confirmed", static_cast<unsigned>(index),
              record.userId);
+
+    // Only now is the credential it replaced dropped: until this point a failed
+    // attempt had to leave the working one in place. One record per lock once the
+    // lock has confirmed the new one.
+    const auto superseded = eqiva::store::supersededOnCommit(slotFactsLocked(), index, address);
+    for (size_t other : superseded) {
+      ESP_LOGW(TAG, "Forgetting the credential slot %u that %s just replaced", static_cast<unsigned>(other),
+               eqiva::formatAddress(address).c_str());
+      m_records[other] = LockRecord{}.clear();
+    }
+    if (!superseded.empty()) {
+      // Compaction can move slots, so the index the caller staged under is no
+      // longer meaningful past this point; every later lookup goes by address.
+      compactLocked();
+      if (!writeCountLocked()) {
+        ESP_LOGE(TAG, "Could not persist the lock list after replacing a credential");
+      }
+    }
   } while (false);
   xSemaphoreGive(m_mutex);
   return stored;
