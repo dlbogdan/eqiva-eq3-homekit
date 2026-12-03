@@ -104,18 +104,15 @@ hand-over, the pairing in Safari) are each measured. What the phone sees, in ord
    or two away. The phone only has to be talking to the board.
 2. Join the board's access point (`HK_…`, password from **Misc** if you changed it).
    iOS opens its own portal window.
-3. If the board has no network yet: enter the home Wi-Fi credentials and save. The
-   board associates **before** it answers, then the page reloads and shows one
-   button, **Register the lock in Safari**. The access point stays up - nothing
-   closes it on a timer, and nothing closes it because the board got onto your
-   network.
-   - **Already have a lock on this board?** There is nothing to register, so the
-     portal does not send you to the lock page. It moves itself to the board's
-     **ending page** (`http://192.168.4.1/go`) - no button to find - and that page
-     names the board's home address, counts, and opens it for you. The board closes
-     its access point and restarts while the countdown runs. Skip steps 5-7.
-4. Tap it. iOS offers to open the link in Safari (measured 2026-12-02: it does so
-   straight away, no copy-paste). Safari loads `http://192.168.4.1/eqiva` - the
+3. Enter the home Wi-Fi credentials and save. **Wi-Fi setup complete.** shows
+   one link. The access point stays up while you tap the link and accept iOS's
+   **Open in Safari** prompt.
+   - **Already have a lock on this board?** Tap **Continue to main setup**.
+     Once Safari loads the page, that page asks the board to finish the setup; it
+     closes its access point and restarts. Safari opens the dashboard when it
+     answers on the home network.
+4. For a fresh lock setup, tap **Continue to lock registration**. Safari loads
+   `http://192.168.4.1/eqiva` - the
    **access point's** address, deliberately: while the phone is on that access point
    your home-network address cannot be reached, because the board does not forward
    between its two interfaces. `192.168.4.1` keeps working after the board joins your
@@ -125,16 +122,18 @@ hand-over, the pairing in Safari) are each measured. What the phone sees, in ord
 6. Tap **Scan Key Card**. The phone's own camera sheet opens. Fill the frame with
    the QR, shoot. The page decodes it on the phone and shows the address and serial
    it is about to register.
-7. Tap **Register** and wait about ten seconds. The lock beeps; the card then
-   reports the user id the lock assigned. That registration is the end of the
-   onboarding: the page moves itself to the board's ending page (`/go`), which
-   names `http://<board-ip>/`, counts while the board closes its access point,
-   restarts and your phone finds your own network, then opens that address. The
-   address is on screen, as a button and as copyable text, before anything moves.
+7. Tap **Register** and wait for the lock to beep. Once the board saves the
+   confirmed credential, Safari shows **Lock registered** on the same page. That page
+   then asks the board to finish the setup (`POST /setup/finish`): the access point
+   closes, the board restarts, and Safari waits for `http://<board-ip>/` to answer and
+   opens it. The **Open main setup** link is there the whole time, so a slow phone can
+   always take the address itself.
 
-One case that is not designed yet, and is left plain rather than half-handled: if the
-board has no address on your network - no credentials, or a DHCP problem - the landing
-card says so and offers nothing.
+One case that stays plain rather than clever: if the board has no address on your
+network - wrong credentials, or a DHCP problem - the finish request is refused, the
+board keeps its access point up and does not restart, and the page says the board is
+not answering at the address it was given. There is no point handing anyone to an
+address that does not exist.
 
 Door-only, no home network involved at all: join `HK_…` and open
 `http://192.168.4.1/eqiva` in Safari. **Not** `http://<board-ip>`: raising the
@@ -152,9 +151,12 @@ Two rules that came from measuring rather than guessing:
   else. Links with `target="_blank"` or `target="_system"` do **not** escape that
   window; the hand-off that does work is the board answering Apple's connectivity
   probe as connected, which is what the success panel triggers.
-- The setup access point is not simply disabled after setup: Misc -> **Start AP**
-  raises it deliberately, and it then stays up until a registration completes over it.
-  No clock closes it, and no clock raises it.
+- Misc → **Start AP** raises the setup access point deliberately. It ends on one
+  event, never a clock: the browser's explicit `POST /setup/finish`, sent by a page
+  that already holds the board's home-network address. It used to end from a status
+  poll as well, and that failed at the door (2026-12-03) - the reboot was scheduled by
+  a GET, so the network went away before the page holding the result had anywhere to
+  go.
 - What is **not** true: that it returns by itself whenever the station is down. This
   HomeSpan build only considers it during boot, under its own conditions
   (`components/HomeSpan/upstream/src/HomeSpan.cpp`); a station that drops later leaves
