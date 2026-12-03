@@ -115,9 +115,9 @@ pairing in Safari) are each measured. What the phone sees, in order:
    (measured at the door, 2026-12-03). Same link whether or not a lock is on the board.
 4. The page that opens asks the board to finish (`POST /setup/finish`, same origin): the
    access point closes, the board restarts as an ordinary station, and your phone goes
-   back to your own Wi-Fi. The page then waits for the board to answer on its
-   home-network address and opens it by itself, with **Open main setup** on screen the
-   whole time. A fresh board is sent on to the lock page from there; a board that
+   back to your own Wi-Fi. The board's reply names the address to continue on - the lease
+   it holds at that moment - and the page then waits for that address to answer and opens
+   it by itself, with **Open main setup** on screen the whole time. A fresh board is sent on to the lock page from there; a board that
    already has a lock shows its dashboard. Same address, both cases.
 5. Hold the lock's button until it signals registration mode (step 3 below).
 6. Tap **Scan Key Card**. The phone's own camera sheet opens. Fill the frame with

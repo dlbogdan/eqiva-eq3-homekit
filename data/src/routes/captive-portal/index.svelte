@@ -80,11 +80,20 @@
 	// reached over the access point, and it hands the browser to the home-network
 	// address only after the access point is gone and the phone has roamed.
 	const apOrigin = $derived(apHost && (apHost.startsWith('http://') ? apHost : `http://${apHost}`));
-	const lanUrl = $derived(
-		acquiredIP && acquiredIP !== '0.0.0.0' ? `http://${acquiredIP}/` : ''
-	);
 	const continueUrl = $derived(apOrigin ? `${apOrigin}/captive-portal?continue=1` : '');
 	let continueError = $state('');
+	// Where the setup continues: the board's address on the home network, taken from the
+	// board's own answer to the finish request rather than from anything in the URL. The
+	// link that opens this page is the access point's address and deliberately carries no
+	// address of its own: the access point's answer names the lease it holds at that
+	// moment, which is the one address that still exists after the access point closes
+	// (measured at the door, 2026-12-03: a page that decided from the URL alone told the
+	// person "your network did not give the board an address" while the board held
+	// 10.9.30.144 and closed its access point half a second later).
+	let boardUrl = $state('');
+	const readyUrl = $derived(boardUrl
+		? `${boardUrl.endsWith('/') ? boardUrl : boardUrl + '/'}setup/ready`
+		: '');
 
 	onMount(() => {
 		if (!continuingToSetup) return;
@@ -96,10 +105,14 @@
 		// before it closes that network.
 		void fetch('/setup/finish', { method: 'POST' })
 			.then(async (response) => {
+				const result = await response.json().catch(() => ({}));
 				if (!response.ok) {
-					const result = await response.json().catch(() => ({}));
 					throw new Error(result.error ?? 'The board refused to finish the setup.');
 				}
+				if (!result.boardUrl) {
+					throw new Error('The board did not say where to continue.');
+				}
+				boardUrl = result.boardUrl;
 			})
 			.catch((err) => {
 				continueError = err instanceof Error ? err.message : 'The board refused to finish the setup.';
@@ -296,19 +309,22 @@
 	<div class="card-body">
 		{#if continuingToSetup}
 			<h2 class="card-title">Wi-Fi setup complete.</h2>
-			<p class="text-sm text-base-content/70">
-				The board closed its access point and is restarting on your network. Your
-				phone goes back to your own Wi-Fi.
-			</p>
-			{#if continueError}
+			{#if boardUrl}
+				<p class="text-sm text-base-content/70">
+					The board closed its access point and is restarting on your network.
+					Your phone goes back to your own Wi-Fi.
+				</p>
+				<SetupContinue {boardUrl} {readyUrl} />
+			{:else if continueError}
 				<p role="alert">{continueError}</p>
 				<a class="link link-primary" href="?continue=1">Try again</a>
-			{:else if lanUrl}
-				<SetupContinue boardUrl={lanUrl} readyUrl={`${lanUrl}setup/ready`} />
+				<p class="text-sm text-base-content/60">
+					The board kept its access point up, so everything is still here:
+					<a class="link" href="/eqiva">register the lock</a> or set anything
+					else on this page.
+				</p>
 			{:else}
-				<p>Your network did not give the board an address, so its access point
-				stays up: there is nothing to hand you over to.</p>
-				<a class="link link-primary" href="/eqiva">Register the lock here</a>
+				<p role="status">Asking the board to finish the setup&hellip;</p>
 			{/if}
 		{:else if saved && continueUrl}
 			<h2 class="card-title">Wi-Fi setup complete.</h2>
