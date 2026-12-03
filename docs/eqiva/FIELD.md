@@ -106,6 +106,10 @@ person saw, not what the code is expected to do. What the phone sees, in order:
    or two away. The phone only has to be talking to the board.
 2. Join the board's access point (`HK_…`, password from **Misc** if you changed it).
    iOS opens its own portal window.
+   The access point is up at boot whenever the board holds no Wi-Fi credentials - a fresh board,
+   or one after **Reset Wi-Fi** - and that is the designed path, not a fault (BENCH check 30). A
+   board that already has credentials boots as a plain station with no access point at all;
+   **Start AP** in the web UI raises one without forgetting your network.
 3. Enter the home Wi-Fi credentials and save. **Wi-Fi setup complete.** and one link:
    **Continue to main setup**. Tap it and accept iOS's **Open in Safari**.
    - It points at `http://192.168.4.1/eqiva?continue=1`, and both halves of that are
