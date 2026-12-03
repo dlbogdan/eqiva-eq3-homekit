@@ -59,6 +59,9 @@ idf.py build
 # Protocol layer, no hardware needed
 cmake -S test/host -B build-host && cmake --build build-host
 ./build-host/eqiva_host_tests
+
+# Front-end flow logic, no hardware and no browser needed
+./scripts/check-web-eq3.sh
 ```
 
 ## Results
@@ -72,6 +75,7 @@ cmake -S test/host -B build-host && cmake --build build-host
 | 2026-12-01 | same, target `esp32` with upstream `with_ota.csv` | App `0x1dee50` (1,961,552 B), 4,528 B free |
 | 2026-12-01 | current EQIVA app including BLE memory reservation and Wi-Fi diagnostics, `esp32` | App build passed; `0x1df7c0` of `0x1e0000` bytes, 2,112 B free. Not hardware-tested. |
 | 2026-12-01 | first flash, ProS3, `CONFIG_SPIRAM_MODE_OCT=y` | Boot aborts at PSRAM init: `octal_psram: PSRAM chip is not connected, or wrong PSRAM line mode` then `cpu_start: Failed to init external RAM!`, in a reboot loop. The ProS3's 8 MB PSRAM is quad, so the image was rebuilt with `CONFIG_SPIRAM_MODE_QUAD=y` |
+| 2026-12-03 | Wi-Fi onboarding page logic, `test/web/handoff_flow_test.mjs` | 38 checks, 0 failures; fails when the continue link moves back to `/` and when `?continue=1` stops starting the hand-over |
 
 ## ProS3 bring-up — 2026-12-01
 
