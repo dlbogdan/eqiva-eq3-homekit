@@ -15,7 +15,7 @@ const SERIAL_LEN = 10;
 const hex = (value: string) => /^[0-9A-F]+$/.test(value);
 const serialChar = (c: string) => /[0-9A-Z]/.test(c);
 // Both cards seen so far print the same 10-character form under the QR: three
-// letters and seven digits (AAA0000000, REI0000000). Anything else of that
+// letters and seven digits (AAA0000000, BBB1111111 - synthetic). Anything else of that
 // length is not claimed to be a serial, so a mistyped code keeps the general
 // "unrecognised" message instead of a confident wrong explanation.
 const looksLikeVendorSerial = (value: string) => /^[A-Z]{3}[0-9]{7}$/.test(value);

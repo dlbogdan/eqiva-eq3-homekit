@@ -83,7 +83,9 @@ Expect `reg=false conf=false pend=false state=never`.
 
 On the phone, in the eQ-3 app: open the lock → Key Card / share → **copy** the QR
 payload. The payload is `M<12 hex address>K<32 hex card key><10 char serial>`;
-real cards carry a serial like `AAA0000000`. Confirmed on real cards, e.g.
+real cards carry a serial like `AAA0000000`. The example below is **synthetic** (an all-zero
+address, a counting card key, a placeholder serial): it shows the shape and nothing else, so
+no real credential lives in this guide or in its history.
 
 ```
 M001A22000000K000102030405060708090A0B0C0D0E0FREI0000000
