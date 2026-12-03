@@ -5,8 +5,7 @@
 	import { saveCaptivePortalConfig, scanWiFi } from '$lib/services/api';
 	import type { CaptivePortalConfig, WiFiNetwork, EthConfig, NfcGpioPinsPreset } from '$lib/types/api';
 	import HardwareConfig from '$lib/components/HardwareConfig.svelte';
-	import SetupContinue from '$lib/components/SetupContinue.svelte';
-    import { diff } from '$lib/utils/objDiff';
+	    import { diff } from '$lib/utils/objDiff';
 
 	const colorOptions = [
 		{ value: 0, label: 'Tan', class: 'bg-[#ddd5cc] text-[#3E2723]' },
@@ -58,7 +57,6 @@
 	// load is the one that follows a successful save, which cannot change later.
 	// svelte-ignore state_referenced_locally
 	let saved = $state(acquiredIP !== '' && acquiredIP !== '0.0.0.0');
-	const continuingToSetup = handoff?.get('continue') === '1';
 	// Whoever served this page. The access point's address while the board is in
 	// configuration mode, the board's own LAN address afterwards; hard-coding
 	// 192.168.4.1 would be a lie the moment the board has joined a network.
@@ -71,53 +69,22 @@
 	// svelte-ignore state_referenced_locally
 	let saveMessage = $state(saved ? 'Configuration saved successfully.' : '');
 
-	// The link goes to the access point's address, and that is forced: the board does
-	// not forward between its two interfaces (CONFIG_LWIP_IP_FORWARD is unset), so while
-	// the phone is still associated with the setup access point the home-network address
-	// is unreachable from it - confirmed twice, the blank "waiting to respond" page on
-	// 2026-12-02 and, at the door on 2026-12-03, a continue link to `http://<board-ip>/`
-	// that no phone on the access point could open. So the page that ends the visit is
-	// reached over the access point, and it hands the browser to the home-network
-	// address only after the access point is gone and the phone has roamed.
+	// The link the person taps. Two things about it are measured, not chosen:
+	//
+	// - It is the **access point's** address, because the board does not forward between
+	//   its two interfaces (CONFIG_LWIP_FORWARD is unset), so while the phone is still
+	//   associated with the setup access point the home-network address cannot be opened
+	//   from it at all - twice confirmed: the blank "waiting to respond" page on
+	//   2026-12-02, and a continue link to `http://<board-ip>/` that no phone on the
+	//   access point could open, at the door on 2026-12-03.
+	// - It is a real link, and the tap on it is the step that leaves iOS's captive window
+	//   for Safari. A navigation the page performs itself does not: measured on the phone
+	//   the same day, a page reached by a scripted redirect still read
+	//   `captive.apple.com` / **Captive Wi-Fi**. So nothing here moves the browser; the
+	//   hand-off is `?continue=1`, and the app at that address does the ending and the
+	//   waiting, in the page the person wants to be in.
 	const apOrigin = $derived(apHost && (apHost.startsWith('http://') ? apHost : `http://${apHost}`));
-	const continueUrl = $derived(apOrigin ? `${apOrigin}/captive-portal?continue=1` : '');
-	let continueError = $state('');
-	// Where the setup continues: the board's address on the home network, taken from the
-	// board's own answer to the finish request rather than from anything in the URL. The
-	// link that opens this page is the access point's address and deliberately carries no
-	// address of its own: the access point's answer names the lease it holds at that
-	// moment, which is the one address that still exists after the access point closes
-	// (measured at the door, 2026-12-03: a page that decided from the URL alone told the
-	// person "your network did not give the board an address" while the board held
-	// 10.9.30.144 and closed its access point half a second later).
-	let boardUrl = $state('');
-	const readyUrl = $derived(boardUrl
-		? `${boardUrl.endsWith('/') ? boardUrl : boardUrl + '/'}setup/ready`
-		: '');
-
-	onMount(() => {
-		if (!continuingToSetup) return;
-		// This page is the proof the hand-off landed: it is open in the browser. So the
-		// access point has nothing left to do, whether or not a lock is registered - the
-		// board serves the lock page and every other setting on its home-network address.
-		// The request is relative, and this page is only reachable over the access point
-		// while the phone is on it, which is exactly the origin the board requires
-		// before it closes that network.
-		void fetch('/setup/finish', { method: 'POST' })
-			.then(async (response) => {
-				const result = await response.json().catch(() => ({}));
-				if (!response.ok) {
-					throw new Error(result.error ?? 'The board refused to finish the setup.');
-				}
-				if (!result.boardUrl) {
-					throw new Error('The board did not say where to continue.');
-				}
-				boardUrl = result.boardUrl;
-			})
-			.catch((err) => {
-				continueError = err instanceof Error ? err.message : 'The board refused to finish the setup.';
-			});
-	});
+	const continueUrl = $derived(apOrigin ? `${apOrigin}/?continue=1` : '');
 
 	// Derived values for NFC/Ethernet presets
 	let nfcPresets : NfcGpioPinsPreset = $derived(route.meta.captivePortalData?.nfcPresets ?? { presets: [] });
@@ -307,26 +274,7 @@
 
 <div class="card bg-base-200 shadow-xl border border-base-300">
 	<div class="card-body">
-		{#if continuingToSetup}
-			<h2 class="card-title">Wi-Fi setup complete.</h2>
-			{#if boardUrl}
-				<p class="text-sm text-base-content/70">
-					The board closed its access point and is restarting on your network.
-					Your phone goes back to your own Wi-Fi.
-				</p>
-				<SetupContinue {boardUrl} {readyUrl} />
-			{:else if continueError}
-				<p role="alert">{continueError}</p>
-				<a class="link link-primary" href="?continue=1">Try again</a>
-				<p class="text-sm text-base-content/60">
-					The board kept its access point up, so everything is still here:
-					<a class="link" href="/eqiva">register the lock</a> or set anything
-					else on this page.
-				</p>
-			{:else}
-				<p role="status">Asking the board to finish the setup&hellip;</p>
-			{/if}
-		{:else if saved && continueUrl}
+		{#if saved && continueUrl}
 			<h2 class="card-title">Wi-Fi setup complete.</h2>
 			<p class="text-sm text-base-content/70">
 				The board is on your network at <span class="font-mono select-all">http://{acquiredIP}/</span>.

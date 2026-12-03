@@ -3,6 +3,7 @@
 	import { onMount, onDestroy } from 'svelte';
 	import { getLoadingState, systemInfo, updateSystemInfo } from '$lib/stores/system.svelte.js';
 	import { initTheme, logoSrc } from '$lib/stores/theme.svelte.js';
+	import { setupHandoff } from '$lib/stores/setupHandoff.svelte';
 	import ws, { type WebSocketEvent } from '$lib/services/ws.js';
 	import Logo from '$lib/assets/favicon.png';
 	import NavigationMenu from '$lib/components/NavigationMenu.svelte';
@@ -16,7 +17,12 @@
   let drawerOpen = $state(false);
 	let unsubscribeMessages : (() => void) | null = null;
 
-  const isCaptivePortal = $derived(route.pathname.startsWith('/captive-portal'));
+  // The stripped surface: no navigation, no WebSocket. It serves the captive portal
+  // page, and it also serves the app while the Wi-Fi hand-over is running - over the
+  // board's access point the pages the navigation links to are not served at all, so
+  // offering them mid-hand-over is offering a dead link.
+  const isSetupSurface = $derived(route.pathname.startsWith('/captive-portal')
+    || setupHandoff.phase !== 'idle');
 
   /** Validate and append a single log entry from the WebSocket stream. */
   function pushLog(data: any) {
@@ -37,7 +43,7 @@
 	onMount(() => {
     initTheme();
 
-    if (isCaptivePortal) return;
+    if (isSetupSurface) return;
 
 		if (ws) {
 			ws.connect();
@@ -76,7 +82,7 @@
 	<title>HomeKey-ESP32</title>
 </svelte:head>
 
-{#if isCaptivePortal}
+{#if isSetupSurface}
   <!-- Captive Portal: Minimal layout without navbar/sidebar -->
   {@render children()}
 {:else}

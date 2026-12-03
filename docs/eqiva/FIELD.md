@@ -107,18 +107,27 @@ pairing in Safari) are each measured. What the phone sees, in order:
 2. Join the board's access point (`HK_…`, password from **Misc** if you changed it).
    iOS opens its own portal window.
 3. Enter the home Wi-Fi credentials and save. **Wi-Fi setup complete.** and one link:
-   **Continue to main setup**. It points at the **access point's** address
-   (`http://192.168.4.1/captive-portal?continue=1`), and that is forced rather than
-   chosen: the board does not forward between its two interfaces, so while the phone is
-   still associated with the setup access point the home-network address is not
-   reachable from it at all - a link to `http://<board-ip>/` is a page that never loads
-   (measured at the door, 2026-12-03). Same link whether or not a lock is on the board.
-4. The page that opens asks the board to finish (`POST /setup/finish`, same origin): the
-   access point closes, the board restarts as an ordinary station, and your phone goes
-   back to your own Wi-Fi. The board's reply names the address to continue on - the lease
-   it holds at that moment - and the page then waits for that address to answer and opens
-   it by itself, with **Open main setup** on screen the whole time. A fresh board is sent on to the lock page from there; a board that
-   already has a lock shows its dashboard. Same address, both cases.
+   **Continue to main setup**. Tap it and accept iOS's **Open in Safari**.
+   - It points at the **access point's** address, `http://192.168.4.1/?continue=1`, and
+     that is forced rather than chosen: the board does not forward between its two
+     interfaces, so while the phone is still on the setup access point the home-network
+     address is not reachable from it at all - a link to `http://<board-ip>/` is a page
+     that never loads (measured at the door, 2026-12-03).
+   - **The tap is the hand-off; nothing else can be.** A page that navigates itself stays
+     inside iOS's captive window - measured the same day, a page reached by the page's own
+     countdown redirect still read `captive.apple.com` / **Captive Wi-Fi**, and that window
+     closed when the access point closed. So there is no countdown and no auto-redirect
+     here: they cannot reach Safari, and they pre-empt the one gesture that does.
+   - The link is the **app itself**, carrying `?continue=1`. There is no waiting page in
+     front of it: that was one screen too many, and on a phone a screen that could end up
+     stranded with no network.
+4. The app, in Safari, is what finishes the setup. It posts `POST /setup/finish` (same
+   origin, so it still reaches the board over the access point while that is the only path
+   to it); the access point closes, the board restarts as an ordinary station, and your
+   phone goes back to your own Wi-Fi. The board's reply names the address to continue on -
+   the lease it holds at that moment - and the app waits for that address to answer and
+   opens it by itself, saying what it is waiting for. A fresh board is sent on to the lock
+   page from there; a board that already has a lock shows its dashboard.
 5. Hold the lock's button until it signals registration mode (step 3 below).
 6. Tap **Scan Key Card**. The phone's own camera sheet opens. Fill the frame with
    the QR, shoot. The page decodes it on the phone and shows the address and serial
@@ -135,8 +144,10 @@ registers a lock in that state.
 
 Door-only, no home network involved at all: join `HK_…` and open
 `http://192.168.4.1/eqiva` in Safari. **Not** `http://<board-ip>`: raising the
-access point with `Start AP` drops the board's own Wi-Fi connection (BENCH check 19),
-so while it is up the home-network address answers nothing.
+access point with `Start AP` drops the board's own Wi-Fi connection: HomeSpan's `A`
+command calls `WiFi.disconnect()` whenever credentials are stored, before the access
+point comes up (BENCH check 19), so while it is up the home-network address answers
+nothing.
 
 Two rules that came from measuring rather than guessing:
 

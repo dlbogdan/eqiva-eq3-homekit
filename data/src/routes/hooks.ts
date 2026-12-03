@@ -1,6 +1,7 @@
 import type { Hooks } from 'sv-router';
 import type { HKInfo } from '$lib/types/api';
 import { setLoadingState } from '$lib/stores/system.svelte';
+import { startSetupHandoff } from '$lib/stores/setupHandoff.svelte';
 import { navigate } from 'sv-router/generated';
 
 declare module 'sv-router' {
@@ -49,6 +50,16 @@ async function loadRegistered(): Promise<boolean | null> {
 export default {
   async beforeLoad({ meta, pathname }) {
     if (pathname !== '/') {
+      return;
+    }
+    // `http://<board>/` opened from the setup access point's landing page means: end
+    // that access point and follow the board onto the home network. It is handled here,
+    // before the dashboard is loaded, because on the access point the dashboard's
+    // endpoints are not even served - and because the page the person should be looking
+    // at is this one, with the hand-over running in it, not a second landing page.
+    const query = typeof window === 'undefined' ? null : new URLSearchParams(window.location.search);
+    if (query?.get('continue') === '1') {
+      startSetupHandoff();
       return;
     }
     setLoadingState(true);
