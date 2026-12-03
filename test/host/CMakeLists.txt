@@ -42,6 +42,9 @@ add_custom_command(
 
 add_executable(eqiva_host_tests ${CMAKE_CURRENT_SOURCE_DIR}/src/tests.cpp ${CMAKE_CURRENT_BINARY_DIR}/vectors.hpp)
 target_include_directories(eqiva_host_tests PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+# For SetupFinish.hpp: the one firmware decision that is decided in a header so it can
+# be checked here as well as in the firmware.
+target_include_directories(eqiva_host_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../main/include)
 target_link_libraries(eqiva_host_tests PRIVATE eqiva_core)
 target_compile_options(eqiva_host_tests PRIVATE -Wall -Wextra)
 

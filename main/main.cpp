@@ -387,8 +387,8 @@ std::function<void(int)> lambda = [](int status) {
     // Deliberately nothing about the setup access point here. The station being up is
     // not evidence about what a person at a phone is doing, and this callback used to
     // close the access point on exactly that reasoning: that is what took the network
-    // away from a pairing page in progress. The access point ends when a registration
-    // completes over it or the browser continues after Wi-Fi setup.
+    // away from a pairing page in progress. The access point ends when the Wi-Fi setup
+    // landing page reaches the browser and asks for it (handleFinishWifiSetup).
   } else if (status == 0){
     // Moved off this stack on purpose; see start_setup_ap().
     if (apStartInProgress.exchange(true)) {

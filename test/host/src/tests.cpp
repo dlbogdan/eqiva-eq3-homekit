@@ -8,8 +8,10 @@
 #include <cstdio>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "SetupFinish.hpp"
 #include "eqiva/crypto.hpp"
 #include "eqiva/framing.hpp"
 #include "eqiva/key_card.hpp"
@@ -437,8 +439,55 @@ void testSessionGuards() {
   CHECK(session.localCounter() == 2);
 }
 
-}  // namespace
+// The gate that closes the setup access point, run outside the firmware. It has twice
+// gone the wrong way at the bench: once refusing a phone that had already roamed to the
+// home network (so the person got an error for doing the right thing), and before that
+// ending the network while the page holding the result still needed it. Both shapes are
+// pinned here so the next change answers to a check and not to a door test.
+void testSetupFinishGate() {
+  using namespace setup_finish;
+  constexpr std::string_view kAp = "192.168.4.1";
+  constexpr std::string_view kLan = "10.9.30.144";
 
+  // The normal visit: the phone is still associated with the setup access point, so the
+  // page asking for it is served from the access point's address.
+  CHECK(decide({kAp, true, true}, kAp, kLan).action == Action::Finish);
+  // The same page reached over the home network, after the phone roamed (or after the
+  // person switched networks by hand). Refusing this is what left a person staring at
+  // "not ready to finish" on 2026-12-03.
+  CHECK(decide({kLan, true, true}, kAp, kLan).action == Action::Finish);
+  CHECK(decide({"10.9.30.144:80", true, true}, kAp, kLan).action == Action::Finish);
+  CHECK(decide({"192.168.4.1:80", true, true}, kAp, kLan).action == Action::Finish);
+
+  // Door-only: the board never got an address, so there is nothing to hand over to and
+  // the access point has to stay up. This is the only refusal the flow should ever show.
+  Decision noLease = decide({"192.168.4.1", true, false}, kAp, "0.0.0.0");
+  CHECK(noLease.action == Action::Refuse);
+  CHECK(std::string_view(noLease.message) == "The board is not on your network yet");
+  // Same, when the station associated but DHCP never answered.
+  CHECK(decide({"192.168.4.1", true, true}, kAp, "0.0.0.0").action == Action::Refuse);
+
+  // Nobody put network settings into this board in this session - the access point was
+  // raised by hand - so closing it would strand the person on neither network.
+  Decision noSave = decide({"192.168.4.1", false, true}, kAp, kLan);
+  CHECK(noSave.action == Action::Refuse);
+  CHECK(std::string_view(noSave.reason).find("no Wi-Fi save") == 0);
+
+  // A page that is not ours, however it arrived: another host on the network, or the
+  // captive window's own host.
+  CHECK(decide({"10.9.30.99", true, true}, kAp, kLan).action == Action::Refuse);
+  CHECK(decide({"captive.apple.com", true, true}, kAp, kLan).action == Action::Refuse);
+  CHECK(decide({"", true, true}, kAp, kLan).action == Action::Refuse);
+  // Only an exact address counts: 10.9.30.1 must not be taken for 10.9.30.144.
+  CHECK(!hostIs("10.9.30.14", "10.9.30.1"));
+  CHECK(!hostIs("10.9.30.1445", "10.9.30.144"));
+  // Once the access point is gone its address identifies nothing, and a request with no
+  // Host header must not be read as coming from it.
+  CHECK(!hostIs("0.0.0.0", "0.0.0.0"));
+  CHECK(decide({"192.168.4.1", true, true}, "0.0.0.0", kLan).action == Action::Refuse);
+}
+
+}  // namespace
 int main() {
   testAesKnownAnswer();
   testCryptoVectors();
@@ -452,6 +501,7 @@ int main() {
   testStatusDecoding();
   testKeyCardParsing();
   testSessionGuards();
+  testSetupFinishGate();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

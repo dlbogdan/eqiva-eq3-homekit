@@ -19,6 +19,7 @@
 #include "NfcManager.hpp"
 #include "ReaderDataManager.hpp"
 #include "SetupAp.hpp"
+#include "SetupFinish.hpp"
 #include "cJSON.h"
 #include "config.hpp"
 #include "esp_chip_info.h"
@@ -48,6 +49,7 @@
 #include <esp_tls_crypto.h>
 #include <stdbool.h>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "JsonGuard.hpp"
 
@@ -1562,29 +1564,20 @@ esp_err_t WebServerManager::handleFinishWifiSetup(httpd_req_t *req) {
     httpd_req_get_hdr_value_str(req, "Host", finishHost, hostLen + 1);
   }
 
-  // The page asking is one of ours and it is loaded in a browser, which is all the
-  // evidence anyone needs that the access point has done its job. Deliberately not a
-  // check that the request came to the access point's address: a phone that has already
-  // roamed to the home network reaches this page over its own Wi-Fi (measured at the
-  // door, 2026-12-03, when the person switched networks by hand and reloaded), and
-  // refusing then is a refusal to close a network that closing helps nothing - it only
-  // leaves the person staring at an error. The Host header still has to name one of
-  // the board's own addresses: that is what says the browser reached the board, rather
-  // than something pretending to be a page of ours.
-  const bool hostIsOurs = std::string(finishHost) == ap || std::string(finishHost) == lan ||
-      (hostLen > 0 && finishHost[0] != '\0' && strncmp(finishHost, ap.c_str(), ap.size()) == 0 && finishHost[ap.size()] == ':') ||
-      (hostLen > 0 && finishHost[0] != '\0' && strncmp(finishHost, lan.c_str(), lan.size()) == 0 && finishHost[lan.size()] == ':');
-  const bool stationUp = WiFi.status() == WL_CONNECTED && lan != "0.0.0.0";
-  const bool handoffSeen = captiveHandoffDone.load();
+  const setup_finish::Conditions conditions{
+      std::string_view(finishHost),
+      captiveHandoffDone.load(),
+      WiFi.status() == WL_CONNECTED && lan != "0.0.0.0"};
+  const setup_finish::Decision decision = setup_finish::decide(conditions, ap, lan);
 
   ESP_LOGI(TAG, "Finish requested: host='%s' lan=%s ap=%s mode=%d apClients=%d handoff=%d station=%d",
            finishHost, lan.c_str(), ap.c_str(), static_cast<int>(WiFi.getMode()),
-           WiFi.softAPgetStationNum(), static_cast<int>(handoffSeen), static_cast<int>(stationUp));
+           WiFi.softAPgetStationNum(), static_cast<int>(conditions.handoffSeen),
+           static_cast<int>(conditions.stationHasAddress));
 
-  if (!handoffSeen || !stationUp || !hostIsOurs) {
-    ESP_LOGW(TAG, "Refusing to finish the setup: handoffSeen=%d stationHasAddress=%d hostIsOurs=%d",
-             static_cast<int>(handoffSeen), static_cast<int>(stationUp), static_cast<int>(hostIsOurs));
-    return sendJsonError(req, "The board is not on your network yet", "409 Conflict");
+  if (decision.action == setup_finish::Action::Refuse) {
+    ESP_LOGW(TAG, "Refusing to finish the setup: %s", decision.reason);
+    return sendJsonError(req, decision.message, "409 Conflict");
   }
 
   // Whether a lock is on the board does not enter into it. The person has reached the
@@ -1855,15 +1848,17 @@ void WebServerManager::captivePortalSaveTask(void *pvParameters) {
     JsonBuilder res = JsonBuilder::object();
     res.addBool("success", true);
     res.addString("message", "Configuration saved successfully.");
-    // The address this very page is being served from. Absolute and named here
-    // rather than derived in the page, because inside iOS's captive-network window
-    // the document's host is Apple's: a relative href in that window copies out as
-    // `http://captive.apple.com/join` - a link to Apple. Measured on the bench
-    // (2026-12-02): tapping it still reached the board (that window resolves names
-    // through our DNS), but copying it and pasting it into Safari was useless. The
-    // page no longer links to it - the landing link is the board's home-network
-    // address, which outlives the access point - but it comes back in the answer
-    // because "which origin served this page" is the question a run log asks.
+    // The address this very page is being served from, and the only one the phone can
+    // certainly reach at this moment: the page offered after the save links to it,
+    // because the board does not forward between its two interfaces, so a home-network
+    // address is unreachable from a phone that is still associated with the access point
+    // (measured at the door, 2026-12-03, when such a link was a page that never loaded).
+    //
+    // Absolute and named by the board rather than derived in the page, because inside
+    // iOS's captive-network window the document's host is Apple's: a relative href there
+    // copies out as `http://captive.apple.com/join` - a link to Apple. Measured on the
+    // bench (2026-12-02): tapping it still reached the board (that window resolves names
+    // through our DNS), but copying it and pasting it into Safari was useless.
     const std::string apUrl = std::string("http://") + WiFi.softAPIP().toString().c_str();
 
     // Says whether a lock is already on the board. Reported for the bench and for the
