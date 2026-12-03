@@ -1,9 +1,11 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import { route } from 'sv-router/generated';
 	import qrcode from 'qrcode-generator';
 	import { saveCaptivePortalConfig, scanWiFi } from '$lib/services/api';
 	import type { CaptivePortalConfig, WiFiNetwork, EthConfig, NfcGpioPinsPreset } from '$lib/types/api';
 	import HardwareConfig from '$lib/components/HardwareConfig.svelte';
+	import SetupContinue from '$lib/components/SetupContinue.svelte';
     import { diff } from '$lib/utils/objDiff';
 
 	const colorOptions = [
@@ -58,11 +60,10 @@
 	// load is the one that follows a successful save, which cannot change later.
 	// svelte-ignore state_referenced_locally
 	let saved = $state(acquiredIP !== '' && acquiredIP !== '0.0.0.0');
-	// A lock was already on the board when this save ran, so there is no pairing step
-	// to send anyone to: giving the board working credentials is the whole visit. The
-	// board says so in the save answer; the marker rides through the reload, which is
-	// what makes the card survive it.
-	let alreadyRegistered = $state(false);
+	let alreadyRegistered = $state(
+		handoff?.get('joined') === '1' && handoff?.get('registered') === '1'
+	);
+	const continuingToSetup = handoff?.get('continue') === '1';
 	// Whoever served this page. The access point's address while the board is in
 	// configuration mode, the board's own LAN address afterwards; hard-coding
 	// 192.168.4.1 would be a lie the moment the board has joined a network.
@@ -75,27 +76,32 @@
 	// svelte-ignore state_referenced_locally
 	let saveMessage = $state(saved ? 'Configuration saved successfully.' : '');
 
-	// The pairing page, on the access point's own address, absolute on purpose (see
-	// apHost): relative, and iOS's captive window copies it as a link to
-	// captive.apple.com - measured on the bench (2026-12-02). Everything from here on
-	// is served from that address, and that is not a compromise: the board does not
-	// forward between its two interfaces, so this is the only address the phone can
-	// certainly reach while it is on the setup access point, and it stays reachable
-	// after the board joins the home network because both interfaces are then up
-	// (measured: station associated at -59 dBm with the access point beaconing).
-	const eqivaUrl = $derived(
-		apHost
-			? `${apHost.startsWith('http') ? apHost : `http://${apHost}`}/eqiva`
-			: '/eqiva'
+	// Safari needs an absolute link to the still-reachable AP address.
+	const apOrigin = $derived(
+		apHost && (apHost.startsWith('http://') ? apHost : `http://${apHost}`)
 	);
+	const continueUrl = $derived(
+		alreadyRegistered ? `${apOrigin}/captive-portal?continue=1` : `${apOrigin}/eqiva`
+	);
+	let boardUrl = $state('');
+	let continueError = $state('');
 
-	// Where the board lives once it is an ordinary station. Absolute, for the same
-	// reason as eqivaUrl. This is the address the person opens after the board restarts
-	// and the phone is back on the home network; it cannot be reached while the setup
-	// access point is up, because the board does not forward between its interfaces.
-	const boardHomeUrl = $derived(
-		acquiredIP && acquiredIP !== '0.0.0.0' ? `http://${acquiredIP}/` : ''
-	);
+	onMount(() => {
+		if (!continuingToSetup) return;
+		// The Wi-Fi-only link has arrived in the browser. Ask the board to
+		// restart only now, when the landing page is already loaded.
+		void fetch('/setup/finish', { method: 'POST' })
+			.then(async (response) => {
+				const result = await response.json();
+				if (!response.ok || !result.boardUrl) {
+					throw new Error(result.error ?? 'Could not open main setup.');
+				}
+				boardUrl = result.boardUrl;
+			})
+			.catch((err) => {
+				continueError = err instanceof Error ? err.message : 'Could not open main setup.';
+			});
+	});
 
 	// Derived values for NFC/Ethernet presets
 	let nfcPresets : NfcGpioPinsPreset = $derived(route.meta.captivePortalData?.nfcPresets ?? { presets: [] });
@@ -254,31 +260,18 @@
 			if (result.success) {
 				acquiredIP = result.data.ip_addr;
 				apHost = result.data.ap_url ?? '';
-				alreadyRegistered = result.data.onboarding_complete === true;
+				alreadyRegistered = result.data.registered === true;
 				saveMessage = result.message;
 				saved = true;
-				// Reload this page, on the same origin, carrying the address along. Two
-				// reasons it is a reload and not a jump to the board's new address:
-				//
-				//  - The board does not forward between its access point interface and
-				//    its station interface (`CONFIG_LWIP_IP_FORWARD is not set`), so while
-				//    the phone is still associated with the setup access point the LAN
-				//    address cannot be reached from it at all. Jumping there is the blank
-				//    "waiting to respond" page seen on the bench (2026-12-02).
-				//  - The request this reload makes is what prompts iOS to send its
-				//    connectivity probe again. The board answers that as connected now
-				//    (WebServerManager.cpp, handleCaptivePortal), which turns the portal
-				//    window's Cancel into Done - and only then does a link leave the
-				//    window for Safari.
-				if (alreadyRegistered) {
-					// No button here, and no reload of this page either: the ending page is
-					// on this same origin, so it loads, and it carries the countdown, the
-					// address and the jump. A reload of this page instead races the board's
-					// restart and leaves a browser error where the card was - the blank page
-					// seen on the bench (2026-12-03).
-					window.setTimeout(() => window.location.replace('/go'), 200);
-				} else if (acquiredIP && acquiredIP !== '0.0.0.0') {
-					const next = `${window.location.pathname}?joined=1&ip=${encodeURIComponent(acquiredIP)}${apHost ? `&ap=${encodeURIComponent(apHost)}` : ''}`;
+				// Prompt iOS to recheck connectivity before the person taps the link.
+				if (apHost && acquiredIP && acquiredIP !== '0.0.0.0') {
+					const query = new URLSearchParams({
+						joined: '1',
+						ip: acquiredIP,
+						ap: apHost,
+						registered: alreadyRegistered ? '1' : '0',
+					});
+					const next = `${window.location.pathname}?${query}`;
 					setTimeout(() => window.location.replace(next), 300);
 				}
 			} else {
@@ -294,94 +287,27 @@
 
 <div class="card bg-base-200 shadow-xl border border-base-300">
 	<div class="card-body">
-		{#if saved}
-		<div class="alert alert-success mb-4">
-			<svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6 shrink-0 stroke-current" fill="none" viewBox="0 0 24 24">
-				<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-			</svg>
-			<div>
-				<span class="font-bold">{config.ethernetEnabled ? 'Ethernet' : 'WiFi'} connection successful!</span>
-        <div class="font-bold">IP Address: {acquiredIP}</div>
-				{#if saveMessage}
-				<div class="text-sm">{saveMessage}</div>
-				{/if}
-			</div>
-		</div>
-		{#if alreadyRegistered}
-		<!-- A lock was already on the board, so there is nothing to register and the
-		     pairing page is skipped. Normally the script has already moved this page to
-		     /go, the ending page; what is here is for the case where that move did not
-		     happen, so the person still has the address in front of them. The board is
-		     restarting, so nothing here asks it for anything. -->
-		<div class="alert alert-info mb-4">
-			<div class="flex flex-col gap-3">
-				<div>
-					<span class="font-bold">The board is on your network at {acquiredIP}</span>
-					<div class="text-sm mt-1">
-						A lock is already registered on it, so there is nothing left to set up.
-						This page is taking you to the board now; if nothing happens, tap
-						open.
-					</div>
-				</div>
-				{#if boardHomeUrl}
-					<a class="btn btn-primary" href={boardHomeUrl}>Open the board</a>
-					<div class="text-sm">
-						The board closes its access point and restarts, and your phone goes back
-						to your own network. If the button does not open, copy this address
-						into Safari:
-						<span class="font-mono select-all">{boardHomeUrl}</span>
-					</div>
-				{:else}
-					<div class="text-sm">
-						No address was assigned. Check the network name and password, then try
-						again.
-					</div>
-				{/if}
-			</div>
-		</div>
-		{:else}
-		<div class="alert alert-info mb-4">
-			<div class="flex flex-col gap-3">
-				<div>
-					<span class="font-bold">The board is on your network at {acquiredIP}</span>
-					<div class="text-sm mt-1">
-						To register the lock, open the board in
-						<span class="font-semibold">Safari</span>: the camera that reads the
-						lock’s QR code does not work in this iOS window.
-					</div>
-				</div>
-				{#if acquiredIP && acquiredIP !== '0.0.0.0'}
-					<!-- The link points at the access point's own address, and the pairing
-					     happens there. That is forced, not a preference: the board does not
-					     forward between its two interfaces (CONFIG_LWIP_IP_FORWARD is not set),
-					     so while the phone is on the setup access point the home-network address
-					     is unreachable - the blank page seen on the bench (2026-12-02). The
-					     access point deliberately stays up for the whole registration and ends
-					     when the lock reports itself registered, which is also when the board
-					     restarts. Absolute rather than relative, because in iOS's captive window
-					     the document host is Apple's and a relative href copies out as
-					     `http://captive.apple.com/...` - measured on the bench (2026-12-02).
-					     No target attribute: `target="_blank"` and `target="_system"` both keep
-					     a link inside iOS's window. -->
-					<a class="btn btn-primary" href={eqivaUrl}>Register the lock in Safari</a>
-					<div class="text-sm">
-						The board&rsquo;s access point stays up while you register the lock. It
-						closes, and the board restarts, the moment the lock is registered.
-					</div>
-					<div class="text-sm">
-						If the button stays inside this window, copy this address into Safari
-						instead:
-						<span class="font-mono select-all">{eqivaUrl}</span>
-					</div>
-				{:else}
-					<div class="text-sm">
-						No address was assigned, so there is nothing to open. Check the network
-						name and password, then try again.
-					</div>
-				{/if}
-			</div>
-		</div>
-		{/if}
+		{#if continuingToSetup}
+			<h2 class="card-title">Wi-Fi setup complete.</h2>
+			{#if boardUrl}
+				<SetupContinue {boardUrl} />
+			{:else if continueError}
+				<p role="alert">{continueError}</p>
+				<a class="link link-primary" href="?continue=1">Try again</a>
+			{:else}
+				<p role="status">Opening main setup…</p>
+			{/if}
+		{:else if saved && apOrigin}
+			<h2 class="card-title">Wi-Fi setup complete.</h2>
+			<a class="link link-primary" href={continueUrl}>
+				{alreadyRegistered ? 'Continue to main setup' : 'Continue to lock registration'}
+			</a>
+		{:else if saved}
+			<h2 class="card-title">Configuration saved.</h2>
+			<p>{saveMessage}</p>
+			{#if acquiredIP && acquiredIP !== '0.0.0.0'}
+				<a class="link link-primary" href={`http://${acquiredIP}/`}>Open main setup</a>
+			{/if}
 		{:else}
 			<h2 class="card-title text-2xl justify-center mb-2">Configure Your Device</h2>
 			<p class="text-base-content/70 text-center mb-4">

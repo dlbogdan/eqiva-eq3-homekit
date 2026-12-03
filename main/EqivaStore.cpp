@@ -306,6 +306,7 @@ bool EqivaStore::commit(size_t index, const eqiva::Credentials &credentials, con
       break;
     }
     LockRecord &record = m_records[index];
+    const LockRecord previous = record;
     record.userKey = credentials.userKey;
     // The lock chooses the slot; whatever it answered is the identity we use.
     record.userId = credentials.userId;
@@ -315,6 +316,7 @@ bool EqivaStore::commit(size_t index, const eqiva::Credentials &credentials, con
     }
     record.flags &= ~static_cast<uint8_t>(LockRecord::Pending);
     if (!writeRecordLocked(index)) {
+      record = previous;
       break;
     }
     stored = true;

@@ -254,9 +254,11 @@ static void ap_off_task(void *);
  * network underneath a person who was still working. The 45 s grace is what killed a
  * pairing page in progress twice on 2026-12-03.
  *
- * Three events ask for it, all of them "there is nothing left to do over this access
- * point": a registration completes over it, a network save lands on a board that
- * already has a lock, or the ending page itself is served (WebServerManager.cpp).
+ * One thing asks for it, and it is a request rather than an inference: the page
+ * finishes the setup with POST /setup/finish once it holds the board's home-network
+ * address. A status poll used to do this instead and it failed at the door
+ * (2026-12-03): the reboot was scheduled from a GET, so a board with no lease yet, or
+ * a page that had not taken the hand-off yet, lost the network anyway.
  *
  * The restart is what makes the hand-over clean. Doing it in place - dropping the
  * beacon and re-picking the route table - was what the earlier handoff did, and it
@@ -384,7 +386,7 @@ std::function<void(int)> lambda = [](int status) {
     // not evidence about what a person at a phone is doing, and this callback used to
     // close the access point on exactly that reasoning: that is what took the network
     // away from a pairing page in progress. The access point ends when a registration
-    // completes over it - finish_setup_ap_after_registration().
+    // completes over it or the browser continues after Wi-Fi setup.
   } else if (status == 0){
     // Moved off this stack on purpose; see start_setup_ap().
     if (apStartInProgress.exchange(true)) {

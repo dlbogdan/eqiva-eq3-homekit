@@ -281,6 +281,9 @@ void EqivaController::handleJob(const Job &job) {
     // Refresh now, not only at the end of the session: while the request is in
     // flight, /eqiva/status has to say that a pairing is pending, because that
     // is what tells an observer to read the state rather than pair again.
+    xSemaphoreTake(m_snapMutex, portMAX_DELAY);
+    m_last.pairingInProgress = true;
+    xSemaphoreGive(m_snapMutex);
     refreshSnapshotRecord();
     record = staged;
     action = eqiva::ble::Action::Pair;
@@ -329,8 +332,10 @@ void EqivaController::handleJob(const Job &job) {
     const eqiva::ble::Result result =
         m_runner.run(address, action, eqiva::Credentials{}, budget, &cardKey, name, &newUserKey);
     applyResult(job, result);
+    bool committed = false;
     if (result.ok() && result.credentialsValid) {
-      if (m_store.commit(slotIndex, result.credentials, name)) {
+      committed = m_store.commit(slotIndex, result.credentials, name);
+      if (committed) {
         m_credentialSuspect.store(false);
       }
     } else if (result.stage == eqiva::Stage::Command) {
@@ -342,7 +347,10 @@ void EqivaController::handleJob(const Job &job) {
     } else {
       m_store.discard(slotIndex);
     }
-    refreshSnapshotRecord();
+    refreshSnapshotRecord(committed && job.duringSetup);
+    xSemaphoreTake(m_snapMutex, portMAX_DELAY);
+    m_last.pairingInProgress = false;
+    xSemaphoreGive(m_snapMutex);
     return;
   }
 
@@ -450,7 +458,7 @@ void EqivaController::markCredentialSuspect(bool suspect) {
   }
 }
 
-void EqivaController::refreshSnapshotRecord() {
+void EqivaController::refreshSnapshotRecord(bool setupPairingCompleted) {
   EqivaStore::LockRecord record{};
   xSemaphoreTake(m_snapMutex, portMAX_DELAY);
   const bool found = m_store.primary(record);
@@ -468,6 +476,8 @@ void EqivaController::refreshSnapshotRecord() {
     m_last.credentialConfirmed = false;
     m_last.pendingPairing = false;
   }
+  m_last.setupPairingCompleted =
+      m_last.credentialConfirmed && (m_last.setupPairingCompleted || setupPairingCompleted);
   m_last.pollIntervalSec = m_pollIntervalSec.load();
   m_last.persistentLink = m_runner.persistentConnection();
   m_last.cccdMode = static_cast<int>(m_runner.cccdMode());
@@ -537,7 +547,7 @@ bool EqivaController::enqueueReconcile(uint8_t targetState) {
   return xQueueSend(m_queue, &job, 0) == pdTRUE;
 }
 
-bool EqivaController::enqueuePair(const std::string &cardPayload, const std::string &name) {
+bool EqivaController::enqueuePair(const std::string &cardPayload, const std::string &name, bool duringSetup) {
   if (m_queue == nullptr) {
     return false;
   }
@@ -556,6 +566,7 @@ bool EqivaController::enqueuePair(const std::string &cardPayload, const std::str
 
   Job job{};
   job.trigger = Trigger::Pair;
+  job.duringSetup = duringSetup;
   job.enqueuedAtMs = uptimeMs();
   job.cardKey = parsed.card.cardKey;
   job.address = parsed.card.address;

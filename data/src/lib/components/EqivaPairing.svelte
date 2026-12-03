@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import { getEqivaStatus, eqivaPair, explainEqivaError, type EqivaStatus } from '$lib/services/eqiva';
+	import SetupContinue from '$lib/components/SetupContinue.svelte';
 	import { decodeQrFromPhoto, QrImageError } from '$lib/utils/qrDecode';
 	import { describeKeyCard } from '$lib/utils/keyCard';
 
@@ -13,12 +14,8 @@
 	let replaceConfirmed = $state(false);
 	let statusError = $state('');
 
-	// Latched when the board reports that onboarding is complete while this page is
-	// One-shot: the board has the credential and this page was served over its own
-	// setup access point, so onboarding is over and the board is about to go away.
-	// Nothing is asked of it again; the page moves to the ending page, which needs
-	// nothing from the board and counts while the phone finds the home network.
-	let onboardingDone = $state(false);
+	// Keep the dashboard link visible after the board restarts.
+	let onboardingResult = $state<EqivaStatus | null>(null);
 
 	const preview = $derived(code.trim() === '' ? null : describeKeyCard(code));
 	const registered = $derived(status?.registered ?? false);
@@ -40,18 +37,9 @@
 			const next = await getEqivaStatus();
 			status = next;
 			statusError = '';
-			// The board says so, and only when this page reached it over the setup
-			// access point: someone managing an onboarded board from the home network
-			// never sees it. Take what the answer carries and stop asking, because the
-			// board is about to restart.
-			if (next.onboardingComplete && !onboardingDone) {
-				onboardingDone = true;
+			if (next.onboardingComplete && next.credentialConfirmed && !next.pendingPairing) {
+				onboardingResult = next;
 				stopPolling();
-				// The ending page lives on this same origin, so it loads even as the board
-				// is closing this network around it: it is plain HTML the board already
-				// served, with no assets to fetch. It carries the address, the countdown
-				// and the jump to the board on the home network.
-				window.setTimeout(() => window.location.replace('/go'), 300);
 			}
 			return next;
 		} catch (err) {
@@ -124,7 +112,16 @@
 				}
 				return;
 			}
-			if (next.pendingPairing) {
+			if (onboardingResult) {
+				return;
+			}
+			if (next.pairingInProgress ?? next.pendingPairing) {
+				if (Date.now() > deadline) {
+					stopPolling();
+					busy = false;
+					note('The board has not confirmed the registration.', true);
+					return;
+				}
 				note(`Registering: ${describeStage(next)}\u2026`);
 				return;
 			}
@@ -229,7 +226,7 @@
 		// iOS is common. The board holds the truth, so a fresh page picks the
 		// registration up instead of losing it.
 		void refresh().then((next) => {
-			if (next?.pendingPairing) {
+			if (next && (next.pairingInProgress ?? next.pendingPairing)) {
 				busy = true;
 				watchPairing((next.counters?.jobsRun ?? 0) - 1);
 			}
@@ -239,6 +236,18 @@
 	onDestroy(stopPolling);
 </script>
 
+{#if onboardingResult}
+	<div class="card bg-base-100 shadow-md">
+		<div class="card-body gap-3">
+			<h3 class="card-title text-xl justify-center">Lock registered</h3>
+			{#if onboardingResult.boardUrl}
+				<SetupContinue boardUrl={onboardingResult.boardUrl} finishUrl="/setup/finish" />
+			{:else}
+				<p>No home-network address is available.</p>
+			{/if}
+		</div>
+	</div>
+{:else}
 <div class="card bg-base-100 shadow-md">
 	<div class="card-body gap-3">
 		<h3 class="card-title text-xl justify-center">Register a lock</h3>
@@ -252,6 +261,10 @@
 			</div>
 		{:else if status === null}
 			<div class="text-sm text-base-content/60">Reading the board status\u2026</div>
+		{:else if status.pendingPairing}
+			<div class="alert alert-warning py-2 text-sm">
+				<span>Registration hasn&rsquo;t been confirmed by the lock.</span>
+			</div>
 		{:else if status.registered}
 			<div class="alert alert-info py-2 text-sm flex flex-col items-start gap-1">
 				<span class="font-medium">Registered: {status.address} &middot; user id {status.userId ?? '?'}</span>
@@ -346,4 +359,4 @@
 		{/if}
 	</div>
 </div>
-
+{/if}

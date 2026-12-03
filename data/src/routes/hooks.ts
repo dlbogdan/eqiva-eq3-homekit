@@ -36,7 +36,12 @@ async function loadRegistered(): Promise<boolean | null> {
   });
   const asked = fetch('/eqiva/status')
     .then((r) => (r.ok ? r.json() : null))
-    .then((body) => (body && typeof body.registered === 'boolean' ? body.registered : null))
+    .then((body) => {
+      // Older firmware only reports registered. On newer firmware it also
+      // includes staged records, which don't count as a completed registration.
+      const confirmed = body?.credentialConfirmed ?? body?.registered;
+      return typeof confirmed === 'boolean' ? confirmed : null;
+    })
     .catch(() => null);
   return Promise.race([bounded, asked]);
 }

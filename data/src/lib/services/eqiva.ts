@@ -40,6 +40,7 @@ export interface EqivaStatus {
   registered: boolean;
   credentialConfirmed: boolean;
   pendingPairing: boolean;
+  pairingInProgress?: boolean;
   credentialSuspect: boolean;
   linkUp: boolean;
   address?: string;
