@@ -90,8 +90,7 @@
        otherwise render cannot be served from there. -->
   {#if setupHandoff.phase !== 'idle'}
     <div class="card bg-base-200 shadow-xl border border-base-300">
-      <div class="card-body gap-3">
-        <h2 class="card-title">Setup continues on your network.</h2>
+      <div class="card-body gap-2">
         <SetupHandoff />
       </div>
     </div>
