@@ -98,9 +98,9 @@ printed line. `pair-eq3.sh` reads the clipboard itself.
 The board's access point exists for one thing: getting the Wi-Fi credentials into a
 board that has none. Once the landing page has reached the browser, that access point
 closes - registered lock or not - and everything else happens on the board's address on
-your network. Not yet walked end to end on that build: the sequence below is what the
-code does, and the pieces it is built from (the portal save, the Safari hand-off, the
-pairing in Safari) are each measured. What the phone sees, in order:
+your network. **Walked end to end on a phone, twice** (bench, 2026-12-03, console
+attached; the second run is timed in BENCH check 29), so the sequence below is what the
+person saw, not what the code is expected to do. What the phone sees, in order:
 
 1. Bring the **board** to the lock - the board does the Bluetooth, roughly a metre
    or two away. The phone only has to be talking to the board.
