@@ -480,6 +480,10 @@ void EqivaController::applyResult(const Job &job, const eqiva::ble::Result &resu
     if (result.status.batteryLow) {
       ESP_LOGW(TAG, "lock reports a low battery");
     }
+    // Kept for the diagnostics the lock layer is the only source of. Stored every
+    // read, not only on the warning: the flag has to clear when the lock stops
+    // claiming it, or a single low report would stay on the board forever.
+    m_batteryLow.store(result.status.batteryLow);
     // The wanted state is kept only where this job cannot settle the request: while
     // a follow-up is coming, or for a read whose actuation has not run yet.
     const bool keeps_wanted =
@@ -685,6 +689,7 @@ EqivaController::Snapshot EqivaController::snapshot() const {
   xSemaphoreTake(m_snapMutex, portMAX_DELAY);
   copy = m_last;
   copy.verifiedState = m_verifiedState.load();
+  copy.batteryLow = m_batteryLow.load();
   const uint32_t at = m_verifiedAtMs.load();
   copy.verifiedAgeMs = at == 0 ? UINT32_MAX : uptimeMs() - at;
   copy.requestedTarget = m_requestTarget.load();

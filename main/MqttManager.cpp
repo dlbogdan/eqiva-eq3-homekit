@@ -354,6 +354,7 @@ void MqttManager::onConnected() {
     }
 
     answerStateQuery();
+    publishEqivaDiagnostics();
 
     // Measured rather than assumed. An MQTT command fans out into LockManager,
     // HomeKitLock and HomeSpan's setVal on the esp-mqtt task, because IDF services the
@@ -413,6 +414,39 @@ void MqttManager::answerStateQuery() {
     }
 }
 
+void MqttManager::publishEqivaDiagnostics() {
+    if (!m_eqivaController) {
+        return;
+    }
+    const auto snap = m_eqivaController->snapshot();
+    JsonBuilder body = JsonBuilder::object();
+    if (!body) {
+        ESP_LOGW(TAG, "no memory for the lock diagnostics payload");
+        return;
+    }
+    // HomeKit's vocabulary, deliberately: -1 never observed, 0 unlocked, 1 locked,
+    // 2 jammed, 3 unknown. `lastJob.lockStatus` numbers the same ideas differently and
+    // putting both on one topic invites exactly the misreading the bench scripts had to
+    // be corrected for.
+    body.addNumber("verifiedState", snap.verifiedState);
+    body.addBool("inMotion", snap.inMotion);
+    body.addNumber("requestedTarget", snap.requestedTarget);
+    if (snap.verifiedAgeMs != UINT32_MAX) {
+        body.addNumber("verifiedAgeMs", snap.verifiedAgeMs);
+    }
+    // The lock's own flag. There is no battery percentage on this wire: `batteryLow` is
+    // the whole of what the lock reports, and it is only as fresh as `verifiedAgeMs`.
+    body.addBool("batteryLow", snap.batteryLow);
+    body.addNumber("pollIntervalSec", snap.pollIntervalSec);
+    body.addNumber("jobsRun", snap.jobsRun);
+    body.addNumber("jobsFailed", snap.jobsFailed);
+    body.addNumber("jobsDropped", snap.jobsDropped);
+    body.addNumber("internalHeapFree", snap.heapInternalFree);
+    body.addNumber("internalHeapLowWater", snap.heapInternalLowWater);
+
+    publish(deviceID + "/eqiva/status", body.toStringUnformatted(), 0, true);
+}
+
 /**
  * @brief Translate received MQTT command messages into internal EventBus events.
  *
@@ -424,7 +458,25 @@ void MqttManager::answerStateQuery() {
  */
 void MqttManager::onData(const std::string& topic, const std::string& data) {
     ESP_LOGI(TAG, "Received message on topic '%s': %s", topic.c_str(), data.c_str());
-    
+
+    // A position nobody read from the bolt must not become what HomeKit and Home
+    // Assistant are shown. With a lock registered the position on this board is
+    // measured, so the two topics that *state* a position are refused here;
+    // `set_target_state` is kept, because a request is checked against the hardware by
+    // being carried out or refused. Bench evidence, 2026-12-04: publishing `1` to
+    // `homekit/set_state` while the bolt was verified unlocked put Locked in front of
+    // HomeKit and re-published the claim on the state topic; the board queued a
+    // verification read, that read failed (`peer-not-found`), and the false state stayed
+    // up. Upstream needs those topics for boards whose state is driven externally; this
+    // board is not one of them.
+    const bool position_is_measured = m_eqivaController && m_eqivaController->snapshot().registered;
+    if (position_is_measured &&
+        (topic == m_mqttConfig.lockStateCmd || topic == m_mqttConfig.lockCStateCmd)) {
+      ESP_LOGW(TAG, "Refusing to state a position for a measured lock: '%s' = '%s' is ignored, "
+                    "the bolt is what answers", topic.c_str(), data.c_str());
+      return;
+    }
+
     auto to_u8 = [](const std::string &str, uint8_t& out) -> bool {
       const char* begin = str.c_str(); char* end = nullptr;
       unsigned long v = strtoul(begin, &end, 10);
@@ -528,6 +580,9 @@ void MqttManager::publishLockState(const int currentState, const int targetState
     if(m_mqttConfig.lockEnableCustomState){
       publish(m_mqttConfig.lockCustomStateTopic, (targetState == LockManager::UNLOCKED) ? std::to_string(m_mqttConfig.customLockActions[0]) : std::to_string(m_mqttConfig.customLockActions[1]));
     }
+    // Travel together: a state number with nothing saying when it was read is the
+    // difference between "locked" and "locked as of four minutes ago".
+    publishEqivaDiagnostics();
 }
 
 /**

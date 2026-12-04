@@ -120,6 +120,16 @@ private:
      */
     void answerStateQuery();
     void publishHassDiscovery();
+    /**
+     * @brief Publish what only this board's lock layer knows, as one JSON document.
+     *
+     * The HomeKit state topic carries a single number: which of two positions the bolt
+     * is in. Everything that decides whether that number can be trusted - when it was
+     * read, whether a request is still outstanding, what the last session cost, whether
+     * the lock itself flagged its battery - is otherwise only reachable by HTTP. It is
+     * published next to the state message so the two cannot drift apart.
+     */
+    void publishEqivaDiagnostics();
     void publishMqttStatus(bool connected, MqttErrorCode errorCode, const std::string& errorMessage = "");
 
     // --- SSL/TLS Configuration ---

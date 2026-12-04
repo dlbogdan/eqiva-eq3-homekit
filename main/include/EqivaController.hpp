@@ -59,6 +59,12 @@ public:
     /** The lock reported the bolt travelling; no position change was observed. */
     bool inMotion = false;
     /**
+     * Whether the lock's last status read flagged its battery as low. This is the
+     * lock's own report, and the only battery fact this board has: there is no
+     * percentage on the wire.
+     */
+    bool batteryLow = false;
+    /**
      * A request the board is still working towards, as a LockManager::lockStates
      * value, or -1 for none. While this is set, the position in `verifiedState` is
      * deliberately not what the lock layer wants: that gap is what shows a HomeKit
@@ -254,6 +260,8 @@ private:
 
   std::atomic<int> m_verifiedState{-1};
   std::atomic<uint32_t> m_verifiedAtMs{0};
+  /** The lock's own low-battery flag, from the last status read that carried one. */
+  std::atomic<bool> m_batteryLow{false};
   /**
    * The state a person last asked for that has not been reached, or
    * LockManager::UNKNOWN for none. This is what a follow-up read is judged
