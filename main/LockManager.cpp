@@ -42,6 +42,15 @@ LockManager::LockManager(const espConfig::misc_config_t& miscConfig, const espCo
       ESP_LOGD(TAG, "Received target state event: %d -> %d", s.currentState, s.targetState);
       setTargetState(s.targetState, Source(s.source));
     });
+  m_sync_state_event = AppEventLoop::subscribe(LOCK_EVENT, LOCK_SYNC_STATE, [&](const uint8_t* data, size_t size){
+      if(size == 0 || data == nullptr) return;
+      std::span<const uint8_t> payload(data, size);
+      std::error_code ec;
+      EventLockState s = alpaca::deserialize<EventLockState>(payload, ec);
+      if(ec) { ESP_LOGE(TAG, "Failed to deserialize sync state event: %s", ec.message().c_str()); return; }
+      ESP_LOGD(TAG, "Received bolt position: c:%d t:%d", s.currentState, s.targetState);
+      syncPosition(s.currentState, s.targetState);
+    });
   m_update_state_event = AppEventLoop::subscribe(LOCK_EVENT, LOCK_UPDATE_STATE, [&](const uint8_t* data, size_t size){
       if(size == 0 || data == nullptr) return;
       std::span<const uint8_t> payload(data, size);
@@ -232,6 +241,42 @@ void LockManager::setTargetState(uint8_t state, Source source) {
     AppEventLoop::publish(LOCK_EVENT, LOCK_STATE_CHANGED, d.data(), d_len);
 
     startMomentaryTimerIfNeeded(source);
+}
+
+/**
+ * @brief Record where the bolt physically is, and make that the wanted state too.
+ *
+ * The eqiva lock is the only thing in this project whose bolt position is read
+ * from real hardware, and a read has two consequences here: what the lock is
+ * showing has to change, and a wanted state the hardware has proved unreachable
+ * has to stop being wanted. Publishing only the current state - as
+ * LOCK_UPDATE_STATE does - leaves `target != current` standing, which is how HAP
+ * represents a request in flight, so a HomeKit controller keeps showing a request
+ * that already failed for as long as the board is powered.
+ *
+ * Unlike overrideState this publishes no HW_EVENT/HW_ACTION: a report of where the
+ * bolt is must never be mistaken for an order to move it.
+ */
+void LockManager::syncPosition(int currentState, int targetState) {
+    if (currentState == m_currentState && targetState == m_targetState) {
+        return;  // the usual case: a poll that found nothing to correct
+    }
+
+    ESP_LOGI(TAG, "Bolt position %d -> %d recorded (was c:%d t:%d)", currentState, targetState, m_currentState, m_targetState);
+
+    m_currentState = static_cast<uint8_t>(currentState);
+    m_targetState = static_cast<uint8_t>(targetState);
+
+    EventLockState s{
+      .currentState = m_currentState,
+      .targetState = m_targetState,
+      // A position read is not human intent, and must not be treated as such by
+      // anything that acts on intent.
+      .source = LockManager::INTERNAL
+    };
+    std::array<uint8_t, sizeof(EventLockState)> d{};
+    size_t d_len = alpaca::serialize(s, d);
+    AppEventLoop::publish(LOCK_EVENT, LOCK_STATE_CHANGED, d.data(), d_len);
 }
 
 /**

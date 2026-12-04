@@ -19,22 +19,48 @@
 	let note = $state('');
 	let error = $state('');
 
-	// The lock's own status codes, as reported by the board. `never verified` (-1) is a
-	// real answer: it means no authenticated reading has come back yet, which is the
-	// state to notice when a command appears to do nothing.
-	const LOCK_STATES: Record<number, string> = {
+	// Two vocabularies, kept apart exactly as the board keeps them apart.
+	//
+	//   HOME_STATES  where the bolt is, in the lock layer's terms - the same values
+	//                HomeKit's LockCurrentState uses. Used for `verifiedState` and
+	//                `requestedTarget`.
+	//   WIRE_STATES  the status code the lock itself sent on the wire. Used for
+	//                `lastJob.lockStatus`, the thing to read when deciding whether
+	//                the lock answered.
+	//
+	// Decoding one with the other's names is not cosmetic: read with the wire table,
+	// a real unlock (0) says "unknown" and a real lock (1) says "moving", which is
+	// how a working lock once looked broken on this very page.
+	const HOME_STATES: Record<number, string> = {
 		[-1]: 'never verified',
+		0: 'unlocked',
+		1: 'locked',
+		2: 'jammed',
+		3: 'unknown',
+	};
+	const WIRE_STATES: Record<number, string> = {
+		[-1]: 'no reading',
 		0: 'unknown',
 		1: 'moving',
 		2: 'unlocked',
 		3: 'locked',
 		4: 'opened',
 	};
-	const stateName = (code?: number) => LOCK_STATES[code ?? -1] ?? `code ${code}`;
+	const homeName = (code?: number) => HOME_STATES[code ?? -1] ?? `code ${code}`;
+	const wireName = (code?: number) => WIRE_STATES[code ?? -1] ?? `code ${code}`;
 
-	const verified = $derived(stateName(status?.verifiedState));
+	// The board says "ok" when a session ended without fault; only a real fault name
+	// is worth explaining.
+	const fault = $derived(status?.lastJob?.error && status.lastJob.error !== 'ok' ? status.lastJob.error : '');
+
+	const verified = $derived(homeName(status?.verifiedState));
 	const verifiedAge = $derived(
 		status?.verifiedAgeMs === undefined ? '' : `${Math.round(status.verifiedAgeMs / 1000)} s ago`,
+	);
+	const wanted = $derived(
+		status?.requestedTarget === undefined || status.requestedTarget === status.verifiedState
+			? ''
+			: homeName(status.requestedTarget),
 	);
 	const lastJob = $derived(status?.lastJob);
 	const canActuate = $derived(Boolean(status?.registered && status?.credentialConfirmed));
@@ -57,28 +83,59 @@
 		}
 	}
 
-	// A command is a Bluetooth session, not an HTTP result: the answer is what the lock
-	// reported afterwards, so the page keeps reading the board until the report moves.
-	async function after(tries = 8) {
-		for (let round = 0; round < tries; round += 1) {
+	// A command is a Bluetooth session, not an HTTP result, and this lock is slow in
+	// three ways that all matter to a person standing at the door: a session costs
+	// 5-8 s, the bolt may not start moving for 5-15 s after the command, and the
+	// lock says nothing while the motor runs. So an answer can be a minute away.
+	//
+	// Waiting on `verifiedState` alone was wrong twice over: it returned on the first
+	// reading that happened to hold a resting position, which is the position from
+	// *before* the command, so the card reported what the bolt had been doing rather
+	// than what it did. Instead: wait for a session to have run (`jobsRun` moved),
+	// and for that session to have left the bolt at rest.
+	async function awaitVerdict(prevJobs: number, want: number, seconds = 90) {
+		const deadline = Date.now() + seconds * 1000;
+		while (Date.now() < deadline) {
 			await new Promise((resolve) => setTimeout(resolve, 2000));
 			await refresh();
-			const state = status?.verifiedState ?? -1;
-			if (state === 2 || state === 3 || state === 4) return;
+			const job = status?.lastJob;
+			if ((status?.counters.jobsRun ?? 0) <= prevJobs || !job) continue;
+			if (status?.inMotion) continue;  // bolt still travelling; the board is reading again
+			if (want >= 0 && (status?.verifiedState ?? -1) === want) return;
+			if (fault || job.commandSent === false) return;
+			if (want < 0) return;  // a plain read: any new answer at rest is the answer
 		}
+	}
+
+	/** What the last session actually did, in the order the facts arrive. */
+	function verdict(which: 'lock' | 'unlock') {
+		const job = status?.lastJob;
+		if (!job) return `${which}: the board has not run a session yet`;
+		const said = `lock said ${wireName(job.lockStatus)}`;
+		const want = which === 'lock' ? 1 : 0;
+		if ((status?.verifiedState ?? -1) === want) {
+			return `${which}: bolt is ${verified}${job.commandSent ? '' : ', and no command was needed'}`;
+		}
+		if (status?.inMotion) return `${which}: bolt still moving (${said}); the board is reading again`;
+		if (!job.commandSent) return `${which}: nothing was sent - ${said}`;
+		if (!job.motionSeen) {
+			return `${which}: the lock never reported the bolt moving - ${said}${fault ? ` (${explainEqivaError(fault)})` : ''}`;
+		}
+		return `${which}: the bolt moved and ended ${verified} - ${said}${fault ? ` (${explainEqivaError(fault)})` : ''}`;
 	}
 
 	async function act(which: 'lock' | 'unlock') {
 		busy = which;
 		note = `Sending ${which}…`;
 		error = '';
+		const prevJobs = status?.counters.jobsRun ?? 0;
 		try {
 			const ack = await eqivaAction(which);
-			note = ack.queued ? `${which} queued, waiting for the lock to answer…` : (ack.message ?? 'not queued');
-			await after();
-			note = status?.lastJob?.error
-				? `${which}: the lock answered ${stateName(status.lastJob.lockStatus)} - ${explainEqivaError(status.lastJob.error)}`
-				: `${which}: lock reports ${stateName(status?.verifiedState)}`;
+			note = ack.queued
+				? `${which} queued: the session runs on the board, then the bolt may take 5-15 s to start`
+				: (ack.message ?? 'not queued');
+			await awaitVerdict(prevJobs, which === 'lock' ? 1 : 0);
+			note = verdict(which);
 		} catch (err) {
 			error = explainEqivaError(err instanceof Error ? err.message : String(err));
 			note = '';
@@ -91,10 +148,11 @@
 		busy = 'read';
 		error = '';
 		note = 'Asking the lock where the bolt is…';
+		const prevJobs = status?.counters.jobsRun ?? 0;
 		try {
 			await eqivaAction('status');
-			await after(6);
-			note = `Lock reports ${stateName(status?.verifiedState)}`;
+			await awaitVerdict(prevJobs, -1, 30);
+			note = `Lock reports ${verified}${lastJob ? ` (wire: ${wireName(lastJob.lockStatus)})` : ''}`;
 		} catch (err) {
 			error = explainEqivaError(err instanceof Error ? err.message : String(err));
 			note = '';
@@ -118,6 +176,12 @@
 
 		<div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
 			<span class="text-2xl font-semibold" role="status" aria-live="polite">{verified}</span>
+			{#if status?.inMotion}
+				<span class="badge badge-info badge-sm">bolt moving</span>
+			{/if}
+			{#if wanted}
+				<span class="badge badge-outline badge-sm">wanted: {wanted}</span>
+			{/if}
 			{#if verifiedAge}
 				<span class="text-sm text-base-content/60">verified {verifiedAge}</span>
 			{/if}
@@ -144,9 +208,17 @@
 		{#if lastJob?.stage}
 			<p class="text-sm text-base-content/60">
 				last session: {lastJob.stage}
-				· lock said {stateName(lastJob.lockStatus)}
-				{#if lastJob.error}· {explainEqivaError(lastJob.error)}{/if}
+				· lock said {wireName(lastJob.lockStatus)}
+				· {lastJob.commandSent ? 'command sent' : 'read only'}
+				· {lastJob.motionSeen ? 'motion seen' : 'no motion'}
+				{#if fault}· {explainEqivaError(fault)}{/if}
 				{#if lastJob.bleRssi !== undefined}· BLE {lastJob.bleRssi} dBm{/if}
+			</p>
+		{/if}
+
+		{#if status?.followUpInMs}
+			<p class="text-sm text-base-content/60">
+				the board will read the lock again in {Math.ceil(status.followUpInMs / 1000)} s
 			</p>
 		{/if}
 

@@ -18,9 +18,16 @@
 # waits for a new job to land. Reading "success": true from the POST alone
 # would only prove the queue accepted it.
 #
-# The reconcile rule is worth seeing here: if the lock already reports the
-# requested state the worker reads and issues no command, so there is no motor
-# sound. That is a pass, not a failure.
+# One request is one Bluetooth session. Inside the connection it already holds,
+# the board reads where the bolt is and only writes COMMAND when that read says the
+# bolt is not where it is being asked to go - so a request for a position the bolt
+# already holds costs a read and makes no motor sound. That is a pass, not a
+# failure, and `cmd=false` in the summary is what shows it.
+#
+# Reading before commanding used to be a session of its own, and that is why a
+# single actuation job used to report twice. It no longer does: a second scan for a
+# lock that stopped advertising because we had just been connected to it is how a
+# good read was followed by `scan/peer-not-found`.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/_eq3.sh"
 eq3_need curl
@@ -60,10 +67,15 @@ if [ -n "$cccd" ] && [ "$cccd" != write ] && [ "$cccd" != skip ]; then
   echo "-c wants write or skip, got $cccd" >&2
   exit 2
 fi
+# 2 = Unlocked, 3 = Locked, 4 = Opened, 1 = Moving. An unlock also accepts 4: the
+# lock's word for the door having been opened is not the word for an unlocked bolt,
+# but a bolt that reported Opened after an unlock command is not locked, and calling
+# that a failure would contradict what the bolt did. The board treats the two
+# differently in the other direction - Opened never justifies *skipping* a command.
 case $what in
-  s | status) action=status; want=-1 ;;
-  u | unlock) action=unlock; want=2 ;;   # 2 = Unlocked, 3 = Locked, 1 = Moving
-  l | lock) action=lock; want=3 ;;
+  s | status) action=status; want='' ;;
+  u | unlock) action=unlock; want="2 4" ;;
+  l | lock) action=lock; want="3" ;;
   *)
     echo "usage: act-eq3.sh [-c write|skip] s|u|l   (s = status read, no motion)" >&2
     exit 2
@@ -108,10 +120,13 @@ posted=$(eq3_post_json "$host" /eqiva/action "{\"action\":\"$action\"}") || {
 echo "queued: $(jq -r '.queued' <<<"$posted" 2>/dev/null || printf '%s' "$posted")"
 eq3_record "action=$action host=$host cccd=${cccd:-unchanged} queued=$(jq -r '.queued' <<<"$posted" 2>/dev/null || echo '?')"
 
-# A status read can now legitimately take ~28 s: up to 15 s of scan passes when
-# the lock is not advertising, plus a 12 s observation window. Give it room, or
-# the bench reports TIMEOUT for a job that was still working.
-deadline=$((SECONDS + ${EQ3_TIMEOUT:-$([ "$action" = status ] && echo 45 || echo 90)}))
+# A status read can legitimately take ~28 s: up to 15 s of scan passes when the
+# lock is not advertising, plus a 12 s observation window. An actuation is longer
+# again, and the length is the lock, not the code: the session (scan, connect,
+# session init) plus the 5-15 s the bolt may take to start moving plus the travel
+# plus a follow-up read. Give it room, or the bench reports TIMEOUT for a job that
+# was still working.
+deadline=$((SECONDS + ${EQ3_TIMEOUT:-$([ "$action" = status ] && echo 45 || echo 150)}))
 want_trigger=$([ "$action" = status ] && echo 1 || echo 0)
 json=$before
 while [ $SECONDS -lt $deadline ]; do
@@ -121,11 +136,10 @@ while [ $SECONDS -lt $deadline ]; do
   printf '%s\n' "$(eq3_summary "$json")"
   [ "$(jq -r '.counters.jobsRun' <<<"$json")" = "$runs" ] && continue
 
-  # A verdict must come from the job we asked for. The board runs jobs of its own
-  # (the boot read, the poll, a mid-motion follow-up), and a single actuation job
-  # reports twice - the read, then the command - so a PASS taken from whatever
-  # lastJob happens to be current can describe someone else's work. Trigger 0 is a
-  # reconcile, 1 a status read, 2 a pairing.
+  # A verdict must come from the job we asked for: the board runs jobs of its own
+  # (the boot read, the poll, the follow-up read after a mid-motion observation), so
+  # a PASS taken from whatever lastJob happens to be current can describe someone
+  # else's work. Trigger 0 is a reconcile, 1 a status read, 2 a pairing.
   trigger=$(jq -r '.lastJob.trigger // -1' <<<"$json")
   if [ "$trigger" != "$want_trigger" ]; then
     echo "   (job in progress is a $(eq3_trigger_name "$trigger"), not ours; still waiting)"
@@ -136,19 +150,33 @@ while [ $SECONDS -lt $deadline ]; do
   error=$(jq -r '.lastJob.error' <<<"$json")
   status=$(jq -r '.lastJob.lockStatus' <<<"$json")
   if [ "$error" != ok ]; then
-    echo "FAIL job ran and failed: stage=$stage error=$error notify=$(jq -r '.lastJob.notifyFragments // 0' <<<"$json")"
-    eq3_record "action=$action result=failed stage=$stage error=$error"
+    # cmd/motion say which kind of failure this is, and they are the whole reason to
+    # look: cmd=false means the board never asked (it read the bolt already there),
+    # cmd=true motion=false means the lock was asked and never reported the bolt
+    # travelling, cmd=true motion=true means it travelled and ended elsewhere.
+    cmd=$(jq -r '.lastJob.commandSent // false' <<<"$json")
+    motion=$(jq -r '.lastJob.motionSeen // false' <<<"$json")
+    echo "FAIL job ran and failed: stage=$stage error=$error cmd=$cmd motion=$motion notify=$(jq -r '.lastJob.notifyFragments // 0' <<<"$json")"
+    eq3_record "action=$action result=failed stage=$stage error=$error cmd=$cmd motion=$motion"
     exit 1
   fi
-  if [ "$want" -ge 0 ]; then
-    [ "$status" = "$want" ] && {
+  if [ -n "$want" ]; then
+    status_ok=yes
+    case " $want " in
+      *" $status "*) ;;
+      *) status_ok=no ;;
+    esac
+    [ "$status_ok" = yes ] && {
       echo "PASS lock reports $(eq3_lock_name "$status") after $action; verify physically"
       eq3_record "action=$action result=pass status=$(eq3_lock_name "$status")"
       exit 0
     }
-    [ "$status" != 1 ] && [ "$stage" = done ] && {
-      echo "UNKNOWN command reached the lock but the reported status is $(eq3_lock_name "$status"), not $(eq3_lock_name "$want")"
-      eq3_record "action=$action result=state-mismatch status=$(eq3_lock_name "$status")"
+    # stage is "none" when the session finished cleanly (eqiva::stageName(Stage::None));
+    # matching "done" here once made this branch dead and turned a wrong end position
+    # into a bare TIMEOUT.
+    [ "$status" != 1 ] && [ "$stage" = none ] && {
+      echo "UNKNOWN command reached the lock but the reported status is $(eq3_lock_name "$status"), not one of: $(for w in $want; do eq3_lock_name "$w"; done | tr '\n' ' ')"
+      eq3_record "action=$action result=state-mismatch status=$(eq3_lock_name "$status") cmd=$(jq -r '.lastJob.commandSent' <<<"$json") motion=$(jq -r '.lastJob.motionSeen' <<<"$json")"
       exit 1
     }
   else
@@ -163,6 +191,6 @@ if [ "$(jq -r '.counters.jobsRun' <<<"$json")" = "$runs" ]; then
   eq3_record "action=$action result=no-job"
   exit 2
 fi
-echo "TIMEOUT: job started but no terminal status within the deadline; last stage=$(jq -r '.lastJob.stage' <<<"$json")"
-eq3_record "action=$action result=timeout"
+echo "TIMEOUT: job started but no terminal status within the deadline; last stage=$(jq -r '.lastJob.stage' <<<"$json") cmd=$(jq -r '.lastJob.commandSent // false' <<<"$json") motion=$(jq -r '.lastJob.motionSeen // false' <<<"$json") lock=$(jq -r '.lastJob.lockStatus // -1' <<<"$json" | xargs eq3_lock_name)"
+eq3_record "action=$action result=timeout cmd=$(jq -r '.lastJob.commandSent // false' <<<"$json") motion=$(jq -r '.lastJob.motionSeen // false' <<<"$json")"
 exit 1

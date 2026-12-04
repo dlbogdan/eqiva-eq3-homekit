@@ -20,6 +20,7 @@
 #include "freertos/task.h"
 
 #include "eqiva/key_card.hpp"
+#include "eqiva/motion.hpp"
 #include "host/ble_gap.h"
 #include "host/ble_gatt.h"
 #include "host/ble_hs.h"
@@ -237,9 +238,9 @@ const char *messageName(uint8_t id) {
   }
 }
 
-bool isTerminal(LockStatus status) {
-  return status == LockStatus::Unlocked || status == LockStatus::Locked || status == LockStatus::Opened;
-}
+// "Is this report a resting position or motion?" lives in eqiva/motion.hpp, so
+// the session, the controller and the HomeKit characteristic all answer it the
+// same way.
 
 }  // namespace
 
@@ -421,12 +422,14 @@ public:
 
     ESP_LOGI(TAG,
              "%s %s -> %s/%s total=%" PRIu32 "ms scan=%" PRIu32 "ms connect=%" PRIu32 "ms discover=%" PRIu32
-             "ms sub=%" PRIu32 "ms init=%" PRIu32 "ms action=%" PRIu32 "ms rssi=%d notify=%u cccd=%s",
+             "ms sub=%" PRIu32 "ms init=%" PRIu32 "ms action=%" PRIu32 "ms lock=%s cmd=%d motion=%d rssi=%d "
+             "notify=%u cccd=%s",
              actionName(action), formatAddress(address.bytes).c_str(), stageName(result.stage), errorName(result.error),
              result.timings.totalMs, result.timings.scanMs, result.timings.connectMs, result.timings.discoverMs,
              result.timings.subscribeMs, result.timings.initMs, result.timings.actionMs,
-             static_cast<int>(result.timings.rssi), static_cast<unsigned>(result.timings.notifyFragments),
-             cccdModeName(m_cccdMode));
+             result.statusValid ? statusName(result.status.status) : "-", result.commandSent ? 1 : 0,
+             result.motionSeen ? 1 : 0, static_cast<int>(result.timings.rssi),
+             static_cast<unsigned>(result.timings.notifyFragments), cccdModeName(m_cccdMode));
 
     xSemaphoreGive(m_jobMutex);
     return result;
@@ -1080,80 +1083,186 @@ private:
     return Stage::None;
   }
 
-  Stage driveAction(Action action, const Budget &budget, Result &result) {
-    if (action == Action::Status) {
+  /**
+   * @brief Ask the lock where the bolt is, inside the connection we already hold.
+   *
+   * @return false with `result.error` set when the session itself is broken (the
+   *         write failed, the link went away, the security check failed), and
+   *         false with the error left at None when the lock simply did not
+   *         answer: silence is normal on this lock and the caller decides what a
+   *         silence is worth.
+   */
+  bool readPosition(const Budget &budget, uint32_t waitMs, Result &result, LockStatus &out) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
       if (!sendFragments(m_session->requestStatus(currentDeviceTime()), result, budget)) {
-        return Stage::Write;
+        return false;
       }
-    } else {
-      const Command command = action == Action::Lock ? Command::Lock : Command::Unlock;
-      if (!sendFragments(m_session->sendCommand(command), result, budget)) {
-        return Stage::Write;
+      Session::Event event;
+      if (!waitEvent(anyStatusOrChange, waitMs, &event, result)) {
+        if (result.error != ErrorCode::None) {
+          return false;  // a link or protocol verdict, not a slow lock
+        }
+        return false;    // silence
       }
+      if (event.kind == Session::Event::Kind::StatusChanged) {
+        // The lock volunteered that something changed without naming a position.
+        // Asking once more inside this same exchange is the cheapest answer.
+        continue;
+      }
+      result.status = event.status;
+      result.statusValid = true;
+      if (event.status.status == LockStatus::Moving) {
+        result.motionSeen = true;
+      }
+      out = event.status.status;
+      return true;
     }
+    return false;
+  }
 
-    // The COMMAND only starts the motor, and this lock is slow: measured on
-    // 2026-12-02 the bolt may not start moving for 5-15 s after the command, and
-    // the whole cycle then runs past the old 25 s action budget. A quiet window
-    // is therefore not a failure - the lock does not volunteer a status while it
-    // works - so each window is closed by asking again, and the budget is spent
-    // observing rather than abandoned at the first silence. A link failure still
-    // stays a link failure and is never converted into a mechanical fault.
+  Stage driveAction(Action action, const Budget &budget, Result &result) {
+    if (action == Action::Lock || action == Action::Unlock) {
+      // A request to move the bolt is read-decide-move-watch in one connection.
+      return sendCommandAndWatch(action, budget, result) ? Stage::None : result.stage;
+    }
+    return readStatusOnly(budget, result);
+  }
+
+  /**
+   * @brief Ask the lock where the bolt is and stop at the first answer.
+   *
+   * This is the poll the 300 s timer runs and the follow-up read after a motion.
+   * It asks repeatedly rather than waiting once, because the lock volunteers
+   * nothing while it works and a quiet window is normal.
+   */
+  Stage readStatusOnly(const Budget &budget, Result &result) {
     const int64_t start = nowUs();
-    const uint32_t observeMs = action == Action::Status ? budget.statusMs : budget.actionMs;
     while (true) {
       const uint32_t spent = elapsedMs(start);
-      const uint32_t remaining = observeMs > spent ? observeMs - spent : 0;
+      const uint32_t remaining = budget.statusMs > spent ? budget.statusMs - spent : 0;
       if (remaining == 0) {
-        ESP_LOGW(TAG, "no terminal position within %" PRIu32 " ms of acting", observeMs);
+        ESP_LOGW(TAG, "no position within %" PRIu32 " ms of asking", budget.statusMs);
         result.error = ErrorCode::Timeout;
         return Stage::Command;
       }
-
-      Session::Event event;
-      // Inside the observation loop this is a poll, not a wait: ask, listen
-      // briefly, ask again. The lock answers a STATUS_REQUEST in about 15 ms when
-      // it has something to say, so the slice only sets how quickly the next
-      // question goes out - at 1.5 s the bolt reaching a terminal position is
-      // noticed up to 4.5 s sooner than with the old 6 s slice.
+      LockStatus now = LockStatus::Unknown;
       const uint32_t waitSlice = std::min(remaining, static_cast<uint32_t>(budget.pollSliceMs));
-      if (!waitEvent(anyStatusOrChange, waitSlice, &event, result)) {
+      if (!readPosition(budget, waitSlice, result, now)) {
         if (result.error != ErrorCode::None) {
           // The link went away or the protocol broke: that is the verdict, not a
-          // slow motor.
+          // slow lock.
           return Stage::Command;
         }
-        if (!sendFragments(m_session->requestStatus(currentDeviceTime()), result, budget)) {
-          return Stage::Write;
-        }
         continue;
       }
-      if (event.kind == Session::Event::Kind::StatusChanged) {
-        if (!sendFragments(m_session->requestStatus(currentDeviceTime()), result, budget)) {
-          return Stage::Write;
-        }
-        continue;
-      }
-
-      result.status = event.status;
-      result.statusValid = true;
       result.timings.actionMs = elapsedMs(start);
+      // MOVING is a legitimate answer to a read, and is reported as itself: the
+      // caller decides whether it is worth coming back for the rest.
+      return Stage::None;
+    }
+  }
 
-      if (action == Action::Status) {
-        return Stage::None;
+  /**
+   * @brief One actuation, start to finish, inside the connection we already hold.
+   *
+   * Read, decide, move, watch. The read is not a session of its own: a second
+   * session costs another scan of a lock that stopped advertising the moment we
+   * connected to it, and that is how a person's request used to end as
+   * `scan/peer-not-found` after a perfectly good read.
+   *
+   * @return false when the actuation did not achieve its goal; `result.stage` and
+   *         `result.error` carry the verdict.
+   */
+  bool sendCommandAndWatch(Action action, const Budget &budget, Result &result) {
+    const Command command = action == Action::Lock ? Command::Lock : Command::Unlock;
+    const int64_t start = nowUs();
+
+    // 1. Where is the bolt right now? Nothing is decided without this: the lock,
+    //    not the caller's idea of the lock, is the only source of truth.
+    LockStatus before = LockStatus::Unknown;
+    if (!readPosition(budget, budget.messageMs, result, before)) {
+      if (result.error != ErrorCode::None) {
+        result.stage = Stage::Response;
+        return false;
       }
-      if (!isTerminal(event.status.status)) {
+      ESP_LOGW(TAG, "%s refused: the lock would not say where the bolt is", actionName(action));
+      result.error = ErrorCode::Timeout;
+      result.stage = Stage::Response;
+      return false;
+    }
+
+    if (motion::alreadyAtTarget(command, before)) {
+      result.timings.actionMs = elapsedMs(start);
+      ESP_LOGI(TAG, "bolt already reports %s; no %s command sent", statusName(before), commandName(command));
+      return true;
+    }
+    if (before == LockStatus::Moving) {
+      // Do not fight a bolt that is already travelling: a COMMAND issued mid-motion
+      // is at best ignored and at worst a second motion nobody asked for. The
+      // caller re-reads shortly and asks again once the bolt is at rest.
+      result.timings.actionMs = elapsedMs(start);
+      ESP_LOGI(TAG, "bolt is MOVING; %s not sent, will read again shortly", commandName(command));
+      return true;
+    }
+
+    // 2. Ask for the motion.
+    if (!sendFragments(m_session->sendCommand(command), result, budget)) {
+      result.stage = Stage::Write;
+      return false;
+    }
+    result.commandSent = true;
+    ESP_LOGI(TAG, "COMMAND %s sent from %s; the bolt may not start for %u ms", commandName(command),
+             statusName(before), static_cast<unsigned>(budget.motionStartMs));
+
+    // 3. Watch for the position the command was meant to produce.
+    const int64_t watchStart = nowUs();
+    bool motionSeen = false;
+    while (true) {
+      const uint32_t spent = elapsedMs(watchStart);
+      const uint32_t remaining = budget.actionMs > spent ? budget.actionMs - spent : 0;
+      const bool motorMayStillStart = spent < budget.motionStartMs;
+      if (remaining == 0) {
+        result.motionSeen = motionSeen;
+        result.timings.actionMs = elapsedMs(start);
+        result.error = motionSeen ? ErrorCode::Timeout : ErrorCode::ActuationFailed;
+        result.stage = Stage::Command;
+        ESP_LOGW(TAG, "no %s within %" PRIu32 " ms of the %s command (%s motion reported)",
+                 statusName(motion::targetPosition(command)), budget.actionMs, commandName(command),
+                 motionSeen ? "some" : "no");
+        return false;
+      }
+
+      LockStatus now = LockStatus::Unknown;
+      const uint32_t waitSlice = std::min(remaining, static_cast<uint32_t>(budget.pollSliceMs));
+      if (!readPosition(budget, waitSlice, result, now)) {
+        if (result.error != ErrorCode::None) {
+          // A link or protocol failure is the verdict, never a mechanical one.
+          result.stage = Stage::Command;
+          return false;
+        }
+        continue;  // silence: the lock volunteers nothing while the motor runs
+      }
+      if (now == LockStatus::Moving) {
+        motionSeen = true;
+      }
+
+      const motion::Verdict verdict = motion::observe(command, now, before, motionSeen, motorMayStillStart);
+      if (verdict == motion::Verdict::KeepWaiting) {
         continue;
       }
-      const bool satisfied = (action == Action::Lock && event.status.status == LockStatus::Locked) ||
-                             (action == Action::Unlock &&
-                              (event.status.status == LockStatus::Unlocked || event.status.status == LockStatus::Opened));
-      if (satisfied) {
-        return Stage::None;
+      result.motionSeen = motionSeen;
+      result.timings.actionMs = elapsedMs(start);
+      if (verdict == motion::Verdict::ReachedTarget) {
+        ESP_LOGI(TAG, "bolt reached %s %" PRIu32 " ms after the %s command (motion %s)", statusName(now),
+                 elapsedMs(watchStart), commandName(command), motionSeen ? "seen" : "not seen");
+        return true;
       }
-      ESP_LOGW(TAG, "lock ended in %s after %s", statusName(event.status.status), actionName(action));
-      result.error = ErrorCode::SessionRejected;
-      return Stage::Command;
+      result.error = ErrorCode::ActuationFailed;
+      result.stage = Stage::Command;
+      ESP_LOGW(TAG, "%s did not do its work: %s (bolt %s -> %s, motion %s, start window %u ms)", commandName(command),
+               motion::verdictName(verdict), statusName(before), statusName(now), motionSeen ? "seen" : "not seen",
+               static_cast<unsigned>(budget.motionStartMs));
+      return false;
     }
   }
 

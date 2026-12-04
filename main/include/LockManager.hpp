@@ -30,6 +30,20 @@ public:
         MQTT,
     };
 
+    /**
+     * @enum lockStates
+     * @brief The state vocabulary of the event bus and of the lock services.
+     *
+     * The first four values are exactly the values HAP defines for
+     * LockCurrentState (0 unsecured, 1 secured, 2 jammed, 3 unknown) and the first
+     * two are LockTargetState (0 unsecured, 1 secured). `UNLOCKING` and `LOCKING`
+     * are **not** valid LockCurrentState values - HAP has no "in progress" value
+     * for a lock, and represents an in-flight request by target != current.
+     * HomeSpan logs "out of range... may cause device to become non-responsive" if
+     * 4 or 5 is written to that characteristic. The eqiva path never produces them;
+     * MqttManager uses them only as words in its own JSON status topic. `MAX` is
+     * the "leave this half unchanged" sentinel of overrideState.
+     */
     enum lockStates { UNLOCKED, LOCKED, JAMMED, UNKNOWN, UNLOCKING, LOCKING, MAX };
 
     /**
@@ -82,6 +96,21 @@ public:
      * @param source The origin of the override.
      */
     void overrideState(uint8_t cstate, uint8_t tstate, Source source);
+
+    /**
+     * @brief Record where the bolt physically is, and make that the wanted state too.
+     *
+     * For the one reporter that reads the real bolt: the eqiva lock. A position the
+     * lock reported is not a request, so this publishes no hardware action at all -
+     * it can never move the bolt - but unlike a current-state update it also retires
+     * a wanted state that the hardware has proved unreachable. Without that second
+     * half, a failed request leaves a HomeKit controller showing it as pending for
+     * as long as the board is powered.
+     *
+     * @param currentState Position the lock reported, in lockStates values.
+     * @param targetState Wanted state to record with it, normally the same.
+     */
+    void syncPosition(int currentState, int targetState);
 private:
     const espConfig::misc_config_t& m_miscConfig;
     const espConfig::actions_config_t& m_actionsConfig;
@@ -91,6 +120,7 @@ private:
     AppEventLoop::SubscriptionHandle m_override_state_event;
     AppEventLoop::SubscriptionHandle m_target_state_event;
     AppEventLoop::SubscriptionHandle m_update_state_event;
+    AppEventLoop::SubscriptionHandle m_sync_state_event;
     AppEventLoop::SubscriptionHandle m_nfc_event;
 
     esp_timer_handle_t momentaryStateTimer = nullptr;

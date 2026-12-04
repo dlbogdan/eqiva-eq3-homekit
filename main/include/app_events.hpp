@@ -7,6 +7,18 @@ enum {
     LOCK_UPDATE_STATE,
     LOCK_TARGET_STATE_CHANGED,
     LOCK_OVERRIDE_STATE,
+    /**
+     * @brief Report where the bolt physically is and make that both the current
+     *        and the wanted state.
+     *
+     * Different from LOCK_UPDATE_STATE, which leaves the wanted state alone, and
+     * from LOCK_OVERRIDE_STATE, which publishes a hardware action. A position read
+     * from the lock is neither a request nor a command and must never reach the
+     * motor, but it does have to retire a request the hardware cannot satisfy:
+     * HomeSpan commits a target the moment the service accepts it, so a target
+     * nothing can reach is a Home app that waits forever.
+     */
+    LOCK_SYNC_STATE,
 };
 
 ESP_EVENT_DECLARE_BASE(NFC_EVENT);

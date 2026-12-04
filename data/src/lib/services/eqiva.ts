@@ -27,8 +27,17 @@ export interface EqivaJob {
   trigger: number;
   stage: string;
   error: string;
-  /** The lock's own status code: -1 none, 0 unknown, 1 moving, 2 unlocked, 3 locked, 4 opened. */
+  /**
+   * The lock's own status code (the wire vocabulary): -1 none, 0 unknown,
+   * 1 moving, 2 unlocked, 3 locked, 4 opened. Not the same table as
+   * `EqivaStatus.verifiedState`: decoding one with the other's names is what made a
+   * real unlock read as "unknown" and a real lock as "moving".
+   */
   lockStatus: number;
+  /** Whether this session wrote a COMMAND, as opposed to only reading the bolt. */
+  commandSent: boolean;
+  /** Whether the lock reported the bolt MOVING at any point during this session. */
+  motionSeen: boolean;
   timingsMs: EqivaTimings;
   notifyFragments: number;
   /** Only present when the session got a reading; absent on a failed scan. */
@@ -45,8 +54,24 @@ export interface EqivaStatus {
   linkUp: boolean;
   address?: string;
   userId?: number;
-  /** HomeSpan lockStates: -1 never verified. */
+  /**
+   * Where the bolt was last verified, in the lock layer's vocabulary - the same
+   * values HomeKit's LockCurrentState uses: -1 never observed, 0 unlocked,
+   * 1 locked, 2 jammed, 3 unknown. Deliberately not the wire code in
+   * `lastJob.lockStatus`, which numbers the same ideas differently.
+   */
   verifiedState: number;
+  /**
+   * True while the lock reports the bolt travelling. There is no HomeKit value for
+   * "in progress" - a request in flight is `requestedTarget !== verifiedState` -
+   * so a moving bolt is reported here and the last verified position stays put.
+   */
+  inMotion: boolean;
+  /**
+   * Present while the board is still working towards a request, in the same
+   * vocabulary as `verifiedState`. Its absence means nothing is outstanding.
+   */
+  requestedTarget?: number;
   verifiedAgeMs?: number;
   pollIntervalSec: number;
   /** Whether a lock-layer target state may move the bolt. Safety-relevant. */

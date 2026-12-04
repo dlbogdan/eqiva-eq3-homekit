@@ -3079,7 +3079,25 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
     response.addString("address", eqiva::formatAddress(snap.address).c_str());
     response.addNumber("userId", snap.userId);
   }
+  // Two vocabularies, and the names keep them apart on purpose.
+  //
+  //   verifiedState / requestedTarget  LockManager::lockStates, which for the
+  //                                    values in range is HAP's LockCurrentState:
+  //                                    0 unsecured, 1 secured, 2 jammed,
+  //                                    3 unknown, -1 never observed.
+  //   lastJob.lockStatus               the eqiva wire status the lock last
+  //                                    reported: 0 unknown, 1 moving, 2 unlocked,
+  //                                    3 locked, 4 opened, -1 no reading.
+  //
+  // Decoding one with the other's table is not cosmetic: read that way, a real
+  // unlock shows as "unknown" and a real lock as "moving".
   response.addNumber("verifiedState", snap.verifiedState);
+  response.addBool("inMotion", snap.inMotion);
+  if (snap.requestedTarget >= 0) {
+    // A request the board is still working towards. Its presence is the whole
+    // sign that anything is in flight: HAP has no "in progress" lock state.
+    response.addNumber("requestedTarget", snap.requestedTarget);
+  }
   if (snap.verifiedAgeMs != UINT32_MAX) {
     response.addNumber("verifiedAgeMs", snap.verifiedAgeMs);
   }
@@ -3099,6 +3117,13 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
     job.addString("stage", eqiva::stageName(static_cast<eqiva::Stage>(snap.lastStage)));
     job.addString("error", eqiva::errorName(static_cast<eqiva::ErrorCode>(snap.lastError)));
     job.addNumber("lockStatus", snap.lastLockStatus);
+    // What the session actually did, which `error` alone cannot say: whether a
+    // COMMAND was written at all (a read may have found the bolt already where it
+    // was asked for), and whether the lock ever reported the bolt travelling.
+    // "never moved" and "moved and ended elsewhere" are different faults with
+    // different fixes, and this is what tells them apart from the bench.
+    job.addBool("commandSent", snap.lastCommandSent);
+    job.addBool("motionSeen", snap.lastMotionSeen);
     job.withObject("timingsMs", [&](JsonBuilder &ms) {
       ms.addNumber("total", snap.timings.totalMs);
       ms.addNumber("scan", snap.timings.scanMs);

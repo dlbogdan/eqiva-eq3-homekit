@@ -66,9 +66,17 @@ struct Budget {
   /**
    * How long to keep observing after starting the motor. Measured on a real
    * lock: the bolt may not begin moving for 5-15 s after COMMAND, so the whole
-   * cycle needs more than the 25 s an earlier build allowed.
+   * cycle needs more than the 25 s an earlier build allowed, and more than the
+   * few seconds an earlier build spent before declaring the lock had refused.
    */
   uint16_t actionMs = 60000;
+  /**
+   * How long after a COMMAND the motor may still be about to start. Measured
+   * 5-15 s on a real lock, so this is generous at 20 s. Inside this window a
+   * report of the position the bolt was already in is not a verdict - it is what
+   * the lock says before it has begun. See `eqiva/motion.hpp`.
+   */
+  uint16_t motionStartMs = 20000;
   uint16_t disconnectMs = 3000;
 };
 
@@ -92,6 +100,16 @@ struct Timings {
   int16_t wifiRssi = kRssiUnknown;
 };
 
+/**
+ * @brief What one session is asked to do on the lock.
+ *
+ * `Lock` and `Unlock` are **requests, not blind commands**: the session reads the
+ * bolt's position first, inside the same connection, and sends the COMMAND only
+ * when that read says the bolt is not where it is being asked to go. Reading in
+ * a session of its own was measured to cost another 5-8 s and to begin with a
+ * scan for a lock that stopped advertising because we had just been connected to
+ * it, which is how a request turned into `scan/peer-not-found`.
+ */
 enum class Action : uint8_t {
   Status,
   Lock,
@@ -130,6 +148,13 @@ const char *cccdModeName(CccdMode mode);
  * `statusValid` is only true when the lock reported that status inside this
  * session; a failed session never carries a stale status as if it were an
  * observation.
+ *
+ * `commandSent` and `motionSeen` separate the three things an actuation can be,
+ * which `stage`/`error` alone cannot: the bolt was never asked to move (the read
+ * said it was already there), it was asked and the lock never reported motion,
+ * and it was asked, the lock reported motion, and that motion ended somewhere
+ * else. Those need different fixes - a wrong policy, a lock that will not
+ * actuate, and a lock that actuates into the wrong position.
  */
 struct Result {
   Stage stage = Stage::None;
@@ -137,6 +162,10 @@ struct Result {
   Timings timings{};
   StatusInfo status{};
   bool statusValid = false;
+  /** A COMMAND was written to the lock during this session. */
+  bool commandSent = false;
+  /** The lock reported MOVING at some point during this session. */
+  bool motionSeen = false;
   Credentials credentials{};
   bool credentialsValid = false;
 

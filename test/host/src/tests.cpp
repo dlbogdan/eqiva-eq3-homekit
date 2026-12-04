@@ -17,6 +17,7 @@
 #include "eqiva/framing.hpp"
 #include "eqiva/key_card.hpp"
 #include "eqiva/message.hpp"
+#include "eqiva/motion.hpp"
 #include "eqiva/session.hpp"
 #include "vectors.hpp"
 
@@ -545,6 +546,96 @@ void testSetupFinishGate() {
 }
 
 }  // namespace
+// Policy for what a bolt report means during one actuation. The expectations come
+// from the lock's measured behaviour - docs/eqiva/BENCH.md, 2026-12-02: the bolt
+// may not begin moving for 5-15 s after COMMAND, the first STATUS_INFO after the
+// command can name the position the bolt was already in, and OPENED is not the
+// lock's word for an unlocked bolt. They are not transcribed from the firmware's
+// own reasoning.
+void testBoltMotionPolicy() {
+  using namespace motion;
+
+  CHECK(isPosition(LockStatus::Locked));
+  CHECK(isPosition(LockStatus::Unlocked));
+  CHECK(isPosition(LockStatus::Opened));
+  CHECK(!isPosition(LockStatus::Moving));
+  CHECK(!isPosition(LockStatus::Unknown));
+
+  CHECK(targetPosition(Command::Lock) == LockStatus::Locked);
+  CHECK(targetPosition(Command::Unlock) == LockStatus::Unlocked);
+  CHECK(targetPosition(Command::Open) == LockStatus::Unknown);
+
+  // Deciding not to move the bolt needs the position's own word. This is the
+  // regression that made an unlock do nothing at all: a read answering OPENED was
+  // taken as proof the bolt was already unlocked, so no COMMAND was ever sent.
+  CHECK(alreadyAtTarget(Command::Unlock, LockStatus::Unlocked));
+  CHECK(!alreadyAtTarget(Command::Unlock, LockStatus::Opened));
+  CHECK(!alreadyAtTarget(Command::Unlock, LockStatus::Locked));
+  CHECK(!alreadyAtTarget(Command::Unlock, LockStatus::Moving));
+  CHECK(!alreadyAtTarget(Command::Unlock, LockStatus::Unknown));
+  CHECK(alreadyAtTarget(Command::Lock, LockStatus::Locked));
+  CHECK(!alreadyAtTarget(Command::Lock, LockStatus::Opened));
+  CHECK(!alreadyAtTarget(Command::Lock, LockStatus::Unlocked));
+
+  // Accepting a finished motion settles for the best evidence available, so OPENED
+  // counts for UNLOCK here. The asymmetry with alreadyAtTarget is deliberate.
+  CHECK(reachedTarget(Command::Unlock, LockStatus::Unlocked));
+  CHECK(reachedTarget(Command::Unlock, LockStatus::Opened));
+  CHECK(!reachedTarget(Command::Unlock, LockStatus::Locked));
+  CHECK(reachedTarget(Command::Lock, LockStatus::Locked));
+  CHECK(!reachedTarget(Command::Lock, LockStatus::Opened));
+
+  // The central regression. A COMMAND only starts the motor, and this lock answers
+  // the first question about 15 ms later with where the bolt already was. Treating
+  // that as the verdict ended every unlock with "the lock ended in locked", and a
+  // lock survived only when the first answer happened to be MOVING - which is what
+  // "unlock never works, lock only sometimes" was.
+  CHECK(observe(Command::Unlock, LockStatus::Locked, LockStatus::Locked, false, true) == Verdict::KeepWaiting);
+  CHECK(observe(Command::Lock, LockStatus::Unlocked, LockStatus::Unlocked, false, true) == Verdict::KeepWaiting);
+
+  // Past the window in which the motor may still start, the same report is a
+  // verdict: the command did nothing.
+  CHECK(observe(Command::Unlock, LockStatus::Locked, LockStatus::Locked, false, false) == Verdict::NeverMoved);
+
+  // The commanded position is accepted whenever it is reported, whether or not
+  // motion was seen in between: the lock is silent while the motor runs, so the
+  // absence of a MOVING report proves nothing.
+  CHECK(observe(Command::Unlock, LockStatus::Unlocked, LockStatus::Locked, false, true) == Verdict::ReachedTarget);
+  CHECK(observe(Command::Unlock, LockStatus::Unlocked, LockStatus::Locked, true, true) == Verdict::ReachedTarget);
+  CHECK(observe(Command::Lock, LockStatus::Locked, LockStatus::Unlocked, true, false) == Verdict::ReachedTarget);
+
+  // OPENED counts for an unlock only as a change. A lock that says OPENED before
+  // the command and OPENED after it has said nothing about the bolt, and calling
+  // that a successful unlock is how a request comes to look done while nothing moved.
+  CHECK(observe(Command::Unlock, LockStatus::Opened, LockStatus::Locked, false, true) == Verdict::ReachedTarget);
+  CHECK(observe(Command::Unlock, LockStatus::Opened, LockStatus::Opened, false, true) == Verdict::KeepWaiting);
+  CHECK(observe(Command::Unlock, LockStatus::Opened, LockStatus::Opened, false, false) == Verdict::NeverMoved);
+  CHECK(observe(Command::Lock, LockStatus::Opened, LockStatus::Unlocked, false, true) != Verdict::ReachedTarget);
+
+  // Motion observed, bolt at rest somewhere else: the lock actuated into the wrong
+  // position, which is a different fault from never actuating.
+  CHECK(observe(Command::Unlock, LockStatus::Locked, LockStatus::Unlocked, true, false) == Verdict::MovedElsewhere);
+  CHECK(observe(Command::Unlock, LockStatus::Locked, LockStatus::Unknown, true, true) == Verdict::MovedElsewhere);
+
+  // MOVING is never a verdict, and neither is Unknown: the deadline decides those.
+  CHECK(observe(Command::Unlock, LockStatus::Moving, LockStatus::Locked, true, false) == Verdict::KeepWaiting);
+  CHECK(observe(Command::Lock, LockStatus::Unknown, LockStatus::Unlocked, false, false) == Verdict::KeepWaiting);
+  CHECK(observe(Command::Lock, LockStatus::Unknown, LockStatus::Unknown, true, true) == Verdict::KeepWaiting);
+
+  // A position that moved without the lock ever reporting MOVING is still evidence
+  // the bolt travelled, so it is reported as ending in the wrong place.
+  CHECK(observe(Command::Lock, LockStatus::Unlocked, LockStatus::Locked, false, false) == Verdict::MovedElsewhere);
+  CHECK(observe(Command::Lock, LockStatus::Opened, LockStatus::Locked, true, false) == Verdict::MovedElsewhere);
+
+  // Opened after an unlock is the best available evidence in either direction, and
+  // it cannot arise in practice: a read that answers Unlocked skips the command
+  // altogether (alreadyAtTarget), so a session never starts from there.
+  CHECK(observe(Command::Unlock, LockStatus::Opened, LockStatus::Unlocked, false, false) == Verdict::ReachedTarget);
+
+  CHECK(std::string_view(verdictName(Verdict::NeverMoved)) == "never-moved");
+  CHECK(std::string_view(verdictName(Verdict::ReachedTarget)) == "reached");
+}
+
 int main() {
   testAesKnownAnswer();
   testCryptoVectors();
@@ -560,6 +651,7 @@ int main() {
   testSessionGuards();
   testPairingSlotPolicy();
   testSetupFinishGate();
+  testBoltMotionPolicy();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

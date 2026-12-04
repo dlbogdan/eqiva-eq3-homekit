@@ -156,6 +156,8 @@ const char *errorName(ErrorCode error) {
       return "local-abort";
     case ErrorCode::InvalidArgument:
       return "invalid-argument";
+    case ErrorCode::ActuationFailed:
+      return "actuation-failed";
     default:
       return "unknown-error";
   }

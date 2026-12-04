@@ -11,6 +11,30 @@ EQ3_BOOT_LOG=${EQ3_BOOT_LOG:-$EQ3_LOG_DIR/tinys3_boot.log}
 EQ3_CALL_LOG=$EQ3_LOG_DIR/eq3_cli.log
 EQ3_STATUS_LOG=$EQ3_LOG_DIR/eq3_status.jsonl
 
+# Size in bytes of the partition an image belongs in, read out of a partition table
+# CSV: `app` for a built app image (matched on the TYPE column), `spiffs` for a built
+# littlefs image (the type there is `data`, so it has to match the SUBTYPE column).
+# Prints nothing and returns 1 when the table has no such partition, so the caller
+# can tell "no limit here" from a real limit.
+#
+# Two ways this was wrong while being written: comment lines in these tables start
+# with a space, not a #, so a naive /^#/ lets a sentence in a comment match; and
+# matching only the type column silently finds nothing for the web image, whose type
+# is `data`.
+#
+# usage: eq3_partition_size <table.csv> <app|spiffs>
+eq3_partition_size() {
+  local size
+  size=$(awk -F, -v want="$2" '
+    /^[[:space:]]*#/ { next }
+    tolower($2) == want || tolower($3) == want { gsub(/[[:space:]]/, "", $5); print $5; exit }
+  ' "$1")
+  case $size in
+    0x[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*) printf '%s\n' "$(( 16#${size#0x} ))" ;;
+    *) return 1 ;;
+  esac
+}
+
 eq3_need() {
   command -v "$1" >/dev/null 2>&1 || {
     echo "missing dependency: $1" >&2
@@ -157,12 +181,15 @@ eq3_summary() {
       "reg=\(.registered)", "conf=\(.credentialConfirmed)", "pend=\(.pendingPairing)",
       "state=\(.verifiedState|hk)", "addr=\(.address // "-")", "user=\(.userId // "-")",
       "stage=\(.lastJob.stage)", "err=\(.lastJob.error)", "lock=\(.lastJob.lockStatus|eq)",
+      "cmd=\(.lastJob.commandSent // false)", "motion=\(.lastJob.motionSeen // false)",
       "total=\(.lastJob.timingsMs.total)ms", "jobs=\(.counters.jobsRun)/\(.counters.jobsFailed)/\(.counters.jobsDropped)",
       "heap=\(.memory.internalFree)/\(.memory.internalLargestBlock)",
       "low=\(.memory.internalLowWater)", "stack=\(.memory.workerStackFreeBytes)",
       "ble=\(.lastJob.bleRssi // "-")dBm", "wifi=\(.lastJob.wifiRssi // "-")dBm",
       "notify=\(.lastJob.notifyFragments // 0)", "cccd=\(.cccdMode // "-")",
       "auto=\(if .autoActuation then "ON" else "off" end)",
-      (if .followUpInMs then "next=\(.followUpInMs)ms" else empty end)
+      (if .followUpInMs then "next=\(.followUpInMs)ms" else empty end),
+      (if .inMotion then "moving" else empty end),
+      (if .requestedTarget != null then "want=\(.requestedTarget|hk)" else empty end)
     ] | join(" ")' <<<"$1"
 }

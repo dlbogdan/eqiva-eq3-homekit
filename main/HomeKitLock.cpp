@@ -385,10 +385,23 @@ void HomeKitLock::setupDebugCommands() {
  * @param targetState The desired/target lock state to set (use HAP lock target state values appropriate for the platform).
  */
 void HomeKitLock::updateLockState(int currentState, int targetState) {
-    if (m_lockCurrentState->getNewVal() != currentState) {
+    // Both characteristics have a range HAP fixes: LockCurrentState allows
+    // 0 unsecured, 1 secured, 2 jammed, 3 unknown; LockTargetState allows only 0
+    // and 1. HomeSpan's setVal() warns "out of range ... may cause device to
+    // become non-responsive" and then transmits the value anyway, so a subscriber
+    // that forwards whatever the bus carried can make the accessory misbehave for
+    // every HomeKit controller at once. A value outside the range is a report of
+    // motion, not of position, and HAP shows an in-flight request as target !=
+    // current - so the last position in range stays on screen instead.
+    const bool current_valid = currentState >= LockManager::UNLOCKED && currentState <= LockManager::UNKNOWN;
+    const bool target_valid = targetState >= LockManager::UNLOCKED && targetState <= LockManager::LOCKED;
+    if (!current_valid || !target_valid) {
+        ESP_LOGW(TAG, "Ignoring out-of-range lock state for HomeKit (c:%d t:%d)", currentState, targetState);
+    }
+    if (current_valid && m_lockCurrentState->getNewVal() != currentState) {
         m_lockCurrentState->setVal(currentState);
     }
-    if (m_lockTargetState->getNewVal() != targetState) {
+    if (target_valid && m_lockTargetState->getNewVal() != targetState) {
         m_lockTargetState->setVal(targetState);
     }
 }

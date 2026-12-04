@@ -163,6 +163,15 @@ enum class ErrorCode : uint8_t {
   Expired,
   LocalAbort,
   InvalidArgument,
+  /**
+   * @brief The lock was asked to move the bolt and the motion did not happen.
+   *
+   * Split from a link failure on purpose: the session reached the lock, the
+   * COMMAND was written, and the lock either reported the bolt still where the
+   * command found it, or came to rest in a position nobody asked for. `Result`
+   * says which, through `motionSeen`.
+   */
+  ActuationFailed,
 };
 
 const char *errorName(ErrorCode error);

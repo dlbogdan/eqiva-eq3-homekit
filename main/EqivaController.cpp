@@ -11,6 +11,7 @@
 #include "LockManager.hpp"
 #include "app_events.hpp"
 #include "eqiva/key_card.hpp"
+#include "eqiva/motion.hpp"
 #include "eventStructs.hpp"
 
 const char *EqivaController::TAG = "EqivaCtrl";
@@ -23,8 +24,26 @@ uint32_t uptimeMs() {
   return static_cast<uint32_t>(esp_timer_get_time() / 1000);
 }
 
-/** Map the lock's own status onto the state vocabulary the event bus uses. */
-int toLockState(const eqiva::StatusInfo &status, int requestedState) {
+/**
+ * @brief Map the lock's own status onto a value HomeKit accepts.
+ *
+ * The return is in `LockManager::lockStates` vocabulary, which for the four values
+ * HomeKit's LockCurrentState allows (0 unsecured, 1 secured, 2 jammed, 3 unknown)
+ * is the same vocabulary HomeSpan uses. It is deliberately not that enum as a
+ * whole: HAP reserves values above 3, HomeSpan logs "out of range... may cause
+ * device to become non-responsive" when one is pushed into the characteristic, and
+ * a Home app handed UNLOCKING(4) shows nothing useful. HAP has no "in progress"
+ * value for a lock on purpose - an in-flight request is carried by
+ * `target != current` - so a MOVING report maps to -1 and publishes nothing at
+ * all. The request the person made is what makes the Home app wait, and the last
+ * position the lock really reported is what stays on screen until it does not.
+ *
+ * OPENED is published as unlocked. That is the asymmetry documented in
+ * `eqiva/motion.hpp` showing up here: a read of OPENED is not proof enough to
+ * *skip* a command, but it is the best evidence available about a bolt that is not
+ * locked, and it is reported as such.
+ */
+int homeKitPosition(const eqiva::StatusInfo &status) {
   switch (status.status) {
     case eqiva::LockStatus::Locked:
       return LockManager::LOCKED;
@@ -32,11 +51,7 @@ int toLockState(const eqiva::StatusInfo &status, int requestedState) {
     case eqiva::LockStatus::Opened:
       return LockManager::UNLOCKED;
     case eqiva::LockStatus::Moving:
-      // The lock says it is moving but not where to; the command we issued says
-      // which way, otherwise this stays unknown rather than being guessed.
-      return requestedState == LockManager::UNLOCKED ? LockManager::UNLOCKING
-                                                    : (requestedState == LockManager::LOCKED ? LockManager::LOCKING
-                                                                                             : LockManager::UNKNOWN);
+      return -1;  // a motion, not a position: nothing to publish
     case eqiva::LockStatus::Unknown:
     default:
       return LockManager::UNKNOWN;
@@ -211,13 +226,19 @@ void EqivaController::workerLoop() {
       // Poll tick, or the follow-up read scheduled after a mid-motion observation.
       job.trigger = Trigger::Status;
       job.enqueuedAtMs = uptimeMs();
+      // Consumed here, not only in applyResult: a job that never reaches it (no
+      // credential, a pairing failure) would otherwise leave a due time in the
+      // past, and the wait below would then collapse to 1 ms forever.
+      m_followUpDueMs.store(0);
     }
 
     if (!fresh(job)) {
       ++m_jobsDropped;
-      ESP_LOGW(TAG, "Dropped stale %s request queued for %" PRIu32 " ms",
+      ESP_LOGW(TAG, "Dropped %s request queued for %" PRIu32 " ms (%s)",
                job.trigger == Trigger::Reconcile ? "reconcile" : (job.trigger == Trigger::Pair ? "pair" : "status"),
-               uptimeMs() - job.enqueuedAtMs);
+               uptimeMs() - job.enqueuedAtMs,
+               job.trigger == Trigger::Reconcile && job.seq != m_reconcileSeq.load() ? "superseded by a newer ask"
+                                                                                     : "past its deadline");
       continue;
     }
     handleJob(job);
@@ -233,7 +254,16 @@ bool EqivaController::fresh(const Job &job) const {
   if (job.trigger == Trigger::Status) {
     return true;
   }
-  return uptimeMs() - job.enqueuedAtMs <= kCommandExpiryMs;
+  // A request a person has since repeated is not late, it is superseded, and the
+  // distinction decides which of the two asks the bolt obeys. A session runs 5-8 s
+  // when the lock is advertising and up to a minute when the bolt has to be watched,
+  // so a second tap while the first is in flight is normal - and dropping it because
+  // it queued "too long ago" leaves the Home app showing the state that tap asked for
+  // while the board never intends to reach it. The newest ask is the one that runs.
+  if (job.trigger == Trigger::Reconcile && job.seq != m_reconcileSeq.load()) {
+    return false;
+  }
+  return uptimeMs() - job.enqueuedAtMs <= kRequestExpiryMs;
 }
 
 namespace {
@@ -291,6 +321,9 @@ void EqivaController::handleJob(const Job &job) {
     if (!m_store.primary(record)) {
       ESP_LOGW(TAG, "No lock registered; ignoring %s request",
                job.trigger == Trigger::Reconcile ? "reconcile" : "status");
+      if (requestOutstanding()) {
+        abandonRequest("no lock is registered");
+      }
       return;
     }
     if (job.trigger == Trigger::Reconcile) {
@@ -299,6 +332,13 @@ void EqivaController::handleJob(const Job &job) {
         return;
       }
       action = job.targetState == LockManager::LOCKED ? eqiva::ble::Action::Lock : eqiva::ble::Action::Unlock;
+      // A person asked for this, so remember the ask and not just the command:
+      // the follow-up reads that a slow bolt forces are judged against this
+      // request, and giving up on it is the moment the board corrects what
+      // HomeKit is showing instead of leaving the Home app waiting forever.
+      m_requestTarget.store(job.targetState);
+      m_requestAtMs.store(uptimeMs());
+      m_requestSessionRan.store(false);
     }
   }
 
@@ -307,26 +347,6 @@ void EqivaController::handleJob(const Job &job) {
   const eqiva::Credentials credentials = record.credentials();
   const std::string name = record.nameString();
   eqiva::ble::Budget budget;
-
-  if (job.trigger == Trigger::Reconcile) {
-    // Read first: the lock is the only source of truth about where the bolt is,
-    // so a command is only issued once a fresh read says it is needed. The boot
-    // notification and repeated requests therefore cost a read, not a motion.
-    const eqiva::ble::Result read = m_runner.run(address, eqiva::ble::Action::Status, credentials, budget);
-    applyResult(job, read);
-    if (!read.ok()) {
-      return;
-    }
-    if (toLockState(read.status, -1) == job.targetState) {
-      ESP_LOGI(TAG, "Lock already reports the requested state; no command sent");
-      return;
-    }
-    if (read.status.status == eqiva::LockStatus::Moving) {
-      ESP_LOGI(TAG, "Lock is mid-motion; deferring to the next read");
-      return;
-    }
-    m_requestedState.store(job.targetState);
-  }
 
   if (action == eqiva::ble::Action::Pair) {
     const eqiva::ble::Result result =
@@ -354,7 +374,12 @@ void EqivaController::handleJob(const Job &job) {
     return;
   }
 
-  m_requestedState.store(action == eqiva::ble::Action::Lock ? LockManager::LOCKED : LockManager::UNLOCKED);
+  // One session for the whole request. Inside the connection it already holds,
+  // the session reads where the bolt is and only writes COMMAND when that read
+  // says the bolt is not where it is being asked to go - see `eqiva::ble::Action`.
+  // Reading in a session of its own cost another 5-8 s and began with a scan for
+  // a lock that had stopped advertising because we were just connected to it, so
+  // a person's request arrived as `scan/peer-not-found` after a good read.
   const eqiva::ble::Result result = m_runner.run(address, action, credentials, budget);
   applyResult(job, result);
 
@@ -383,17 +408,13 @@ void EqivaController::applyResult(const Job &job, const eqiva::ble::Result &resu
   m_last.timings = result.timings;
   m_last.linkUp = m_runner.linkUp();
   m_last.lastLockStatus = result.statusValid ? static_cast<int>(result.status.status) : -1;
+  m_last.lastCommandSent = result.commandSent;
+  m_last.lastMotionSeen = result.motionSeen;
+  m_last.inMotion = result.statusValid && result.status.status == eqiva::LockStatus::Moving;
   m_last.jobsRun = m_jobsRun;
   m_last.jobsFailed = m_jobsFailed;
   m_last.jobsDropped = m_jobsDropped;
   xSemaphoreGive(m_snapMutex);
-
-  if (result.statusValid) {
-    if (result.status.batteryLow) {
-      ESP_LOGW(TAG, "Lock reports a low battery");
-    }
-    publishVerified(result.status);
-  }
 
   if (credentialRejected(result.error)) {
     markCredentialSuspect(true);
@@ -403,48 +424,211 @@ void EqivaController::applyResult(const Job &job, const eqiva::ble::Result &resu
     markCredentialSuspect(false);
   }
 
-  // A bolt that was still travelling when the session ended is the one case where
-  // the next read must not wait for the poll interval: the published state is
-  // transitional and the truth is a few seconds away. A command that ended
-  // without a terminal position counts too, because the motor may have started
-  // after the link went away and only a read says so. Bounded, so a lock that
-  // reports motion forever cannot drive constant sessions.
+  // What is published next depends on what is still being asked for, so that is
+  // settled first. Two rules hold it together:
   //
-  // A session that never reached the lock is deliberately excluded. It says
-  // nothing about the bolt, and retrying it every few seconds against a lock that
-  // is asleep, out of range or unpowered just spends the radio: measured, two
-  // such retries cost 17.6 s each of scanning back to back.
-  const bool terminal = result.statusValid && (result.status.status == eqiva::LockStatus::Locked ||
-                                               result.status.status == eqiva::LockStatus::Unlocked ||
-                                               result.status.status == eqiva::LockStatus::Opened);
+  //  - While a request is live, a read changes only the *current* state. The gap
+  //    between wanted and current is how HAP says a request is in flight, and
+  //    closing it early tells a HomeKit controller the bolt got there.
+  //  - When nothing is live, the position the lock reported is both: the bolt is
+  //    where it is, and nobody is asking for anywhere else. That is what lets an
+  //    auto-lock, a hand turn of the deadbolt, or a failed request move what the
+  //    Home app shows instead of leaving it stranded.
+  //
+  // A request is owned by the job that carried it. A poll that happens to land
+  // while an actuation is still queued says nothing about that actuation, so it
+  // may update the current state but may never retire the request.
+  const bool owns_request = job.trigger == Trigger::Reconcile;
+  const bool request_live = requestOutstanding();
+  const bool at_rest = result.statusValid && eqiva::motion::isPosition(result.status.status);
   const bool moving = result.statusValid && result.status.status == eqiva::LockStatus::Moving;
-  const bool neverReachedLock = result.stage == eqiva::Stage::Radio || result.stage == eqiva::Stage::Scan ||
-                                result.stage == eqiva::Stage::Connect || result.stage == eqiva::Stage::Local;
-  const bool needsFollowUp = !neverReachedLock && (moving || (job.trigger == Trigger::Reconcile && !terminal));
-  if (needsFollowUp) {
+  const bool request_expired = request_live && elapsedSinceRequestMs() > kRequestExpiryMs;
+
+  // A session that never reached the lock says nothing about the bolt, and
+  // retrying it every few seconds against a lock that is asleep, out of range or
+  // unpowered just spends the radio: measured, two such attempts back to back cost
+  // 17.6 s each of scanning. Those are closed, not chased.
+  const bool reached_lock = result.stage != eqiva::Stage::Radio && result.stage != eqiva::Stage::Scan &&
+                            result.stage != eqiva::Stage::Connect && result.stage != eqiva::Stage::Local;
+  const bool wants_follow_up =
+      reached_lock && !request_expired && (moving || (owns_request && request_live && !at_rest));
+
+  bool following_up = false;
+  if (wants_follow_up) {
     const unsigned tries = m_followUpTries.load();
     if (tries < kFollowUpMaxTries) {
       m_followUpTries.store(static_cast<uint8_t>(tries + 1));
       m_followUpDueMs.store(uptimeMs() + kFollowUpDelayMs);
-      ESP_LOGI(TAG, "Lock position unresolved after %s; reading again in %" PRIu32 " ms (follow-up %u of %u)",
+      following_up = true;
+      ESP_LOGI(TAG, "bolt unresolved after %s; reading again in %" PRIu32 " ms (follow-up %u of %u)",
                moving ? "a mid-motion read" : eqiva::errorName(result.error), kFollowUpDelayMs, tries + 1,
                static_cast<unsigned>(kFollowUpMaxTries));
     } else {
-      m_followUpDueMs.store(0);
-      ESP_LOGW(TAG, "Lock position still unresolved after %u follow-ups; reporting that instead of polling forever",
+      ESP_LOGW(TAG, "bolt still unresolved after %u follow-ups; reporting that instead of polling forever",
                static_cast<unsigned>(kFollowUpMaxTries));
     }
-  } else {
+  }
+  if (!following_up) {
     m_followUpTries.store(0);
     m_followUpDueMs.store(0);
   }
+
+  // The follow-up is always a read, never a repeat of the command: a bolt that has
+  // been asked once needs watching, not asking again, and a COMMAND issued
+  // mid-motion risks a second motion nobody asked for.
+  if (result.statusValid) {
+    if (result.status.batteryLow) {
+      ESP_LOGW(TAG, "lock reports a low battery");
+    }
+    // The wanted state is kept only where this job cannot settle the request: while
+    // a follow-up is coming, or for a read whose actuation has not run yet.
+    const bool keeps_wanted =
+        request_live && (following_up || (!owns_request && !m_requestSessionRan.load()));
+    publishVerified(result.status, keeps_wanted);
+  }
+
+  if (!request_live) {
+    return;
+  }
+  if (owns_request) {
+    m_requestSessionRan.store(true);
+    if (!following_up) {
+      const char *why = request_expired   ? "the request went stale"
+                        : result.ok()     ? "the session ended"
+                        : reached_lock    ? eqiva::stageName(result.stage)
+                                          : "the lock was not reached";
+      finishRequest(result, why);
+    }
+    return;
+  }
+
+  // A read that is not the actuation itself. Once that session has run, this is how
+  // the request is reported: the follow-up chain ends on a read, and the read that
+  // ends it has to close the request, satisfied or not. Before it has run - a poll
+  // that lands while somebody's request is still queued behind an ongoing session -
+  // such a read says nothing about what the motor will do, so it may update the
+  // current state but must not retire the request.
+  if (!m_requestSessionRan.load() || following_up) {
+    return;
+  }
+  finishRequest(result, "a follow-up read");
 }
 
-void EqivaController::publishVerified(const eqiva::StatusInfo &status) {
-  const int state = toLockState(status, m_requestedState.load());
-  m_verifiedState.store(state);
+/**
+ * @brief Publish where the bolt is, in the only form HomeKit accepts.
+ *
+ * @param keepWanted true while a request is still live: then only the current
+ *                   state moves and the wanted state is left where the person left
+ *                   it. False means the position is also what is wanted.
+ */
+void EqivaController::publishVerified(const eqiva::StatusInfo &status, bool keepWanted) {
+  const int position = homeKitPosition(status);
   m_verifiedAtMs.store(uptimeMs());
-  writeEventLockState(static_cast<uint8_t>(state), static_cast<uint8_t>(state), LockManager::INTERNAL);
+
+  if (position < 0) {
+    // The lock says the bolt is travelling. There is nothing to publish: HAP has
+    // no in-progress value for a lock, and the old mapping pushed
+    // LockManager::UNLOCKING(4) and LOCKING(5) into LockCurrentState, a HAP
+    // characteristic that allows 0-3. HomeSpan logs "out of range... may cause
+    // device to become non-responsive" and sends the value anyway, and a Home app
+    // handed 4 or 5 shows nothing useful. The last position the lock reported stays
+    // on screen; the wanted state is what shows the request as pending.
+    ESP_LOGI(TAG, "lock reports the bolt MOVING; the last verified position stays");
+    return;
+  }
+
+  m_verifiedState.store(position);
+  EventLockState s{};
+  s.currentState = static_cast<uint8_t>(position);
+  s.targetState = static_cast<uint8_t>(position);
+  s.source = LockManager::INTERNAL;
+  std::vector<uint8_t> payload;
+  alpaca::serialize(s, payload);
+  const int event = keepWanted ? LOCK_UPDATE_STATE : LOCK_SYNC_STATE;
+  if (AppEventLoop::publish(LOCK_EVENT, event, payload.data(), payload.size()) != ESP_OK) {
+    ESP_LOGW(TAG, "could not publish the bolt position (%s)", eqiva::statusName(status.status));
+    return;
+  }
+  ESP_LOGI(TAG, "bolt reported %s -> HomeKit %s (%s)", eqiva::statusName(status.status),
+           homeLockStateName(s.currentState), keepWanted ? "current only, a request is live" : "current and wanted");
+}
+
+/**
+ * @brief Close the request that has not been satisfied, and correct what HomeKit is told.
+ *
+ * HomeSpan commits `LockTargetState` as soon as the service's `update()` returns
+ * true, so a request this board cannot satisfy would otherwise leave the Home app
+ * showing "unlocking" forever: the accessory promised it would get there and never
+ * says it did not. This is the place that says it.
+ *
+ * A correction needs a position. When the session learned none, the last verified
+ * position is used, because "the bolt is where we last saw it, and we are no longer
+ * asking" is a truer statement than an unsatisfiable request standing open.
+ */
+void EqivaController::finishRequest(const eqiva::ble::Result &result, const char *why) {
+  const int requested = m_requestTarget.exchange(LockManager::UNKNOWN);
+  m_requestAtMs.store(0);
+  m_requestSessionRan.store(false);
+  if (requested == LockManager::UNKNOWN) {
+    return;
+  }
+
+  int position = result.statusValid ? homeKitPosition(result.status) : LockManager::UNKNOWN;
+  if (position < 0 || position == LockManager::UNKNOWN) {
+    position = m_verifiedState.load();  // may still be -1: nothing was ever observed
+  }
+  if (position < 0) {
+    ESP_LOGW(TAG, "request for %s closed with no position ever read (%s)", homeLockStateName(static_cast<uint8_t>(requested)),
+             why);
+    return;
+  }
+  if (position == requested) {
+    ESP_LOGI(TAG, "request for %s satisfied: the bolt is %s", homeLockStateName(static_cast<uint8_t>(requested)),
+             homeLockStateName(static_cast<uint8_t>(position)));
+    return;
+  }
+  ESP_LOGW(TAG, "request for %s ends with the bolt %s (%s); the wanted state is corrected to match",
+           homeLockStateName(static_cast<uint8_t>(requested)), homeLockStateName(static_cast<uint8_t>(position)), why);
+  publishConsistentTarget(position, why);
+}
+
+void EqivaController::abandonRequest(const char *why) {
+  const int requested = m_requestTarget.exchange(LockManager::UNKNOWN);
+  m_requestAtMs.store(0);
+  if (requested == LockManager::UNKNOWN) {
+    return;
+  }
+  const int position = m_verifiedState.load();
+  ESP_LOGW(TAG, "request for %s abandoned (%s)", homeLockStateName(static_cast<uint8_t>(requested)), why);
+  if (position >= 0) {
+    publishConsistentTarget(position, why);
+  }
+}
+
+/**
+ * @brief Make the wanted state equal the position the lock reported.
+ *
+ * The only route to a HomeKit **target** change that is not somebody's request. It
+ * publishes LOCK_SYNC_STATE, which LockManager applies without publishing a
+ * hardware action, so this can never be mistaken for an order to move the bolt,
+ * and it can never come back to this worker as a command.
+ */
+void EqivaController::publishConsistentTarget(int position, const char *why) {
+  if (position < 0) {
+    return;  // nothing was ever observed: there is nothing to be consistent about
+  }
+  EventLockState s{};
+  s.currentState = static_cast<uint8_t>(position);
+  s.targetState = static_cast<uint8_t>(position);
+  s.source = LockManager::INTERNAL;
+  std::vector<uint8_t> payload;
+  alpaca::serialize(s, payload);
+  if (AppEventLoop::publish(LOCK_EVENT, LOCK_SYNC_STATE, payload.data(), payload.size()) != ESP_OK) {
+    ESP_LOGW(TAG, "could not publish the bolt position (%s): the lock layer keeps its own idea", why);
+    return;
+  }
+  ESP_LOGI(TAG, "bolt at %s; the lock layer is told that is also where it should be (%s)",
+           homeLockStateName(static_cast<uint8_t>(position)), why);
 }
 
 void EqivaController::markCredentialSuspect(bool suspect) {
@@ -482,8 +666,18 @@ void EqivaController::refreshSnapshotRecord() {
   m_last.verifiedState = m_verifiedState.load();
   const uint32_t at = m_verifiedAtMs.load();
   m_last.verifiedAgeMs = at == 0 ? UINT32_MAX : uptimeMs() - at;
+  m_last.requestedTarget = m_requestTarget.load();
   m_last.credentialSuspect = m_credentialSuspect.load();
   xSemaphoreGive(m_snapMutex);
+}
+
+bool EqivaController::requestOutstanding() const {
+  return m_requestTarget.load() != LockManager::UNKNOWN;
+}
+
+uint32_t EqivaController::elapsedSinceRequestMs() const {
+  const uint32_t at = m_requestAtMs.load();
+  return at == 0 ? 0U : uptimeMs() - at;
 }
 
 EqivaController::Snapshot EqivaController::snapshot() const {
@@ -493,6 +687,7 @@ EqivaController::Snapshot EqivaController::snapshot() const {
   copy.verifiedState = m_verifiedState.load();
   const uint32_t at = m_verifiedAtMs.load();
   copy.verifiedAgeMs = at == 0 ? UINT32_MAX : uptimeMs() - at;
+  copy.requestedTarget = m_requestTarget.load();
   copy.credentialSuspect = m_credentialSuspect.load();
   copy.pollIntervalSec = m_pollIntervalSec.load();
   copy.autoActuation = m_autoActuation.load();
@@ -542,7 +737,17 @@ bool EqivaController::enqueueReconcile(uint8_t targetState) {
   job.trigger = Trigger::Reconcile;
   job.targetState = targetState;
   job.enqueuedAtMs = uptimeMs();
-  return xQueueSend(m_queue, &job, 0) == pdTRUE;
+  // Claimed before the send, published only after it: a number handed out for a job
+  // that never reached the queue would supersede the ask in front of it and leave
+  // nothing to run. Two enqueues racing to the same number is the benign side of
+  // that - both jobs then match, and the bolt is asked twice - while a number with
+  // no job behind it is the unsafe side.
+  job.seq = m_reconcileSeq.load() + 1;
+  if (xQueueSend(m_queue, &job, 0) != pdTRUE) {
+    return false;
+  }
+  m_reconcileSeq.store(job.seq);
+  return true;
 }
 
 bool EqivaController::enqueuePair(const std::string &cardPayload, const std::string &name) {
@@ -616,6 +821,13 @@ bool EqivaController::forgetLocks() {
     removed = m_store.remove(0) && removed;
   }
   m_credentialSuspect.store(false);
+  // A request nobody can any longer satisfy would otherwise keep the lock layer,
+  // and the Home app, waiting for a bolt this board holds no credential for.
+  m_requestTarget.store(LockManager::UNKNOWN);
+  m_requestAtMs.store(0);
+  m_requestSessionRan.store(false);
+  m_followUpTries.store(0);
+  m_followUpDueMs.store(0);
   // Without a credential every remembered bolt position is worthless; report
   // unknown rather than the last state we proved for a lock we no longer hold.
   m_verifiedState.store(LockManager::UNKNOWN);
