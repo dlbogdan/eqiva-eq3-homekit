@@ -444,7 +444,17 @@ void MqttManager::publishEqivaDiagnostics() {
     body.addNumber("internalHeapFree", snap.heapInternalFree);
     body.addNumber("internalHeapLowWater", snap.heapInternalLowWater);
 
-    publish(deviceID + "/eqiva/status", body.toStringUnformatted(), 0, true);
+    // Same topic family the board's own configuration names - every topic there is
+    // `<prefix>/...`, and the prefix is what a person copies out of `/config?type=mqtt`.
+    // `deviceID` would have worked, but it is the HomeKit pairing id (26AF6C49460E here)
+    // and nothing else on the broker uses it, so a topic built from it is unguessable.
+    std::string base = deviceID;
+    const std::string &lwt = m_mqttConfig.lwtTopic;
+    const auto slash = lwt.rfind('/');
+    if (slash != std::string::npos) {
+        base = lwt.substr(0, slash);
+    }
+    publish(base + "/eqiva/status", body.toStringUnformatted(), 0, true);
 }
 
 /**
