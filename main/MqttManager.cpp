@@ -646,6 +646,11 @@ void MqttManager::publishLockState(const int currentState, const int targetState
     if (stateStr != m_lastStatePayload) {
         m_lastStatePayload = stateStr;
         publish(m_mqttConfig.lockStateTopic, stateStr, 0, true);
+        // Logged because the state topic is the only thing Home Assistant looks at, and
+        // a QoS 0 publish leaves no other trace: when the house disagrees with the board,
+        // this is the line that says whether the board ever said otherwise.
+        ESP_LOGI(TAG, "Published %s on %s (current:%d target:%d)", stateStr.c_str(),
+                 m_mqttConfig.lockStateTopic.c_str(), currentState, targetState);
     }
     if(m_mqttConfig.lockEnableCustomState){
       publish(m_mqttConfig.lockCustomStateTopic, (targetState == LockManager::UNLOCKED) ? std::to_string(m_mqttConfig.customLockActions[0]) : std::to_string(m_mqttConfig.customLockActions[1]));
@@ -776,6 +781,16 @@ void MqttManager::publishHassDiscovery() {
         p.addString("state_locking", lockingStr.c_str());
         p.addString("state_unlocking", unlockingStr.c_str());
         p.addString("state_jammed", jammedStr.c_str());
+        // Home Assistant's MQTT lock ignores a state payload that matches none of
+        // `state_locked`/`state_unlocked`/`state_jammed`/`state_locking`/
+        // `state_unlocking` - there is no else branch in its `_message_received`, so the
+        // entity simply keeps whatever it last believed. This board publishes `3`
+        // (HomeKit's "unknown", which is a legal LockCurrentState and what the hardware
+        // answers after the bolt is turned by key) - so without this, Home Assistant
+        // showed a locked bolt while HomeKit correctly showed unknown. `payload_reset` is
+        // the one payload that clears it, so `3` is named as that payload and the entity
+        // goes to unknown, as the hardware said.
+        p.addString("payload_reset", std::to_string(LockManager::UNKNOWN).c_str());
         p.addString("availability_topic", m_mqttConfig.lwtTopic.c_str());
         // Where the state number's provenance lives: `verifiedState`, how old that
         // reading is, whether a request is still outstanding, and the heap counters.
