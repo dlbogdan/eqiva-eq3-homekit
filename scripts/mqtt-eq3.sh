@@ -59,15 +59,22 @@ watch_topics() {
   eq3_need mosquitto_sub
   mkdir -p "$EQ3_LOG_DIR"
   echo "watching every topic for ${seconds}s (Ctrl-C stops it early)"
+  # Job control, not a courtesy: with `set -m` the background pipeline gets its own
+  # process group, so `kill -- -pid` reaches mosquitto_sub and tee, not only the
+  # subshell holding the pipe. Without it, killing the subshell left mosquitto_sub
+  # running and the `wait` blocked on the pipe it still held open - which is how a
+  # 60-second watch ended up sitting on the machine for 20 minutes (seen 2026-12-04).
+  set -m
   mosquitto_sub -h 127.0.0.1 -p 1883 -t '#' -v 2>&1 |
     while IFS= read -r line; do
       printf '%s %s\n' "$(date '+%H:%M:%S')" "$line"
     done | tee -a "$MQTT_LOG" &
   local pid=$!
-  trap 'kill '"$pid"' 2>/dev/null || true' EXIT INT TERM
+  trap 'kill -- -'"$pid"' 2>/dev/null || true' EXIT INT TERM
   sleep "$seconds"
-  kill $pid 2>/dev/null || true
-  wait $pid 2>/dev/null || true
+  kill -- -"$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  set +m
 }
 
 cmd=${1:-watch}
