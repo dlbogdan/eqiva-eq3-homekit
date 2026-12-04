@@ -3253,7 +3253,16 @@ esp_err_t WebServerManager::handleEqivaSettings(httpd_req_t *req) {
   bool changed = false;
   const cJSON *interval = cJSON_GetObjectItemCaseSensitive(body.get(), "pollIntervalSec");
   if (interval != nullptr && cJSON_IsNumber(interval)) {
-    instance->m_eqivaController->setPollInterval(static_cast<uint16_t>(interval->valuedouble));
+    // Stored in a uint16_t and multiplied by 1000 in the worker's wait, so a value
+    // outside the range would either wrap into a small interval or overflow the
+    // period. 0 is a real answer, not an absent one: it means read the lock only
+    // when someone asks.
+    constexpr double kPollIntervalMax = 65535.0;
+    const double wanted = interval->valuedouble;
+    if (wanted < 0 || wanted > kPollIntervalMax || wanted != static_cast<double>(static_cast<long>(wanted))) {
+      return sendJsonError(req, "pollIntervalSec must be a whole number of seconds from 0 to 65535");
+    }
+    instance->m_eqivaController->setPollInterval(static_cast<uint16_t>(wanted));
     changed = true;
   }
   const cJSON *persistent = cJSON_GetObjectItemCaseSensitive(body.get(), "persistentLink");

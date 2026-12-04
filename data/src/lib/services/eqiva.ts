@@ -157,6 +157,20 @@ export function eqivaAction(action: 'status' | 'lock' | 'unlock'): Promise<Eqiva
 }
 
 /**
+ * Change how often the board wakes the lock to read it. `0` means command-only:
+ * no read happens until someone asks, which is also the only setting that never
+ * touches the radio by itself. The board stores it and answers with the value it
+ * kept, so the caller reads the truth back rather than assuming it.
+ */
+export function eqivaPollInterval(seconds: number): Promise<EqivaAck & { pollIntervalSec?: number }> {
+  return request<EqivaAck & { pollIntervalSec?: number }>('/eqiva/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pollIntervalSec: seconds }),
+  });
+}
+
+/**
  * Erase the board's stored credential. Deliberately requires a confirmation the
  * UI has to earn. This only forgets on the board's side: the lock is not sent a
  * delete, it keeps the user slot, and no known EQIVA message removes a user.

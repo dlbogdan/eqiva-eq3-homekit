@@ -1,8 +1,9 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
-	import { getEqivaStatus, eqivaPair, explainEqivaError, type EqivaStatus } from '$lib/services/eqiva';
+	import { getEqivaStatus, eqivaPair, eqivaPollInterval, explainEqivaError, type EqivaStatus } from '$lib/services/eqiva';
 	import { decodeQrFromPhoto, QrImageError } from '$lib/utils/qrDecode';
 	import { describeKeyCard } from '$lib/utils/keyCard';
+	import { judgePollInterval, pollIntervalSaved, pollIntervalShown } from '$lib/utils/pollInterval';
 
 	let status = $state<EqivaStatus | null>(null);
 	let code = $state('');
@@ -13,15 +14,23 @@
 	let replaceConfirmed = $state(false);
 	let statusError = $state('');
 
-	// Set when a registration this page started ends with the credential on the board.
-	// It is the pairing card's own record of the outcome: the board keeps its access
-	// point up here (no home network involved), so nothing about this page expires.
-	let justRegistered = $state<EqivaStatus | null>(null);
+	// The poll interval is edited here, so it is kept here as text: the board's answer
+	// may lag a save by a refresh, and a number input fed from that answer can undo
+	// what was just typed.
+	let intervalText = $state('');
+	let intervalApplied = $state<number | null>(null);
+	let intervalBusy = $state(false);
+	let intervalError = $state('');
 
 	const preview = $derived(code.trim() === '' ? null : describeKeyCard(code));
 	const registered = $derived(status?.registered ?? false);
 	const canRegister = $derived(
 		code.trim() !== '' && preview?.ok === true && !busy && (!registered || replaceConfirmed),
+	);
+	const interval = $derived(judgePollInterval(intervalText, intervalBusy));
+	const shownInterval = $derived(intervalApplied ?? status?.pollIntervalSec ?? null);
+	const intervalSaved = $derived(
+		intervalApplied === null ? '' : pollIntervalSaved(intervalApplied),
 	);
 
 	let timer: ReturnType<typeof setInterval> | undefined;
@@ -38,14 +47,38 @@
 			const next = await getEqivaStatus();
 			status = next;
 			statusError = '';
-			if (next.credentialConfirmed && !(next.pendingPairing || next.pairingInProgress)) {
-				justRegistered = next;
-				stopPolling();
-			}
 			return next;
 		} catch (err) {
 			statusError = err instanceof Error ? err.message : 'Could not read the board status.';
 			return null;
+		}
+	}
+
+	/** Take the interval from the board the first time, then never fight the keyboard. */
+	function syncInterval() {
+		if (intervalApplied === null && intervalText === '' && status) {
+			intervalText = String(status.pollIntervalSec);
+		}
+	}
+
+	async function applyInterval() {
+		if (intervalBusy || !interval.valid) {
+			return;
+		}
+		const wanted = interval.seconds;
+		if (shownInterval === wanted) {
+			return;
+		}
+		intervalBusy = true;
+		intervalError = '';
+		try {
+			const ack = await eqivaPollInterval(wanted);
+			intervalApplied = ack.pollIntervalSec ?? wanted;
+			await refresh();
+		} catch (err) {
+			intervalError = err instanceof Error ? err.message : 'The board did not accept the interval.';
+		} finally {
+			intervalBusy = false;
 		}
 	}
 
@@ -111,9 +144,6 @@
 					busy = false;
 					note('Lost contact with the board while registering.', true);
 				}
-				return;
-			}
-			if (justRegistered) {
 				return;
 			}
 			if (next.pairingInProgress ?? next.pendingPairing) {
@@ -227,6 +257,7 @@
 		// iOS is common. The board holds the truth, so a fresh page picks the
 		// registration up instead of losing it.
 		void refresh().then((next) => {
+			syncInterval();
 			if (next && (next.pairingInProgress ?? next.pendingPairing)) {
 				busy = true;
 				watchPairing((next.counters?.jobsRun ?? 0) - 1);
@@ -237,29 +268,6 @@
 	onDestroy(stopPolling);
 </script>
 
-{#if justRegistered}
-	<div class="card bg-base-100 shadow-md">
-		<div class="card-body gap-3">
-			<h3 class="card-title text-xl justify-center">Lock registered</h3>
-			<p class="text-sm text-base-content/70">
-				The lock confirmed the credential and the board saved it
-				{#if justRegistered.userId !== undefined}as user id {justRegistered.userId}{/if}.
-			</p>
-			{#if justRegistered.boardUrl}
-				<p class="text-sm">
-					Continue over your own network at
-					<a class="link font-mono" href={justRegistered.boardUrl}>{justRegistered.boardUrl}</a>
-					&mdash; the board&rsquo;s access point stays up until that page is opened.
-				</p>
-			{:else}
-				<p class="text-sm">
-					This board has no address on your network, so its access point stays up
-					and there is nothing to hand you over to.
-				</p>
-			{/if}
-		</div>
-	</div>
-{:else}
 <div class="card bg-base-100 shadow-md">
 	<div class="card-body gap-3">
 		<h3 class="card-title text-xl justify-center">Register a lock</h3>
@@ -371,4 +379,60 @@
 		{/if}
 	</div>
 </div>
+
+{#if status?.registered}
+	<div class="card bg-base-100 shadow-md">
+		<div class="card-body gap-3">
+			<h3 class="card-title text-lg">Reading the lock on its own</h3>
+			<p class="text-sm text-base-content/70">
+				How often the board wakes the lock to read its position. This never moves the
+				bolt; it only costs the lock a session of about 3 seconds of radio.
+			</p>
+			<div class="form-control w-full max-w-xs">
+				<label class="label" for="eqiva-poll">
+					<span class="label-text">Poll every (seconds, 0 = never)</span>
+				</label>
+				<input
+					id="eqiva-poll"
+					type="text"
+					inputmode="numeric"
+					class="input input-bordered input-sm w-full font-mono"
+					bind:value={intervalText}
+					disabled={intervalBusy}
+					onkeydown={(e) => e.key === 'Enter' && applyInterval()}
+				/>
+				<div class="label">
+					<span class="label-text-alt {interval.valid ? '' : 'text-error'}">{interval.note}</span>
+					<span class="label-text-alt">{pollIntervalShown(shownInterval)}</span>
+				</div>
+			</div>
+			<div class="flex gap-2">
+				<button
+					type="button"
+					class="btn btn-sm btn-primary"
+					disabled={intervalBusy || !interval.valid || shownInterval === interval.seconds}
+					onclick={applyInterval}
+				>
+					Apply
+				</button>
+				{#each [0, 300, 3600] as preset (preset)}
+					<button
+						type="button"
+						class="btn btn-sm btn-ghost"
+						disabled={intervalBusy}
+						onclick={() => { intervalText = String(preset); void applyInterval(); }}
+					>
+						{preset === 0 ? 'Off' : preset === 300 ? '5 min' : '1 h'}
+					</button>
+				{/each}
+			</div>
+			{#if intervalError}
+				<div class="alert alert-error py-2 text-sm">
+					<span>{intervalError}</span>
+				</div>
+			{:else if intervalSaved}
+				<p class="text-xs text-success">{intervalSaved}</p>
+			{/if}
+		</div>
+	</div>
 {/if}
