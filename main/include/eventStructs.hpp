@@ -73,7 +73,11 @@ enum HomekitEventType : uint8_t {
     SETUP_CODE_CHANGED,
     BTR_PROP_CHANGED,
     ACCESSDATA_CHANGED,
-    DEBUG_AUTH_FLOW
+    DEBUG_AUTH_FLOW,
+    // Said by the lock layer when the hardware's low-battery bit changes. Separate from
+    // BTR_PROP_CHANGED because that one carries a percentage, which this lock never
+    // sends: the wire has one bit and nothing else (docs/eqiva/05-command-interface.md).
+    BATTERY_LOW_REPORT
 };
 
 struct HomekitEvent {

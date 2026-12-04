@@ -223,6 +223,13 @@ private:
   void abandonRequest(const char *why);
   /** Make the wanted state equal the position the lock reported. */
   void publishConsistentTarget(int position, const char *why);
+  /**
+   * @brief Report a change in the hardware's low-battery bit to HomeKit.
+   *
+   * Called on the edges only. The eqiva wire has one battery bit and no percentage,
+   * so this reaches `StatusLowBattery` and deliberately nothing else.
+   */
+  void reportBatteryLow(bool low);
   /** True while a person's request is still being worked towards. */
   bool requestOutstanding() const;
   /** How long that request has been outstanding, in ms. */

@@ -71,6 +71,16 @@ HomeKitLock::HomeKitLock(std::function<void(int)> &conn_cb, LockManager& lockMan
               }
           }
           break;
+          case HomekitEventType::BATTERY_LOW_REPORT:{
+              // The lock's own bit, from a real read of the hardware. Deliberately not
+              // routed to BatteryLevel: this wire carries no percentage, and a number
+              // Home app would trust is exactly what cannot be known here.
+              EventValueChanged s = alpaca::deserialize<EventValueChanged>(hk_event.data, ec);
+              if(ec) { ESP_LOGE(TAG, "Failed to deserialize EventValueChanged event: %s", ec.message().c_str()); return; }
+              updateBatteryStatus(m_batteryLevel ? m_batteryLevel->getVal() : 0, s.newValue != 0);
+              ESP_LOGI(TAG, "StatusLowBattery -> %d (the lock said so)", s.newValue != 0 ? 1 : 0);
+          }
+          break;
       default:
       break;
       }

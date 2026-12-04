@@ -130,6 +130,20 @@ private:
      * published next to the state message so the two cannot drift apart.
      */
     void publishEqivaDiagnostics();
+    /**
+     * @brief Prefix shared by every topic this bridge publishes or subscribes to.
+     *
+     * Derived from the configured last-will topic, which is the topic a person types by
+     * hand when setting the broker up.
+     */
+    std::string topicBase() const;
+    /**
+     * @brief Publish the hardware's low-battery bit, as Home Assistant sees it.
+     *
+     * One bit, retained: it is the only statement this lock makes about power, the wire
+     * carries no percentage.
+     */
+    void publishBatteryState(bool low);
     void publishMqttStatus(bool connected, MqttErrorCode errorCode, const std::string& errorMessage = "");
 
     // --- SSL/TLS Configuration ---
@@ -149,8 +163,17 @@ private:
     
     static const char* TAG;
     AppEventLoop::SubscriptionHandle m_lock_state_changed;
+    // The bolt position as the lock layer just measured it, changed or not: the only
+    // event that fires on a poll which confirms the position instead of moving it.
+    AppEventLoop::SubscriptionHandle m_lock_sync_state;
     AppEventLoop::SubscriptionHandle m_alt_action;
     AppEventLoop::SubscriptionHandle m_nfc_event;
+
+    // Last number put on the HomeKit state topic. Kept so one verified read does not
+    // publish the same position twice (it arrives as both LOCK_SYNC_STATE and the
+    // LOCK_STATE_CHANGED derived from it), and so the answer given after a reconnect is
+    // counted as published.
+    std::string m_lastStatePayload;
 
     // Status tracking (replaces event-based status publishing)
     MqttErrorCode m_lastErrorCode = MqttErrorCode::NONE;

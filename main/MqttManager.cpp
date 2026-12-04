@@ -89,6 +89,21 @@ bool MqttManager::begin(std::string deviceID) {
       ESP_LOGD(TAG, "Received lock state event: %d -> %d", s.currentState, s.targetState);
       if(!ec) publishLockState(s.currentState, s.targetState);
     });
+    // A poll that confirms the position says nothing on the bus: LockManager drops an
+    // agreeing read (syncPosition returns early), so with only the subscription above
+    // the bridge can stay silent for hours and Home Assistant's timestamp means "as of
+    // the last change", not "as of the last read". LOCK_SYNC_STATE is the lock layer
+    // reporting what it just measured, changed or not, and is the only event that does.
+    // The in-flight case needs nothing extra here: LockManager republishes
+    // LOCK_UPDATE_STATE as LOCK_STATE_CHANGED, which the handler above already covers.
+    m_lock_sync_state = AppEventLoop::subscribe(LOCK_EVENT, LOCK_SYNC_STATE, [&](const uint8_t* data, size_t size){
+      if(size == 0 || data == nullptr) return;
+      std::span<const uint8_t> payload(data, size);
+      std::error_code ec;
+      EventLockState s = alpaca::deserialize<EventLockState>(payload, ec);
+      if(ec) { ESP_LOGE(TAG, "Failed to deserialize bolt position: %s", ec.message().c_str()); return; }
+      publishLockState(s.currentState, s.targetState);
+    });
     m_alt_action = AppEventLoop::subscribe(HW_EVENT, HW_ALT_ACTION, [&](const uint8_t* data, size_t size){
       (void)data; (void)size;
       publish(m_mqttConfig.hkAltActionTopic, "1");
@@ -400,7 +415,11 @@ void MqttManager::answerStateQuery() {
         code = LockManager::UNKNOWN;
     }
 
-    publish(m_mqttConfig.lockStateTopic, std::to_string(code), 0, true);
+    // Unconditional, whatever was published before this connect: a broker that came
+    // back holds nothing, so the cache of "what the broker was last told" starts over
+    // here rather than suppressing the answer.
+    m_lastStatePayload = std::to_string(code);
+    publish(m_mqttConfig.lockStateTopic, m_lastStatePayload, 0, true);
     const std::string age = snap.verifiedAgeMs == UINT32_MAX
                                 ? std::string("never")
                                 : std::to_string(snap.verifiedAgeMs / 1000) + "s";
@@ -446,15 +465,42 @@ void MqttManager::publishEqivaDiagnostics() {
 
     // Same topic family the board's own configuration names - every topic there is
     // `<prefix>/...`, and the prefix is what a person copies out of `/config?type=mqtt`.
-    // `deviceID` would have worked, but it is the HomeKit pairing id (26AF6C49460E here)
-    // and nothing else on the broker uses it, so a topic built from it is unguessable.
-    std::string base = deviceID;
+    publish(topicBase() + "/eqiva/status", body.toStringUnformatted(), 0, true);
+
+    // The same flag as something Home Assistant can put on a dashboard and alert on.
+    // It is its own topic because the lock says this only while a read is happening:
+    // retained, a broker or Home Assistant restart finds the answer waiting instead of
+    // an entity that has forgotten the batteries were flat.
+    publishBatteryState(snap.batteryLow);
+}
+
+/**
+ * @brief Prefix every topic this bridge publishes or subscribes to.
+ *
+ * Taken from the configured last-will topic, because that is the one topic a person
+ * types by hand when they set the board up, and every other topic in the board's
+ * configuration is built the same way. `deviceID` would work but it is the HomeKit
+ * pairing id (26AF6C49460E on this board) and nothing else on the broker uses it, so
+ * a topic built from it is unguessable.
+ */
+std::string MqttManager::topicBase() const {
     const std::string &lwt = m_mqttConfig.lwtTopic;
     const auto slash = lwt.rfind('/');
-    if (slash != std::string::npos) {
-        base = lwt.substr(0, slash);
+    if (slash == std::string::npos) {
+        return deviceID;
     }
-    publish(base + "/eqiva/status", body.toStringUnformatted(), 0, true);
+    return lwt.substr(0, slash);
+}
+
+/**
+ * @brief Publish the lock's own low-battery bit.
+ *
+ * This is the whole of what the hardware reports about its power: the eqiva wire has a
+ * low-battery flag and no percentage (`docs/eqiva/05-command-interface.md`). HomeKit
+ * gets the same flag as `StatusLowBattery`, from the lock layer directly.
+ */
+void MqttManager::publishBatteryState(bool low) {
+    publish(topicBase() + "/eqiva/battery", low ? "LOW" : "OK", 0, true);
 }
 
 /**
@@ -586,7 +632,16 @@ void MqttManager::publishLockState(const int currentState, const int targetState
     } else {
         stateStr = std::to_string(currentState);
     }
-    publish(m_mqttConfig.lockStateTopic, stateStr, 0, true);
+    // One verified read can reach this method twice - once as LOCK_SYNC_STATE and once
+    // as the LOCK_STATE_CHANGED that LockManager derives from it - and Home Assistant
+    // drops an identical state write anyway (its state machine compares values, and the
+    // MQTT entity sets `_attr_force_update = False`). So the number is sent only when it
+    // differs; what refreshes the house's idea of *when* the position was read is the
+    // diagnostics payload below, whose attributes change every read.
+    if (stateStr != m_lastStatePayload) {
+        m_lastStatePayload = stateStr;
+        publish(m_mqttConfig.lockStateTopic, stateStr, 0, true);
+    }
     if(m_mqttConfig.lockEnableCustomState){
       publish(m_mqttConfig.lockCustomStateTopic, (targetState == LockManager::UNLOCKED) ? std::to_string(m_mqttConfig.customLockActions[0]) : std::to_string(m_mqttConfig.customLockActions[1]));
     }
@@ -681,7 +736,13 @@ void MqttManager::publishHassDiscovery() {
     std::string unlockingStr = std::to_string(LockManager::UNLOCKING);
     std::string jammedStr = std::to_string(LockManager::JAMMED);
 
-    auto publishConfig = [&](const char* name, const std::string& topicSuffix, auto fillPayload) {
+    // `unique_id` is what Home Assistant keys its entity registry on, and it has to be
+    // unique within a platform. The three tag entities used to share the lock's value
+    // verbatim, so only one of them could ever be registered; the lock keeps the bare
+    // deviceID, because that is the id an installation that already added this lock has
+    // on file and changing it would orphan the entity.
+    auto publishConfig = [&](const char* name, const std::string& topicSuffix,
+                             const std::string& uniqueId, auto fillPayload) {
         JsonBuilder payload = JsonBuilder::object();
         if (!payload) {
             ESP_LOGE(TAG, "Failed to allocate payload JSON object (OOM)");
@@ -689,7 +750,7 @@ void MqttManager::publishHassDiscovery() {
         }
 
         payload.addString("name", name);
-        payload.addString("unique_id", deviceID.c_str());
+        payload.addString("unique_id", uniqueId.c_str());
         payload.addItem("device", JsonGuard(cJSON_Duplicate(device.get(), true)));
 
         fillPayload(payload);
@@ -700,7 +761,7 @@ void MqttManager::publishHassDiscovery() {
     };
 
     // Publish Lock config
-    publishConfig("Lock", "lock/" + m_mqttConfig.mqttClientId + "/lock/config", [&](JsonBuilder& p) {
+    publishConfig("Lock", "lock/" + m_mqttConfig.mqttClientId + "/lock/config", deviceID, [&](JsonBuilder& p) {
         p.addString("state_topic", m_mqttConfig.lockStateTopic.c_str());
         p.addString("command_topic", m_mqttConfig.lockTStateCmd.c_str());
         p.addString("payload_lock", lockedStr.c_str());
@@ -711,23 +772,43 @@ void MqttManager::publishHassDiscovery() {
         p.addString("state_unlocking", unlockingStr.c_str());
         p.addString("state_jammed", jammedStr.c_str());
         p.addString("availability_topic", m_mqttConfig.lwtTopic.c_str());
+        // Where the state number's provenance lives: `verifiedState`, how old that
+        // reading is, whether a request is still outstanding, and the heap counters.
+        // Naming it here is what makes Home Assistant rewrite the entity's attributes on
+        // every read, and therefore what makes its timestamp mean "as of the last read".
+        p.addString("json_attributes_topic", (topicBase() + "/eqiva/status").c_str());
+    });
+
+    // The lock reports one thing about power - a low-battery bit, no percentage - so
+    // this is a binary sensor and not a gauge. Inventing a percentage would put a figure
+    // in the house that nothing measured.
+    publishConfig("Lock battery", "binary_sensor/" + m_mqttConfig.mqttClientId + "/battery/config",
+                  deviceID + "_battery_low", [&](JsonBuilder& p) {
+        p.addString("state_topic", (topicBase() + "/eqiva/battery").c_str());
+        p.addString("payload_on", "LOW");
+        p.addString("payload_off", "OK");
+        p.addString("device_class", "battery");
+        p.addString("availability_topic", m_mqttConfig.lwtTopic.c_str());
     });
 
     // Publish HomeKey Issuer config
-    publishConfig("HomeKey Issuer", "tag/" + m_mqttConfig.mqttClientId + "/hk_issuer/config", [&](JsonBuilder& p) {
+    publishConfig("HomeKey Issuer", "tag/" + m_mqttConfig.mqttClientId + "/hk_issuer/config",
+                  deviceID + "_hk_issuer", [&](JsonBuilder& p) {
         p.addString("topic", m_mqttConfig.hkTopic.c_str());
         p.addString("value_template", "{{ value_json.issuerId }}");
     });
 
     // Publish HomeKey Endpoint config
-    publishConfig("HomeKey Endpoint", "tag/" + m_mqttConfig.mqttClientId + "/hk_endpoint/config", [&](JsonBuilder& p) {
+    publishConfig("HomeKey Endpoint", "tag/" + m_mqttConfig.mqttClientId + "/hk_endpoint/config",
+                  deviceID + "_hk_endpoint", [&](JsonBuilder& p) {
         p.addString("topic", m_mqttConfig.hkTopic.c_str());
         p.addString("value_template", "{{ value_json.endpointId }}");
     });
 
     // Publish NFC Tag config (conditional)
     if (!m_mqttConfig.nfcTagNoPublish) {
-        publishConfig("NFC Tag", "tag/" + m_mqttConfig.mqttClientId + "/rfid/config", [&](JsonBuilder& p) {
+        publishConfig("NFC Tag", "tag/" + m_mqttConfig.mqttClientId + "/rfid/config",
+                      deviceID + "_nfc_tag", [&](JsonBuilder& p) {
             p.addString("topic", m_mqttConfig.hkTopic.c_str());
             p.addString("value_template", "{{ value_json.uid }}");
         });

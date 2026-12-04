@@ -477,13 +477,20 @@ void EqivaController::applyResult(const Job &job, const eqiva::ble::Result &resu
   // been asked once needs watching, not asking again, and a COMMAND issued
   // mid-motion risks a second motion nobody asked for.
   if (result.statusValid) {
-    if (result.status.batteryLow) {
+    const bool lowNow = result.status.batteryLow;
+    const bool wasLow = m_batteryLow.exchange(lowNow);
+    if (lowNow) {
       ESP_LOGW(TAG, "lock reports a low battery");
     }
     // Kept for the diagnostics the lock layer is the only source of. Stored every
     // read, not only on the warning: the flag has to clear when the lock stops
     // claiming it, or a single low report would stay on the board forever.
-    m_batteryLow.store(result.status.batteryLow);
+    // HomeKit is told on the edges only: StatusLowBattery is a HAP characteristic with
+    // EV permission, so every write is pushed to the paired controllers, and repeating
+    // an unchanged flag every poll would notify the house of nothing.
+    if (wasLow != lowNow) {
+      reportBatteryLow(lowNow);
+    }
     // The wanted state is kept only where this job cannot settle the request: while
     // a follow-up is coming, or for a read whose actuation has not run yet.
     const bool keeps_wanted =
@@ -516,6 +523,35 @@ void EqivaController::applyResult(const Job &job, const eqiva::ble::Result &resu
     return;
   }
   finishRequest(result, "a follow-up read");
+}
+
+/**
+ * @brief Tell HomeKit what the hardware said about its batteries.
+ *
+ * The eqiva wire carries one low-battery bit and no percentage
+ * (`docs/eqiva/05-command-interface.md`: "Battery percentage: no, only Low Battery
+ * bit"). So this feeds `StatusLowBattery` and stops there: inventing a `BatteryLevel`
+ * number would put a figure in front of Home app that nobody measured.
+ *
+ * HomeKit is the only consumer that gets told, because it is the one surface with a
+ * characteristic for this. Home Assistant hears the same flag on MQTT, from the lock
+ * layer's snapshot, as a binary sensor.
+ */
+void EqivaController::reportBatteryLow(bool low) {
+  ESP_LOGW(TAG, "battery flag %s -> HomeKit StatusLowBattery", low ? "went LOW" : "cleared");
+  EventValueChanged s{
+    .name = "batteryLow",
+    .oldValue = low ? 0 : 1,
+    .newValue = low ? 1 : 0,
+  };
+  std::vector<uint8_t> d;
+  alpaca::serialize(s, d);
+  HomekitEvent event{.type = HomekitEventType::BATTERY_LOW_REPORT, .data = d};
+  std::vector<uint8_t> event_data;
+  alpaca::serialize(event, event_data);
+  if (AppEventLoop::publish(HK_EVENT, HK_INTERNAL_EVENT, event_data.data(), event_data.size()) != ESP_OK) {
+    ESP_LOGW(TAG, "could not tell HomeKit about the batteries");
+  }
 }
 
 /**
