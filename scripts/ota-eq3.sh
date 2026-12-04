@@ -272,6 +272,12 @@ push() {
     fi
     if [ "$attempt" -ge "$tries" ]; then
       echo "  the board's own log over /ws says why: node scripts/eq3_wslog.mjs $host 30" >&2
+      echo "  suspected and testable in one move: every attached WebSocket client is a" >&2
+      echo "  candidate for corruption of this upload. The board serves 4 sockets with" >&2
+      echo "  lru_purge_enable on, and its log has shown a WS frame being written to a" >&2
+      echo "  reused fd while an upload was open (httpd_ws_send_frame_async on the same" >&2
+      echo "  fd that curl was posting to), which is what makes curl report HTTP/0.9." >&2
+      echo "  Close the board's web page - and any other page talking to it - and re-run." >&2
       return 1
     fi
     attempt=$((attempt + 1))

@@ -277,6 +277,15 @@ seconds, and serves the new bundle (`index-CSJtlKIT.js` et al, matched against
   change. Consequence for the door: the web push is the cliff, and the mitigation is a
   successful re-push (or an image that fits with room to spare), not caution.
 
+A fourth push attempt on the same day failed three times in a row, in 0.19 s, with
+`up=138,072 B` and the board logging `Starting OTA task` then `error in recv : 104` -
+i.e. the client gave up first. What curl saw was not HTTP at all (`Received HTTP/0.9`),
+and the board's log for the same second contains `httpd_ws_send_frame_async: Failed to
+send WS header` and a WebSocket client being removed on an fd that had just been
+re-established. Mechanism **not established**; the correlation is that the server runs
+4 sockets with `lru_purge_enable` while WebSocket clients are attached and broadcasting
+every second. Testable in one move: close the board's web page and push again.
+
 Rollback's confirm decision was taken automatically as expected: the new image booted
 and was marked valid without being asked, because `verifyOta()` is arduino-esp32's weak
 `return true`. So the fallback covers a corrupt image only — still untested against a
