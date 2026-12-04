@@ -7,6 +7,7 @@
 
 class LockManager;
 class ConfigManager;
+class EqivaController;
 namespace espConfig { struct mqttConfig_t; struct mqtt_ssl_t;}
 
 /**
@@ -63,6 +64,17 @@ public:
      */
     void end();
 
+    /**
+     * @brief Give the bridge the lock layer, so a broker can be answered.
+     *
+     * A client that reconnects asks nothing, and a broker that restarted retains
+     * nothing, while publishes attempted while it was unreachable are dropped on this
+     * build (CONFIG_MQTT_SKIP_PUBLISH_IF_DISCONNECTED is on). Something has to re-state
+     * the position after the connect; the only position this board can state with
+     * evidence is the lock layer's verified one. See answerStateQuery().
+     */
+    void setEqivaController(EqivaController *controller);
+
 private:
     /**
       * @brief Publishes the current state of the lock.
@@ -96,6 +108,17 @@ private:
 
     // --- Publishing Logic ---
     void publish(const std::string& topic, const std::string& payload, int qos = 0, bool retain = false);
+    /**
+     * @brief Re-publish the lock's position to a broker that has just been reached.
+     *
+     * Only what the lock layer verified is said. LockManager starts every boot at
+     * (locked, locked) without having looked at anything, and an MQTT answer invented
+     * from that would report a bolt as locked when it is not - the one wrong answer a
+     * lock must not give. So the position comes from the controller's last verified
+     * observation, `unknown` is published when there is none, and a status read is
+     * queued so the answer is replaced by fresh evidence shortly after.
+     */
+    void answerStateQuery();
     void publishHassDiscovery();
     void publishMqttStatus(bool connected, MqttErrorCode errorCode, const std::string& errorMessage = "");
 
@@ -122,5 +145,9 @@ private:
     // Status tracking (replaces event-based status publishing)
     MqttErrorCode m_lastErrorCode = MqttErrorCode::NONE;
     std::string m_lastErrorMessage;
+
+    // The lock layer, for the answer a reconnecting broker is given. Never owned here;
+    // set once at startup, and absent (nullptr) on a board with no eqiva controller.
+    EqivaController *m_eqivaController = nullptr;
 };
 

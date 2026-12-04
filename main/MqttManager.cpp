@@ -2,11 +2,14 @@
 #include "config.hpp"
 #include "MqttManager.hpp"
 #include "LockManager.hpp"
+#include "EqivaController.hpp"
 #include "ConfigManager.hpp"
 #include "JsonGuard.hpp"
 #include <cstdlib>
 #include <esp_log.h>
 #include <esp_app_desc.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "eventStructs.hpp"
 #include <string>
 #include <vector>
@@ -349,6 +352,65 @@ void MqttManager::onConnected() {
     if (m_mqttConfig.hassMqttDiscoveryEnabled) {
         publishHassDiscovery();
     }
+
+    answerStateQuery();
+
+    // Measured rather than assumed. An MQTT command fans out into LockManager,
+    // HomeKitLock and HomeSpan's setVal on the esp-mqtt task, because IDF services the
+    // client's event loop from that task (`mqtt_client.c`: a task-less event loop, run
+    // by `esp_mqtt_task`) - this is the only place that task's margin becomes visible
+    // without a serial console.
+    ESP_LOGI(TAG, "mqtt task stack free: %u words",
+             static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+}
+
+/**
+ * @brief Publish what the lock layer last verified, to a broker that just appeared.
+ *
+ * A reconnecting broker holds nothing: publishes attempted while it was unreachable
+ * were dropped (CONFIG_MQTT_SKIP_PUBLISH_IF_DISCONNECTED is on) and a broker restart
+ * clears what it retained. Without an answer here, Home Assistant shows whatever
+ * number last survived - possibly one that predates a bolt the owner moved by hand -
+ * for as long as nothing happens to change it.
+ *
+ * The answer is taken from the controller's verified observation, never from
+ * LockManager's remembered pair: LockManager initialises to (locked, locked) on every
+ * boot without having looked at anything, and reporting that over MQTT would claim a
+ * locked bolt that is not locked. `unknown` is published when nothing has been read,
+ * and a status read is queued so the answer stops being a gap within seconds instead
+ * of waiting a whole poll interval.
+ */
+void MqttManager::answerStateQuery() {
+    if (!m_eqivaController) {
+        ESP_LOGW(TAG, "No lock layer wired in; the state topic stays as the broker left it");
+        return;
+    }
+    const auto snap = m_eqivaController->snapshot();
+
+    int code;
+    if (snap.inMotion) {
+        // The bolt is travelling, so there is no position to name. The same vocabulary
+        // the live path uses for that moment is used here.
+        code = (snap.requestedTarget == LockManager::UNLOCKED) ? LockManager::UNLOCKING
+                                                               : LockManager::LOCKING;
+    } else if (snap.verifiedState >= LockManager::UNLOCKED && snap.verifiedState <= LockManager::UNKNOWN) {
+        code = snap.verifiedState;
+    } else {
+        code = LockManager::UNKNOWN;
+    }
+
+    publish(m_mqttConfig.lockStateTopic, std::to_string(code), 0, true);
+    const std::string age = snap.verifiedAgeMs == UINT32_MAX
+                                ? std::string("never")
+                                : std::to_string(snap.verifiedAgeMs / 1000) + "s";
+    ESP_LOGI(TAG, "Answered the broker with %d (verifiedState:%d age:%s)", code, snap.verifiedState,
+             age.c_str());
+
+    if (snap.verifiedAgeMs == UINT32_MAX || snap.verifiedAgeMs > 60000) {
+        // Stale or absent: go and look, so the retained answer is a reading and not a
+        // placeholder for the next five minutes.
+        m_eqivaController->enqueueStatus();
+    }
 }
 
 /**
@@ -686,6 +748,10 @@ void MqttManager::logSSLError(const char* operation, esp_err_t error) {
                  !m_mqttSslConfig.clientCert.empty() ? "true" : "false",
                  !m_mqttSslConfig.clientKey.empty() ? "true" : "false");
     }
+}
+
+void MqttManager::setEqivaController(EqivaController *controller) {
+    m_eqivaController = controller;
 }
 
 bool MqttManager::isConnected() const {
