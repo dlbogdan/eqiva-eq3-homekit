@@ -41,10 +41,18 @@ function finish(reason) {
       console.error(`no answer to "${type}" from ${host} (${reason})`);
     }
   }
+  // Wait for the close handshake before exiting. Exiting with the socket still
+  // open kills the TCP connection, and this board counts every WebSocket client
+  // against max_open_sockets = 4 with lru_purge_enable on: a client that is not
+  // removed cleanly occupies a slot, and once the pool is full the server reaps
+  // whatever connection it likes best - which during an update is the upload. That
+  // is how a push died at 5,592 of 1,835,008 bytes with `error in recv : 104`
+  // (peer reset) on 2026-12-04 while the board's own log said "Removed WebSocket
+  // client fd=56, remaining: 2" one second later.
   try {
     socket.close();
   } catch {}
-  process.exit(want.size === 0 ? 0 : 1);
+  setTimeout(() => process.exit(want.size === 0 ? 0 : 1), 250).unref?.();
 }
 
 socket.addEventListener('open', () => {

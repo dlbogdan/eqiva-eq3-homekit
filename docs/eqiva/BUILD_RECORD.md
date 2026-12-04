@@ -1659,14 +1659,18 @@ verbatim inside `spiffs.bin`, which shows the image carries exactly this bundle.
 probe has not been added to the scripts, and the byte-for-byte comparison is only valid
 because littlefs stores the assets already gzipped and uncompressed.
 
-Still unproven, and none of it provable from a laptop: the first real push, including
-whether a 1,835,008-byte web image survives a push with BLE running under Wi-Fi/BLE coex;
-what an interrupted littlefs push leaves behind (the partition is erased before the
-body arrives, `WebServerManager.cpp:2703`, so a half-pushed UI is the expected
-failure, with the API still answering, and with the partition exactly the size of the
-image there is no slack to lose); whether the rollback path does anything useful
-beyond the corrupt-image case; and whether the board is reachable at the same address
-after the reboot, which the script assumes it may not be.
+Still unproven after the first real push (the push happened, 2026-12-04, see BENCH 33):
+whether the rollback path does anything useful beyond the corrupt-image case; whether
+the board keeps its address across the reboot - it answered `10.9.30.144` again, so the
+re-discovery in the script was not needed this time, which is not the same as it being
+unnecessary. Measured in the end, and both of them cost a failed push to learn: a
+1,835,008-byte web image pushes in 4.7 s with BLE running (`4.7 s`, no coex trouble),
+and an interrupted littlefs push leaves a **404 web UI over a working JSON API**.
+Two client-side traps, both mine, both now fixed in the script: curl's
+`Expect: 100-continue` (this board never answers `100`, so the request dies as a
+header timeout at 5 s - `-H 'Expect:'`), and the server's four-socket pool with
+`lru_purge_enable` reaping an upload mid-body at a fixed 5,592 bytes when other
+clients are attached.
 
 ## Configuration as resolved for the bench target
 

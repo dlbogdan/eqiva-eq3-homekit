@@ -208,8 +208,9 @@ if [ "$ASSUME_YES" != 1 ]; then
   if [ "$MODE" != app ]; then
     echo "note: the web push erases its whole partition before the body is written" \
       "(WebServerManager.cpp:2703), and that partition is exactly the size of the" \
-      "image. A push that dies halfway leaves no web UI - the API still answers, so" \
-      "re-pushing from here fixes it, but the browser page you would use is gone." >&2
+      "image. A push that dies partway leaves no web UI: GET / answers 404 while the" \
+      "JSON API keeps working. Confirmed on 2026-12-04, and confirmed recoverable -" \
+      "the next push wrote the image in 4.7 s and the UI came back." >&2
   fi
   printf 'Push to %s: %s%s, rebooting the board. The lock is not touched. Continue? [y/N] ' \
     "$host" "$(basename "$APP_BIN")" "$([ "$MODE" = app ] || printf ' + %s' "$(basename "$WEB_BIN")")"
@@ -223,26 +224,61 @@ AUTH=()
 # One upload: the board answers when the last byte has been written, so this blocks
 # for as long as the image takes. Plain HTTP, like every other eq3 script: with
 # webHttpsEnabled on the board listens on 443 and none of these tools find it.
+#
+# `-H 'Expect:'` is not cosmetic, it is the fix for the first live failure
+# (2026-12-04): curl sends `Expect: 100-continue` for bodies over 1 KB, this board
+# never answers with 100, and after --expect100-timeout the push dies 5 s in with
+# `408 Request Timeout / Server closed this connection` - esp-httpd's own answer to a
+# header read that timed out (httpd_parse.c:526, httpd_txrx.c:473), so the request was
+# never even parsed. Measured on the same board, same file, one minute apart:
+#   with the header  http=408 t=5.07 s  up=131,072 B
+#   without it       http=200 t=8.43 s  up=1,975,968 B
+# A rejected push of that kind is harmless: nothing is erased before the request is
+# parsed, which is why the web partition survived it.
+#
+# The retry loop is for the second live failure, which was not a protocol problem at
+# all. The server runs max_open_sockets = 4 with lru_purge_enable on
+# (WebServerManager.cpp:286-290), and it keeps WebSocket clients in that pool; a
+# client whose close is not handled cleanly stays. Three probe runs of this script in
+# two minutes, and the board was reporting "Removed WebSocket client fd=56, remaining:
+# 2" while an upload died at 5,592 of 1,835,008 bytes with `httpd_sock_err: error in
+# recv : 104` (peer reset) followed by its own `{"error":"Receive error"}`. The board
+# reaps a connection to make room, and the connection it reaps can be the upload. So:
+# retry, and wait between attempts for the pool to empty. Retrying is safe by design -
+# a half-received littlefs body leaves a broken web partition (confirmed: GET / went
+# to 404 until the next push landed, in 4.7 s), and a half-received app image is
+# aborted with esp_ota_abort and never becomes the boot target.
 push() {
   local what=$1 file=$2 url="http://$host/ota/$1?skipReboot=true" out http
-  local size; size=$(wc -c <"$file" | tr -d ' ')
+  local size tries attempt
+  size=$(wc -c <"$file" | tr -d ' ')
+  tries=${EQ3_PUSH_RETRIES:-3}
   echo ">> pushing $what: $file ($size bytes)"
-  out=$(curl -sS --expect100-timeout 5 --max-time "${EQ3_PUSH_TIMEOUT:-600}" -X POST \
-        -H 'Content-Type: application/octet-stream' --data-binary "@$file" \
-        ${AUTH[@]+"${AUTH[@]}"} -w $'\n%{http_code}' "$url" 2>&1) || {
-    echo "the $what push failed: $out" >&2
-    return 1
-  }
-  http=${out##*$'\n'}
-  out=${out%$'\n'*}
-  if [ "${http:0:1}" != 2 ]; then
-    echo "HTTP $http from /ota/$what: $(jq -r '.error // .message // "no message"' <<<"$out" 2>/dev/null || printf '%s' "$out")" >&2
+  attempt=1
+  while :; do
+    out=$(curl -sS -H 'Expect:' --max-time "${EQ3_PUSH_TIMEOUT:-600}" -X POST \
+          -H 'Content-Type: application/octet-stream' --data-binary "@$file" \
+          ${AUTH[@]+"${AUTH[@]}"} -w $'\n%{http_code}' "$url" 2>&1)
+    http=${out##*$'\n'}
+    out=${out%$'\n'*}
+    if [ "${http:0:1}" = 2 ]; then
+      echo "   board says: $out"
+      return 0
+    fi
+    echo "   attempt $attempt/$tries failed: ${http:-no response} $(jq -r '.error // .message // "no message"' <<<"$out" 2>/dev/null || printf '%s' "${out:-no body}")" >&2
     if [ "$http" = 401 ]; then
       echo "  the board has web auth on: set EQ3_USER and EQ3_PASS" >&2
+      return 1
     fi
-    return 1
-  fi
-  echo "   board says: $out"
+    if [ "$attempt" -ge "$tries" ]; then
+      echo "  the board's own log over /ws says why: node scripts/eq3_wslog.mjs $host 30" >&2
+      return 1
+    fi
+    attempt=$((attempt + 1))
+    delay=${EQ3_PUSH_RETRY_DELAY:-20}
+    echo "   waiting ${delay} s for the board's socket pool to clear"
+    sleep "$delay"
+  done
 }
 
 # Web first, app second: see the header. A half-done pair never leaves a new app

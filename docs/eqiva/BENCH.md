@@ -243,6 +243,47 @@ What the numbers say:
 | 32 | The bolt decision is a function with a host check, and HomeKit is never told something HAP forbids | `components/eqiva/include/eqiva/motion.hpp` holds the whole actuation decision - is this report a position, does this read justify skipping the command, what does this post-`COMMAND` report mean - and `testBoltMotionPolicy` pins it to the measurements: the first report after a command naming the pre-command position must **not** end the session, `Opened` must never justify skipping an unlock but must count as evidence once a command was sent, `Moving` and `Unknown` are never a verdict, and "never moved" is distinguished from "moved and ended elsewhere". On the HomeKit side: nothing may write `UNLOCKING`(4)/`LOCKING`(5) into `LockCurrentState` (HAP range 0-3, and HomeSpan warns "may cause device to become non-responsive" then sends it anyway), a `Moving` report publishes nothing, and a request that ends off-target is closed with `LOCK_SYNC_STATE`, which sets both states without publishing `HW_ACTION` | host-verified, 2026-12-03: host suite **246 checks / 0 failures**, 41 of them this policy; firmware compiles against it (`build-tinys3`, `app` target). The range claim is read off HomeSpan, not guessed: `components/HomeSpan/upstream/src/HomeSpan.h:787` warns and `setValFinish` transmits regardless, and `updateFlag` is set only in `loadUpdate()` (`HomeSpan.cpp:2555`), which only the HAP request path calls — that second fact is why a bus-driven `setVal()` cannot re-enter `update()` and so cannot loop back into a command. **Not measured, and it is the half that matters:** any of it at a real door. The specific things to watch, none of which any host check can answer — does an unlock actually move the bolt now, how many seconds between the `COMMAND` and the first `Moving` report (the 20 s `motionStartMs` window is an inference from BENCH's 5-15 s, not a measurement of this lock), whether the bolt reaching its target *without* any `Moving` report ever happens, and whether a Home app that watched a failed unlock stops showing `unlocking` within the request's two minutes |
 | 33 | The board can be updated by air, and can then say which build it is running | The A/B machinery is inherited from ESP-IDF and was already in the tree: `with_ota_8mb.csv` gives two 3 MB app slots plus `otadata`, and one handler serves `POST /ota/firmware` and `POST /ota/littlefs` (`WebServerManager.cpp:543`, `:2563`), writing the inactive slot, setting the boot partition, rebooting unless `?skipReboot=true`. `scripts/ota-eq3.sh` is the bench entry point: build, `flash-eq3.sh --verify`, partition-size check, version check, push web then app, reboot, re-resolve the address, confirm version + slot + served asset names. The identity half is `scripts/eq3_ws.mjs`, because **no GET carries the firmware version** - `sysinfo` and `ota_info` are WebSocket only | measured on the live board 2026-12-04 with `--dry --no-build` (nothing pushed): `sysinfo.version` = `eqiva-onboarding-iphone-2026-12`, `ota_info` = running `app0`, next `app1`, so the second slot is real and reserved; the same string read out of the built image's `esp_app_desc_t` at +16, which confirms the descriptor field map (name +48, build time +80, IDF +112, digest +144); the version is the **nearest tag truncated to 31 characters** (`...-2026-12-03-6-g8c6bfca` → `eqiva-onboarding-iphone-2026-12`), so commits do not move it and tags sharing a 31-character prefix are indistinguishable; app image 1,975,968 of 3,145,728 (37 % free), web image 1,835,008 in an exactly-1,835,008-byte partition. The script's refusals both fired in anger: a stale `spiffs.bin` on the first run, and a version that had not moved on the second. **Not measured:** the push itself — whether 1,835,008 bytes of web image survive a push with BLE running under coex, what an interrupted littlefs push leaves behind (the partition is erased before the body arrives, `:2703`), whether the board keeps its address across the reboot, and whether rollback does anything beyond the corrupt-image case: `verifyOta()` is arduino-esp32's weak `return true` (`esp32-hal-misc.c:262`), so an image that boots but is functionally broken is confirmed valid by default and stays |
 
+**Check 33, the update itself, 2026-12-04.** It landed: the board now answers
+`sysinfo.version` = `eqiva-bolt-motion-2026-12-04-di`, running `app1`, uptime back to
+seconds, and serves the new bundle (`index-CSJtlKIT.js` et al, matched against
+`data/dist`). Three things the dry run could not have found:
+
+- **The push died at 5.07 s with `408 / "Server closed this connection"`, and the
+  client caused it.** `--expect100-timeout 5` in the script: curl sends
+  `Expect: 100-continue` for bodies over ~1 KB, this board never answers `100`, and
+  esp-httpd treats the stalled header read as a request timeout (`httpd_parse.c:526`
+  → `httpd_txrx.c:473`), so the request was never parsed — 131,072 B sat in the socket
+  and nothing on the board changed. Same file, one minute apart:
+  `http=408 t=5.07 s up=131,072` versus `http=200 t=8.43 s up=1,975,968` with
+  `-H 'Expect:'`. A header-level rejection is provably harmless: the littlefs erase
+  happens in the async task, after parsing.
+- **The second failure was the board's socket pool.** With `max_open_sockets = 4` and
+  `lru_purge_enable = true` (`WebServerManager.cpp:286-290`), and with this board
+  holding WebSocket clients in that pool ("Removed WebSocket client fd=54, remaining:
+  3" in its own log), an upload was reaped mid-body: `httpd_sock_err: error in recv :
+  104` (peer reset) at a **fixed 5,592 bytes** for both image types, and the handler's
+  own `{"type":"ota_status","error":"Receive error","bytes_written":5592}`. Plain
+  curl alone succeeds; the script, which probes `/ws` first, failed twice and
+  succeeded on the third try after 20 s gaps. So the script retries, and
+  `eq3_ws.mjs` now waits for the close handshake instead of exiting with the socket
+  open. `node scripts/eq3_wslog.mjs <host> 30` is the instrument that shows any of
+  this without a serial console — the board streams its own log over `/ws`.
+- **A half-received web image really does take the UI with it.** After one such
+  abort, `GET /` and `/assets/…` answered **404** while every JSON endpoint kept
+  working, and a 2 KB junk body is enough to do it (`{"success":false,"error":"LittleFS
+  remount failed after OTA"}`). Recovery is one more push: 1,835,008 B in **4.7 s**,
+  UI back. The app half is gentler by construction — `esp_ota_abort`, no boot-target
+  change. Consequence for the door: the web push is the cliff, and the mitigation is a
+  successful re-push (or an image that fits with room to spare), not caution.
+
+Rollback's confirm decision was taken automatically as expected: the new image booted
+and was marked valid without being asked, because `verifyOta()` is arduino-esp32's weak
+`return true`. So the fallback covers a corrupt image only — still untested against a
+functionally broken one. Also measured: the version string carries `-dirty` because
+`dependencies.lock` is rewritten by every build, and the tag
+`eqiva-bolt-motion-2026-12-04` is 26 characters, which is why it survives the 31-byte
+field intact while `eqiva-onboarding-iphone-2026-12-03` did not.
+
 **Same run, mechanism established for the failure:** the link then shipped pointed at `http://<board-ip>/`, which a phone on the setup access point cannot open - the board does not forward between its interfaces and does not NAT between the two subnets, so the page never loaded, nothing ever asked the board to finish, and the access point stayed up (owner: the AP was still active and the iPhone did not migrate). Seen from the other side as well: after a **manual** switch to the home network the same link loaded and its `POST /setup/finish` was refused 409. Which condition refused is read off the code, not measured - no console was attached to that build: the gate then required `Host:` to equal the access point's address, and a phone already on the home network sends a home-network `Host:`. `captiveHandoffDone` was known true by then, because the save itself sets it. The link is back on the access point's address. Instrumentation for the next run: the finish handler logs `host=`, `lan=`, `ap=`, mode and AP clients plus the reason for any refusal, and the connectivity probe is logged on every change of answer, so "did iOS re-probe after the access point died" is now observable.
 
 **Door test after check 22:** The pairing page jumped to `/go` before the lock
