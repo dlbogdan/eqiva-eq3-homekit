@@ -1605,6 +1605,15 @@ Hence `ota-eq3.sh` refuses to push an image whose version equals what the board
 already reports: after such a push the only evidence that anything changed is the slot
 flipping, and a second push flips it back. Tag the build you are pushing.
 
+**The version string lags the commit it was cut from.** `CMakeLists.txt:12` runs
+`git describe --tags` at **configure** time, so a new commit - or a new tag - does not
+reach `esp_app_desc_t` until CMake re-runs. Hit live on 2026-12-04: the artifact was
+genuinely rebuilt (its `idf-sha` moved, the binary grew by 896 bytes) and still carried
+the previous build's tag, so the version gate refused the push. `touch CMakeLists.txt`
+before building is what makes the identity move with the commit. The refusal itself was
+right - it was refusing to push an image whose air-visible name belongs to a different
+image - but nothing in the message says the artifact, not the board, is the stale half.
+
 **Rollback is configured and currently armed but never fires.**
 `CONFIG_APP_ROLLBACK_ENABLE=y` and `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`
 (`sdkconfig.tinys3:424,3247`). ESP-IDF's model is that the new image boots in
