@@ -541,8 +541,8 @@ void EqivaController::reportBatteryLow(bool low) {
   ESP_LOGW(TAG, "battery flag %s -> HomeKit StatusLowBattery", low ? "went LOW" : "cleared");
   EventValueChanged s{
     .name = "batteryLow",
-    .oldValue = low ? 0 : 1,
-    .newValue = low ? 1 : 0,
+    .oldValue = low ? uint8_t{0} : uint8_t{1},
+    .newValue = low ? uint8_t{1} : uint8_t{0},
   };
   std::vector<uint8_t> d;
   alpaca::serialize(s, d);
@@ -829,6 +829,16 @@ void EqivaController::setPollInterval(uint16_t seconds) {
     ESP_LOGW(TAG, "Poll interval kept in RAM only; NVS write failed");
   }
   refreshSnapshotRecord();
+  // The worker computes its wait from the interval in force when it started waiting, so
+  // a shorter interval would otherwise take effect only once the older, longer wait
+  // expires. Measured 2026-12-04: interval lowered from 300 s to 60 s at uptime 40 s,
+  // first read at the new cadence at uptime 305 s - the page says the interval changed,
+  // and for four and a half minutes nothing had. One queued status read wakes it, and
+  // that read is the first of the new cadence. `0` means "read only when asked", so it
+  // gets no wake.
+  if (seconds != 0) {
+    enqueueStatus();
+  }
 }
 
 uint16_t EqivaController::pollInterval() const {
