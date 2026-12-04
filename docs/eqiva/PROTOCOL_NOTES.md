@@ -62,10 +62,30 @@ Session and crypto:
 - Registration slot: pairing sends user id 255 and the lock assigns the slot in
   `CONNECTION_INFO`. Setting the user name happens after the answer, via
   `USER_NAME_SET` (0x90) answered by `USER_INFO` (0x8F).
-- Commands: `COMMAND` body 0 = lock, 1 = unlock, 2 = open. Acceptance only means
-  the motor started; the authoritative observation is `STATUS_INFO`
-  (status values 0 unknown, 1 moving, 2 unlocked, 3 locked, 4 opened;
-  bit flags for battery-low and pairing-allowed).
+- Commands: `COMMAND` body 0 = lock, 1 = unlock, 2 = open. Acceptance means the
+  lock took the command, nothing more - it does **not** mean the motor started.
+  The authoritative observation is `STATUS_INFO` (status values 0 unknown,
+  1 moving, 2 unlocked, 3 locked, 4 opened; bit flags for battery-low and
+  pairing-allowed).
+- What a command is followed by, measured 2026-12-02 and inferred from one archived
+  run on 2026-12-03. The bolt may not begin moving for 5-15 s after `COMMAND`; the
+  lock volunteers nothing while the motor runs, so a quiet window is normal and only
+  asking again closes it; and the first `STATUS_INFO` after a command can name the
+  position the bolt was already in. The archived figure that gave this away is
+  `action=1452 ms`: far too short for a motor with that start delay, and produced by
+  code that ended the session at the first resting position it saw and called it the
+  verdict. Treat that as **inferred, not measured**: the timing is in the log, the
+  "it was the pre-motion position" reading is not. The bench settles it by recording
+  the delay between the `COMMAND` line and the bolt visibly starting, and by whether
+  `Moving` appears at all (BENCH check 4, and the `motion=` field of the session
+  record).
+- `OPENED` (4) is not this lock's word for an unlocked bolt; what it means exactly is
+  still an open item below. It is treated asymmetrically on purpose: it never
+  justifies *skipping* an unlock - a door that has been opened says nothing about
+  where the bolt is - but once a command has been sent, an `OPENED` answer is the
+  best available evidence that the bolt is not locked and is reported as such. The
+  same asymmetry is in `components/eqiva/include/eqiva/motion.hpp` as two separate
+  functions, so it cannot be collapsed by whoever next reads it.
 - GATT subscription, measured and cross-checked. Our NimBLE central: the notify
   characteristic (value handle 1057, properties 0x1a = read|write|notify) has a
   CCCD at handle 1072, and a Write Request to it is answered
@@ -111,6 +131,8 @@ Session and crypto:
 | Whether a user name can be set in a fresh session with the new user key | The app lists the credential as an unnamed `user 4` instead of `ESP_HOMEKIT` | One session doing the nonce exchange then `USER_NAME_SET`, expecting `USER_INFO` |
 | Meaning of the `ANSWER_WITH_SECURITY` / `ANSWER_WITHOUT_SECURITY` bits | Distinguishing "wrong card" from "pairing mode expired" from "no free slot" | Raw first byte plus lock behaviour per injected case (expired pairing mode, full slot table, wrong card) on the bench |
 | Whether any message deletes a user from the lock | Until it exists, "Reset Lock" can only forget on the board: the credential goes, the lock keeps the slot, and a lock has few slots, so repeated re-pairing consumes them. The vendor app deletes users, so the capability exists somewhere | Re-register the same card after a board-side forget and see whether the lock reuses user 4 or assigns a new id; then capture the frames the vendor app sends when it removes a user |
+| What `OPENED` (status 4) actually reports - the handle being turned, the door being ajar, or a position the bolt can rest in | It is the one status value that a skip decision and a success decision treat differently, and the difference is only safe if the word means what we assume. If `OPENED` turns out to be a resting position equivalent to unlocked, the skip rule can be relaxed; if it means "the door is open", sending `LOCK` in that state deserves thinking about | Deliberately walk the lock into it at the door: read, open the door by hand, read again, and record what the lock says at each step; then what a `LOCK` command does from it |
+| How long after `COMMAND` the motor actually starts, per direction | The whole observation policy rests on it: `motionStartMs` is 20 s because BENCH recorded motion beginning 5-15 s after a command, and inside that window a report of the pre-command position is ignored as a verdict. Too short and a slow start is called a refusal; too long and a real refusal takes 20 s to report | Two actuations per direction with the console attached, recording the `COMMAND` line's timestamp, the first `Moving` report and the moment the bolt is heard or seen to move |
 | Lock behaviour on a rejected credential (wrong user key) | Deciding whether a failed session means re-registration or a transient link problem | Connection outcome and any message before teardown |
 | State changes while disconnected | Whether an advertisement can trigger a status read instead of waiting for the next poll | Idle advertisement capture on both locks, plus button presses |
 | Battery life under periodic polling | Poll interval policy | Idle versus 300 s polling periods with lock firmware version recorded |

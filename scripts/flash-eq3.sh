@@ -39,6 +39,7 @@
 
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+source "$(dirname "${BASH_SOURCE[0]}")/_eq3_idf.sh"
 
 TARGET=tinys3
 PORT=${EQ3_PORT:-}
@@ -47,7 +48,6 @@ MODE=both
 VERIFY_ONLY=0
 LFS_BLOCK=${EQ3_LFS_BLOCK:-4096}
 LOG_DIR=${EQ3_LOG_DIR:-/tmp/eqiva}
-IDF_EXPORT=${EQ3_IDF_EXPORT:-$HOME/.espressif/tools/activate_idf_v5.5.5.sh}
 
 while [ $# -gt 0 ]; do
   case $1 in
@@ -190,42 +190,9 @@ if [ -z "$PORT" ]; then
   [ -n "$PORT" ] || { echo "no /dev/cu.usbmodem* device; plug the board in or pass --port" >&2; exit 1; }
 fi
 
-# After an activation `idf.py` and `esptool.py` are shell aliases or functions,
-# which a script cannot call, so resolve the real commands: the IDF venv's python
-# and $IDF_PATH/tools/idf.py. The activation script's `-e` form prints the
-# environment it would set without the script being sourced - it refuses to be
-# sourced from a script, and would exit this one silently.
-if [ -z "${IDF_PATH:-}" ] && [ -f "$IDF_EXPORT" ]; then
-  idf_new_path=''
-  idf_sys_path=''
-  while IFS= read -r line; do
-    case $line in
-      *=*) ;;
-      *) continue ;;
-    esac
-    name=${line%%=*}
-    value=${line#*=}
-    # PATH and SYSTEM_PATH are printed separately: tool directories and the
-    # caller's original PATH. Exporting PATH from the first alone drops /usr/bin
-    # and every later command dies with "grep: command not found".
-    case $name in
-      PATH) idf_new_path=$value ;;
-      SYSTEM_PATH) idf_sys_path=$value ;;
-      *) export "$name=$value" ;;
-    esac
-  done < <("$IDF_EXPORT" -e 2>/dev/null)
-  [ -z "$idf_new_path" ] || PATH="$idf_new_path${idf_sys_path:+:$idf_sys_path}:$PATH"
-fi
-
-VENV_PY=${IDF_PYTHON_ENV_PATH:+$IDF_PYTHON_ENV_PATH/bin/python}
-[ -n "$VENV_PY" ] && [ -x "$VENV_PY" ] || VENV_PY=$(command -v python3 || true)
-if [ -n "${IDF_PATH:-}" ] && [ -f "$IDF_PATH/tools/idf.py" ] && [ -n "$VENV_PY" ]; then
-  IDF_CMD=("$VENV_PY" "$IDF_PATH/tools/idf.py")
-else
-  echo "cannot find the ESP-IDF toolchain: IDF_PATH=${IDF_PATH:-unset} python=${VENV_PY:-none}" >&2
-  echo "set EQ3_IDF_EXPORT to the activate_idf_*.sh for the pinned version" >&2
-  exit 1
-fi
+# Resolve the real toolchain commands (an activation leaves idf.py as an alias or
+# function, which a script cannot call).
+eq3_idf_env || exit 1
 
 # `build`, deliberately not `app`: only this target runs the webui step
 # (bun install && bun run build) and regenerates the littlefs image.
@@ -235,10 +202,7 @@ fi
 # --web-only that skipped the build would write whatever spiffs.bin happens to be
 # on disk, and the freshness check would then refuse to flash at all, which is
 # correct but not what anyone meant. An up-to-date tree rebuilds in seconds.
-echo "building $TARGET (log: $LOG_DIR/${TARGET}_build.log)"
-"${IDF_CMD[@]}" -B "$BUILD" -D SDKCONFIG="$SDKCONFIG" build \
-  >"$LOG_DIR/${TARGET}_build.log" 2>&1 || {
-  grep -E 'error:|FAILED:' "$LOG_DIR/${TARGET}_build.log" | head -10
+eq3_build "$BUILD" "$SDKCONFIG" "$LOG_DIR/${TARGET}_build.log" || {
   echo "build failed, nothing flashed" >&2
   exit 1
 }

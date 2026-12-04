@@ -1,0 +1,102 @@
+# shellcheck shell=bash
+# Toolchain activation and the build, shared by the flash and OTA scripts.
+# Sourced, not run.
+#
+# Why a library: after an IDF activation, `idf.py` and `esptool.py` are shell
+# aliases or functions, which a script cannot call, so the real commands have to be
+# resolved - and the activation script refuses to be sourced from a script, so its
+# `-e` form (which prints the environment it would set) has to be parsed instead.
+# That is the fiddliest part of the whole toolchain dance and it must not exist
+# twice: a drift here means one entry point builds while the other does not.
+
+# Sets IDF_PATH, IDF_PYTHON_ENV_PATH and PATH from the pinned activation script,
+# and leaves IDF_CMD / VENV_PY set for the caller. EQ3_IDF_EXPORT names the
+# activation script for the pinned IDF version.
+eq3_idf_env() {
+  local idf_export=${EQ3_IDF_EXPORT:-$HOME/.espressif/tools/activate_idf_v5.5.5.sh}
+
+  if [ -z "${IDF_PATH:-}" ] && [ -f "$idf_export" ]; then
+    local idf_new_path='' idf_sys_path='' line name value
+    while IFS= read -r line; do
+      case $line in
+        *=*) ;;
+        *) continue ;;
+      esac
+      name=${line%%=*}
+      value=${line#*=}
+      # PATH and SYSTEM_PATH are printed separately: tool directories and the
+      # caller's original PATH. Exporting PATH from the first alone drops /usr/bin
+      # and every later command dies with "grep: command not found".
+      case $name in
+        PATH) idf_new_path=$value ;;
+        SYSTEM_PATH) idf_sys_path=$value ;;
+        *) export "$name=$value" ;;
+      esac
+    done < <("$idf_export" -e 2>/dev/null)
+    [ -z "$idf_new_path" ] || PATH="$idf_new_path${idf_sys_path:+:$idf_sys_path}:$PATH"
+  fi
+
+  VENV_PY=${IDF_PYTHON_ENV_PATH:+$IDF_PYTHON_ENV_PATH/bin/python}
+  [ -n "$VENV_PY" ] && [ -x "$VENV_PY" ] || VENV_PY=$(command -v python3 || true)
+  if [ -n "${IDF_PATH:-}" ] && [ -f "$IDF_PATH/tools/idf.py" ] && [ -n "$VENV_PY" ]; then
+    IDF_CMD=("$VENV_PY" "$IDF_PATH/tools/idf.py")
+    return 0
+  fi
+  echo "cannot find the ESP-IDF toolchain: IDF_PATH=${IDF_PATH:-unset} python=${VENV_PY:-none}" >&2
+  echo "set EQ3_IDF_EXPORT to the activate_idf_*.sh for the pinned version" >&2
+  return 1
+}
+
+# Full `idf.py build`, deliberately not `app`: only the full target runs the webui
+# step (bun install && bun run build) and regenerates the littlefs image. An `app`
+# build leaves build-*/spiffs.bin holding an old image with a plausible timestamp,
+# which is how a board ran yesterday's web UI through several rebuilds on
+# 2026-12-02.
+#
+# usage: eq3_build <build-dir> <sdkconfig> <log-file>
+eq3_build() {
+  local build=$1 sdkconfig=$2 log=$3
+  echo "building (log: $log)"
+  "${IDF_CMD[@]}" -B "$build" -D SDKCONFIG="$sdkconfig" build >"$log" 2>&1 || {
+    grep -E 'error:|FAILED:' "$log" | head -10
+    return 1
+  }
+  return 0
+}
+
+# The firmware version stamped into a built app image, and its build time, read
+# out of the esp_app_desc_t that sits inside the binary. The board reports the same
+# string on `sysinfo`, which is what makes an over-the-air update checkable: compare
+# what was built against what the board says it is running.
+#
+# The field order was confirmed against a running board rather than trusted from the
+# header: version at +16 matched `sysinfo.version` exactly (eq3_ws.mjs, 2026-12-04,
+# both answering `eqiva-onboarding-iphone-2026-12`), app name at +48, build time at
+# +80, IDF version at +112, ELF digest at +144.
+#
+# usage: eq3_app_desc <bin>  ->  "version<TAB>time<TAB>name<TAB>sha256"
+eq3_app_desc() {
+  local bin=$1
+  [ -f "$bin" ] || { echo "no $bin" >&2; return 1; }
+  "$(_eq3_python)" - "$bin" <<'PY'
+import struct, sys
+data = open(sys.argv[1], 'rb').read()
+off = data.find(struct.pack('<I', 0xABCD5432))
+if off < 0:
+    sys.exit('no app descriptor in ' + sys.argv[1])
+
+
+def field(i):
+    return data[off + i:off + i + 32].split(b'\0')[0].decode('ascii', 'replace')
+
+
+print('\t'.join([field(16), field(80), field(48), data[off + 144:off + 176].hex()]))
+PY
+}
+
+_eq3_python() {
+  local py=${IDF_PYTHON_ENV_PATH:+$IDF_PYTHON_ENV_PATH/bin/python}
+  [ -n "$py" ] && [ -x "$py" ] || py=$(command -v python3 || command -v python)
+  [ -n "$py" ] || { echo "no python available" >&2; return 1; }
+  printf '%s\n' "$py"
+}

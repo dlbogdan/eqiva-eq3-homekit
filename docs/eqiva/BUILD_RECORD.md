@@ -1412,6 +1412,262 @@ behaves - `NFC reader type: none (3)`, `NFC disabled: no reader, no reader pins,
 polling task. HomeKit control only.`, and no PN532 errors. BENCH check 13 closed on
 the firmware side.
 
+## Unlock never worked, lock worked sometimes — 2026-12-03, both causes found in the code
+
+Reported by the owner after the HomeKit wiring landed: locking "seems to work, only
+sometimes", unlocking "never seems to work". No new measurement was needed to find
+this one - the archived session rows from 2026-12-02 already contain the shape of
+it, and reading the actuation path end to end named both causes. What follows is
+what the code provably did; what the lock does back is still unmeasured.
+
+**Cause one, and it is the one that fits the two symptoms exactly.**
+`Runner::Impl::driveAction` sent the `COMMAND` and then ended the session at the
+first `STATUS_INFO` naming any resting position, calling that the verdict:
+
+```cpp
+if (!isTerminal(event.status.status)) continue;
+const bool satisfied = (action == Action::Lock && status == Locked) ||
+                       (action == Action::Unlock && (status == Unlocked || status == Opened));
+if (satisfied) return Stage::None;
+result.error = ErrorCode::SessionRejected;   // "lock ended in locked after unlock"
+```
+
+A `COMMAND` only starts the motor. The lock answers the first status question about
+15 ms later with where the bolt already was, and may not begin moving for 5-15 s. So
+an unlock was answered with its own starting position, declared a refusal, and ended:
+`close/ok` never appeared for an unlock, and the archived `action=1452 ms` is the
+tell - 1.4 s is not a bolt travel time, it is a session that gave up before the
+motor started. A lock passed only when the first answer happened to be `Moving`.
+That is "unlock never works, lock only sometimes", with no hardware involved.
+
+**Cause two, and it was hiding behind the first.** The reconcile step read the bolt
+in a session of its own and skipped the command if that read looked like the target.
+`toLockState()` mapped eqiva `Opened`(4) onto `UNLOCKED`, so a lock answering
+`Opened` made an unlock request look already satisfied and **no command was ever
+sent**. Reading first was right; accepting `Opened` as proof of an unlocked bolt was
+not, and that substitution is why the second cause was invisible: the request was
+never issued, so it could not fail in a way the log described.
+
+That same pair of sessions is also the reason a good read was followed by
+`scan/peer-not-found`: the second session began by scanning for a lock that had
+stopped advertising because we had just been connected to it, which BENCH had
+recorded as needing ~10 s of spacing and the code never provided.
+
+What it does now, in one session: read where the bolt is inside the connection it
+already holds, send `COMMAND` only when that read says the bolt is not where it is
+being asked to go, then watch for the position the command was meant to produce,
+asking every 1.5 s for as long as `actionMs` allows. The decision is a header-only
+unit, `components/eqiva/include/eqiva/motion.hpp`, because it is the part worth
+arguing with and the part a door cannot check twice in a minute:
+
+- `alreadyAtTarget()` — skip the command only on the position's own word. `Opened`
+  never satisfies UNLOCK here.
+- `reachedTarget()` — once a command has been sent, `Opened` does count for UNLOCK.
+  The asymmetry is deliberate and documented in the header: **refusing to move the
+  bolt needs certainty; deciding a command worked settles for the best evidence
+  available.** An unnecessary motion is a nuisance; an unlock silently skipped
+  because the lock said something ambiguous is a door that does not open.
+- `observe()` — a post-command report of the pre-command position, inside a 20 s
+  start window, is not a verdict; it is what the lock says before it has begun.
+  `Moving` and `Unknown` are never verdicts. Past the window, "never moved" and
+  "moved and ended elsewhere" are separated, because they are different faults.
+
+`Result` now carries `commandSent` and `motionSeen`, and they are in the one-line
+session record, `/eqiva/status` (`lastJob.commandSent`, `lastJob.motionSeen`) and the
+bench summary (`cmd=`, `motion=`). `ErrorCode::ActuationFailed` distinguishes "the
+lock was reached, the command was written, the bolt did not do the job" from a link
+failure, which used to be reported as the same `SessionRejected`.
+
+**Status sync into HomeKit had its own two defects**, both found by reading the HAP
+spec rather than HomeSpan's naming. (`LockTargetState` 0 = unsecured = unlock,
+1 = secured = lock; `LockCurrentState` 0 unsecured, 1 secured, 2 jammed, 3 unknown.
+HomeSpan's own docs describe the target characteristic as `UNLOCK(0)/LOCK(1)`, which
+is correct but has twice invited an inversion here; the bus vocabulary is **not**
+inverted, and the hypothesis that it was is discarded.)
+
+- The old `toLockState()` turned a `Moving` report into `UNLOCKING`(4) or
+  `LOCKING`(5) and those went into `LockCurrentState`, whose HAP range is 0-3.
+  HomeSpan logs `*** WARNING: Attempt to update Characteristic::... with setVal(4)
+  is out of range [0,3]. This may cause device to become non-responsive!` and
+  transmits it anyway. Nothing publishes those values now: a `Moving` report
+  publishes nothing at all and surfaces as `inMotion`, and the last position the lock
+  really reported stays on screen. HAP has no "in progress" lock value on purpose -
+  an in-flight request *is* `target != current`.
+- Nothing ever reset `LockTargetState` when a command failed, and HomeSpan commits it
+  the moment `update()` returns true. So a request the hardware could not satisfy
+  left the Home app showing "unlocking" for as long as the board was powered. The
+  controller now owns that request (target, timestamp) and closes it: `applyResult`
+  decides whether the request is still live, and a request that ends off-target
+  publishes the new `LOCK_SYNC_STATE`, which sets both states in `LockManager`
+  **without** publishing `HW_ACTION` - so the correction can never arrive back at the
+  worker as a command. A poll that happens to run while a request is live may move
+  the current state but may not retire the request: it is not the session that asked.
+  The same gap had a quieter, more common form at boot. The service constructor seeds
+  `LockTargetState` from `LockManager`, whose target starts at `LOCKED`, and the boot
+  read - a read, because auto-actuation is off - published only the current state. So
+  a board that booted with the bolt unlocked reported current=unlocked with
+  target=locked, which is exactly HAP's sign of a request in flight: the Home app
+  showing the lock as pending with nobody having asked for anything. The first read
+  now sets both, and `target != current` means what it is supposed to mean: something
+  is outstanding.
+
+A related queue rule changed in the same pass, because it produces the same stuck
+state: a queued actuation older than 15 s used to be dropped as stale. A session runs
+5-8 s when the lock is advertising and up to a minute when the bolt has to be watched,
+so a second tap during the first is ordinary, and dropping the **newer** ask left the
+Home app showing the state that tap asked for while the board never intended to reach
+it. A reconcile job is now dropped only when a newer reconcile superseded it
+(`Job::seq` against `m_reconcileSeq`), which is what the person meant, and its
+deadline moves to the request lifetime (120 s) instead of 15 s.
+
+The invariant that makes the bus-to-characteristic direction safe, checked against
+HomeSpan rather than assumed: `setVal()` never sets `updateFlag`
+(`HomeSpan.cpp:2555` sets it only in `loadUpdate()`, which only the HAP request path
+calls). A server-side write therefore cannot re-enter the service's `update()` and
+cannot loop back into `HW_ACTION`. Note what is still inherited and untouched: every
+AppEventLoop callback runs on the default event loop task, so characteristics are
+written from a task other than HomeSpan's poll task, and there is no `homeSpanPAUSE`
+anywhere in `main/`.
+
+Two smaller findings from the same read-through, both fixed: `act-eq3.sh` compared
+the finished stage against `done` while `eqiva::stageName(Stage::None)` returns
+`none`, so its "wrong end position" branch was dead and that case surfaced only as a
+bare TIMEOUT; and the bolt-test card decoded `verifiedState` with the eqiva wire
+table, so **a real unlock displayed "unknown" and a real lock displayed "moving"** -
+the page was reporting a working lock as broken. `verifiedState`/`requestedTarget`
+(lock vocabulary) and `lastJob.lockStatus` (wire vocabulary) are now named apart in
+the JSON, the TS types and the card, and the card waits for a session to have run
+rather than for the first resting position it sees, which is the position from before
+the command.
+
+Verified, and only this: host suite **246 checks, 0 failures** (41 of them the new
+motion policy); firmware compiles for the bench target (`build-tinys3`, `app`
+target, no new warnings from these files); `bash -n` on both bench scripts. Not
+verified: every word of it at a door. The specific unknowns, in the order the bench
+will meet them - does an unlock now move the bolt; how many seconds really pass
+between `COMMAND` and the first `Moving` report (the 20 s window is an inference from
+BENCH's 5-15 s, not a measurement); whether the bolt ever reaches its target with no
+`Moving` report in between; and whether a Home app that watched a failed unlock stops
+showing "unlocking" within the two-minute request window. BENCH checks 4, 6 and 14
+are all still open, and check 32 is the new one.
+
+## Updating by air — 2026-12-04, the machinery was already there, the identity was not
+
+Goal: keep the board at the door and change its firmware over the network, so that
+"fix a bug" does not mean walking to the door with a cable. What this session
+established is that the hard half was already in the tree and inherited from
+ESP-IDF, and the missing half was being able to **prove afterwards which build the
+board is running**. No over-the-air update has been performed on these boards: every
+update recorded in this file is a cable flash, and the first OTA is still ahead.
+
+**Already implemented, and now measured against a live board.** The bench target's
+partition table (`with_ota_8mb.csv`, chosen per target by `sdkconfig.tinys3:597`) has
+two 3 MB app slots with an `otadata` record; the app is 1,975,968 bytes, so 37 % of a
+slot is spare. The web image is different: `spiffs.bin` is 1,835,008 bytes and the
+`spiffs` partition in the same table is 1,835,008 bytes, **exactly full** - any growth
+in `data/dist` overflows it, which is why `ota-eq3.sh` reads the partition size out of
+the build's resolved table and refuses locally before sending 1.8 MB over the network. `POST /ota/firmware` and `POST /ota/littlefs` are one handler
+(`WebServerManager.cpp:543`, `:2563`): async, 4 KB chunks, `esp_ota_begin`/`write`/
+`end` then `esp_ota_set_boot_partition`, reboot unless `?skipReboot=true`, progress
+broadcast over the WebSocket. Asking the board over `/ws` (new helper
+`scripts/eq3_ws.mjs`) answered, live:
+
+```
+{"type":"sysinfo","version":"eqiva-onboarding-iphone-2026-12", "deviceName":"HK-EQ3-Curte", ...}
+{"type":"ota_info","running_partition":"app0","next_update_partition":"app1"}
+```
+
+So the A/B machinery is not theoretical on this board: it is on `app0` with `app1`
+reserved. The web UI is updatable the same way - the same endpoint with the littlefs
+image - which matters because the app and the web assets have to travel together (the
+trap `flash-eq3.sh` exists for).
+
+**What the board can tell you about its own build, exactly.** ESP-IDF puts an
+`esp_app_desc_t` inside the app image. Reading it out of `build-tinys3/HomeKey-ESP32.bin`
+(`eq3_app_desc` in the new `scripts/_eq3_idf.sh`) gives, at +16/+48/+80/+112/+144
+from the `0xabcd5432` magic: version `eqiva-onboarding-iphone-2026-12`, app name
+`HomeKey-ESP32`, build time `16:53:18`, IDF `v5.5.5`, and the ELF digest. That mapping
+was **confirmed against the running board**, not taken from a header: the string at +16
+is byte-identical to what `sysinfo.version` reports.
+
+Two consequences of how that version is filled in, both found by comparison rather
+than by reading, and both worth knowing before a push:
+
+- The version is the **nearest git tag**, not the commit. An image built six commits
+  past the tag carries the tag alone, so commits do not move the string the board can
+  report - only tags do.
+- The field is 32 bytes and the value is **truncated**. The tag
+  `eqiva-onboarding-iphone-2026-12-03` arrives as `eqiva-onboarding-iphone-2026-12`,
+  and so would `-2026-12-04`. Two tags sharing a 31-character prefix are
+  indistinguishable over the air.
+
+Hence `ota-eq3.sh` refuses to push an image whose version equals what the board
+already reports: after such a push the only evidence that anything changed is the slot
+flipping, and a second push flips it back. Tag the build you are pushing.
+
+**Rollback is configured and currently armed but never fires.**
+`CONFIG_APP_ROLLBACK_ENABLE=y` and `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`
+(`sdkconfig.tinys3:424,3247`). ESP-IDF's model is that the new image boots in
+`PENDING_VERIFY` and the application confirms it once it has proved itself. Here the
+decision is taken by arduino-esp32's weak default, which always confirms:
+
+```c
+bool verifyOta() { return true; }   // esp32-hal-misc.c:262, called at :321
+```
+
+So a **corrupt or unbootable** image falls back to the other slot, and an image that
+boots but is functionally broken - BLE down, lock unreachable, web server wedged -
+becomes permanent. Closing that is a small change (override the weak hook, or defer
+with `verifyRollbackLater()` and confirm once the web server has answered and a lock
+status read has succeeded), and it is deliberately not done yet: the OTA path should be
+walked once with the existing behaviour before a self-test starts deciding at the door
+whether a build stays. Note what two slots already guarantee: as long as the board
+answers HTTP, going back is just pushing the previous `.bin`, which the laptop has.
+
+**Two defaults that deserve a decision, recorded rather than changed.** `WEB_AUTH_ENABLED`
+is `false` (`defaults.h:133`) and `webHttpsEnabled` is `false` (`config.hpp:199`), and
+`basicAuth()` returns true immediately when auth is off - so with the shipped defaults
+`POST /ota/firmware` is an **unauthenticated firmware-rewrite endpoint on the LAN**,
+over plain HTTP, on a door lock. Related: every `eq3-*` script talks plain HTTP, so if
+HTTPS is switched on the board stops being discoverable by that tooling. Left as the
+owner's call, per this session's decision.
+
+**Tooling added.** `scripts/ota-eq3.sh` builds, cold-verifies the artifacts through
+`flash-eq3.sh --verify` (the same checks the cable path runs, so a stale littlefs
+image is refused - caught live, on the first run of the new script), reads the version
+and slot from the board, refuses an image bigger than its partition (`eq3_partition_size`
+in `scripts/_eq3.sh`, reading the table the build resolved out of
+`build-<target>/config/sdkconfig.json`; this is what turns the exactly-full web
+partition into a message before the push rather than a 200 from the board after one),
+refuses a version that has not moved, pushes **web then app** with `skipReboot` so an
+interrupted pair can never leave a new app booting over an erased web partition,
+reboots, re-resolves the address across the reboot, then confirms: the reported version,
+the slot that is now running, and the asset names the board serves compared against what
+the build produced. `scripts/eq3_ws.mjs` is the WebSocket client that makes the first
+two readable from a shell. `scripts/_eq3_idf.sh` now holds the toolchain activation and
+the full `idf.py build` for both entry points - that block had to exist once, not twice,
+because it is the fiddliest part of the toolchain dance (`flash-eq3.sh` was refactored
+to use it, no behaviour change). Everything above that needs a wire was exercised
+against the live board with `--dry --no-build`; the push itself has not been.
+
+One weakness in the cold verification is worth recording, because it is the kind that
+produces a plausible-looking pass. Those checks are mtime-based: `spiffs.bin` newer than
+`data/src` proves the image was made after the sources changed, not that it contains
+them. So the current artifacts were confirmed the stronger way - a 128-byte probe from
+the middle of every gzipped asset in `data/dist` (including `index.html.gz`) was found
+verbatim inside `spiffs.bin`, which shows the image carries exactly this bundle. That
+probe has not been added to the scripts, and the byte-for-byte comparison is only valid
+because littlefs stores the assets already gzipped and uncompressed.
+
+Still unproven, and none of it provable from a laptop: the first real push, including
+whether a 1,835,008-byte web image survives a push with BLE running under Wi-Fi/BLE coex;
+what an interrupted littlefs push leaves behind (the partition is erased before the
+body arrives, `WebServerManager.cpp:2703`, so a half-pushed UI is the expected
+failure, with the API still answering, and with the partition exactly the size of the
+image there is no slack to lose); whether the rollback path does anything useful
+beyond the corrupt-image case; and whether the board is reachable at the same address
+after the reboot, which the script assumes it may not be.
+
 ## Configuration as resolved for the bench target
 
 `sdkconfig.defaults` plus `sdkconfig.defaults.esp32s3` (both tracked) resolve to:

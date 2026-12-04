@@ -302,15 +302,41 @@ Expect `PASS lock reports locked`.
 
 Send `u` again while it is already unlocked: the board reads first, so there is
 **no motor sound** and it still reports unlocked. That is the reconcile rule
-passing, not a failure. If instead `UNKNOWN ... reported status is ...` appears,
-the command reached the lock but the lock reported something else - look at the
-bolt and note the line.
+passing, not a failure, and `cmd=false` on the summary line is what says the board
+never asked the lock to move. Two caveats worth knowing while you stand there:
+
+- The read that decides happens **inside the same session** as the command now, not
+  in a session of its own. So one request is one scan, one connect, one
+  `action=` figure, and there is no second scan that can fail as
+  `scan/peer-not-found` after a good read.
+- `Opened` does not count as unlocked for that decision. If the lock answers
+  `Opened`, an unlock is still issued - deliberately, because the lock's word for
+  the door having been opened is not its word for the bolt being free.
+- If `UNKNOWN ... reported status is ...` appears, the command reached the lock and
+  the bolt came to rest somewhere other than where it was asked. Look at the bolt
+  and note the line. (That branch had been dead: the script compared the finished
+  stage against `done` while the board says `none`, so a wrong end position surfaced
+  only as a bare TIMEOUT. Fixed 2026-12-03.)
+
+The two new summary fields are the fastest way to tell three different faults apart,
+and they are worth reading from the first run:
+
+| line says | what happened | what it means |
+| --- | --- | --- |
+| `cmd=false` | nothing was sent | the board read the bolt already where you asked. Correct, silent, no motor |
+| `cmd=true motion=false` | asked, no `Moving` report ever | the lock took the command and the bolt never started. Hardware, credential or position - not waiting policy |
+| `cmd=true motion=true` + wrong end position | asked, it moved, ended elsewhere | the lock actuated into a position nobody asked for |
 
 Expect an actuation to take a while, and expect the board to keep watching. This
 lock may not start the motor for 5-15 s after the command, and it sends no status
 while the motor runs, so the board re-reads through the silence until the bolt
 reaches a terminal position (budget: 60 s for a command, 12 s for a plain status
-read). A full session is 5-8 s of that; the rest is the lock.
+read). A full session is 5-8 s of that; the rest is the lock. **Inside the first 20 s
+after the command, a report of the position the bolt was already in is not treated as
+the result** - that is what the lock says before it has begun, and treating it as the
+verdict is exactly why an unlock used to end as "the lock ended in locked". The
+script's own deadline for an actuation is 150 s; a `TIMEOUT` before that is still
+worth reporting, and `cmd=`/`motion=` say which kind of timeout it was.
 
 If a job ends while the bolt is still travelling, the worker schedules a follow-up
 read 5 s later - up to six of them - and the summary line shows the countdown as
@@ -324,6 +350,26 @@ command issued immediately fails as `scan/peer-not-found`.
 The Home app lock state should follow the last verified read. The HomeKit
 service and HomeKey NFC path were already known working; what milestone 1 adds
 is that the state now comes from a real eQ-3 lock.
+
+Three things to check there, none of which has been done yet on a real lock:
+
+1. **The Home app never shows something meaningless.** HomeKit's `LockCurrentState`
+   allows four values: unlocked, locked, jammed, unknown. There is no "in progress",
+   and a board that pushes one anyway gets
+   `*** WARNING: ... setVal(4) is out of range [0,3]. This may cause device to become
+   non-responsive!` in the serial log. If you see that warning, it is a bug worth
+   reporting with the log line. While the bolt is travelling the app simply keeps the
+   last position the lock really reported.
+2. **While a request is in flight the app is allowed to wait.** Unlock from the app,
+   listen for the bolt: a gap of several seconds between the tap and the motor is
+   normal, and the app showing it as pending during that gap is how HomeKit represents
+   a request, not a fault.
+3. **A request that fails has to stop waiting.** This is the one to test deliberately,
+   because the failure mode is easy to miss: unpower or walk out of range of the lock,
+   ask the app to unlock, and watch. The board cannot reach the lock, so it should
+   give up and set the state back to what the lock last reported. If the app sits on
+   "unlocking" for more than about two minutes, the request was never closed - say so,
+   and include whether `/eqiva/status` still answers with `requestedTarget` set.
 
 ## 9. Watch the polls
 

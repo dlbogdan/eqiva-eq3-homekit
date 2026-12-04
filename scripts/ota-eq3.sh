@@ -1,0 +1,342 @@
+#!/usr/bin/env bash
+# Update the board over the network: build, cold-verify, push, reboot, confirm.
+#
+#   ./scripts/ota-eq3.sh                  # build, verify, push web + app, reboot, confirm
+#   ./scripts/ota-eq3.sh --dry            # everything up to the push, nothing sent
+#   ./scripts/ota-eq3.sh --no-build       # push what is already built (still cold-verified)
+#   ./scripts/ota-eq3.sh --app-only       # push the app image only
+#   ./scripts/ota-eq3.sh --web-only       # push the web image only
+#   ./scripts/ota-eq3.sh --host 10.9.30.x # name the board instead of finding it
+#   ./scripts/ota-eq3.sh --target pros3   # other bench board
+#   ./scripts/ota-eq3.sh --yes            # no confirmation prompt
+#   ./scripts/ota-eq3.sh --allow-same-version
+#
+# Environment: EQ3_HOST, EQ3_USER/EQ3_PASS (only needed when the board has web
+# auth switched on; the endpoint answers unauthenticated when it is off),
+# EQ3_OTA_TIMEOUT (seconds to wait for the board back, default 180),
+# EQ3_IDF_EXPORT, EQ3_LOG_DIR.
+#
+# What makes this different from `curl --data-binary @bin`:
+#
+#   1. The artifacts are the ones the cable path would write. The build is the full
+#      `idf.py build` (the `app` target does not regenerate the littlefs image), and
+#      the same cold verification `flash-eq3.sh` runs happens before anything is
+#      sent - so the "app and web must travel together" trap that script exists for
+#      is closed here too.
+#   2. Both halves go up in one run, both with skipReboot, and only then does the
+#      board restart. Web first, then app: an interrupted *app* push leaves the
+#      board running its old build with a new UI on disk, which is recoverable by
+#      pushing the app again. App first would leave a new image about to boot over a
+#      web partition that had just been erased.
+#   3. Afterwards the board is asked who it is, twice over: the firmware version and
+#      the OTA slot it is now running (over the WebSocket - no GET carries the
+#      version), and the asset names it is actually serving for the UI (plain HTTP,
+#      compared against what the build produced). "Update Complete" from the board
+#      only means the bytes were written.
+#   4. A version that has not moved is refused. Measured on the live board
+#      2026-12-04: the version the board can report is the nearest git tag truncated
+#      to the 31 characters the image descriptor holds, so commits since a tag do not
+#      move it, uncommitted work is invisible from the network, and two tags sharing a
+#      31-character prefix cannot be told apart. After a same-version push the only
+#      evidence anything changed is the slot flipping - and the next push flips it
+#      back. Tag what you push.
+#   5. Nothing is sent that the partition cannot hold. Sizes are read from the table
+#      the build resolved, and the margin is not symmetric: the app has 37 % of its
+#      slot free, the web image is 1,835,008 bytes in a partition of exactly
+#      1,835,008 bytes.
+#
+# Deliberately NOT done: nothing here touches the lock. No BLE command, no
+# actuation request. And a warning the first run has to answer - no over-the-air
+# update has ever been performed on these boards; every recorded update in
+# docs/eqiva/BUILD_RECORD.md is a cable flash.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+source "$here/_eq3.sh"
+source "$here/_eq3_idf.sh"
+
+TARGET=tinys3
+MODE=both
+BUILD_IT=1
+DRY=0
+ASSUME_YES=0
+ALLOW_SAME_VERSION=0
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --target)            TARGET=$2; shift 2 ;;
+    --host)              EQ3_HOST=$2; export EQ3_HOST; shift 2 ;;
+    --app-only)          MODE=app; shift ;;
+    --web-only)          MODE=web; shift ;;
+    --no-build)          BUILD_IT=0; shift ;;
+    --dry)               DRY=1; shift ;;
+    --yes)               ASSUME_YES=1; shift ;;
+    --allow-same-version) ALLOW_SAME_VERSION=1; shift ;;
+    -h|--help)           sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//; $d'; exit 0 ;;
+    *)                   echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+BUILD=build-$TARGET
+SDKCONFIG=sdkconfig.$TARGET
+[ -f "$SDKCONFIG" ] || { echo "no $SDKCONFIG for target $TARGET" >&2; exit 1; }
+APP_BIN=$BUILD/HomeKey-ESP32.bin
+WEB_BIN=$BUILD/spiffs.bin
+
+eq3_need curl
+eq3_need jq
+WS_RUN=''
+for candidate in node bun; do
+  command -v "$candidate" >/dev/null 2>&1 && { WS_RUN=$candidate; break; }
+done
+[ -n "$WS_RUN" ] || echo "note: no node or bun, so the firmware version and OTA slot cannot be read from the board; the update will be checked only by what it serves" >&2
+
+# ---------------------------------------------------------------
+# Who is out there, and what is it running?
+# ---------------------------------------------------------------
+host=$(eq3_host) || exit 1
+before=$(eq3_get_status "$host") || { echo "board $host not answering" >&2; exit 1; }
+eq3_archive "$host" "$before"
+echo "board $host"
+echo "  lock:  $(eq3_summary "$before")"
+
+version_now=''
+slot_now=''
+slot_next=''
+if [ -n "$WS_RUN" ]; then
+  ws=$("$WS_RUN" "$here/eq3_ws.mjs" "$host" sysinfo ota_info 2>/dev/null || true)
+  version_now=$(printf '%s\n' "$ws" | jq -r 'select(.type=="sysinfo") | .version' 2>/dev/null | head -1)
+  slot_now=$(printf '%s\n' "$ws" | jq -r 'select(.type=="ota_info") | .running_partition' 2>/dev/null | head -1)
+  slot_next=$(printf '%s\n' "$ws" | jq -r 'select(.type=="ota_info") | .next_update_partition' 2>/dev/null | head -1)
+fi
+if [ -n "$version_now" ]; then
+  echo "  runs:  version=$version_now slot=${slot_now:-?} next slot=${slot_next:-?}"
+else
+  echo "  runs:  version unknown (no WebSocket answer)"
+fi
+
+# ---------------------------------------------------------------
+# Build, then cold-verify exactly what the cable path would write.
+# ---------------------------------------------------------------
+if [ "$BUILD_IT" = 1 ]; then
+  eq3_idf_env || exit 1
+  eq3_build "$BUILD" "$SDKCONFIG" "$EQ3_LOG_DIR/${TARGET}_ota_build.log" || {
+    echo "build failed, nothing sent" >&2
+    exit 1
+  }
+fi
+[ -f "$APP_BIN" ] || { echo "no $APP_BIN: build first (drop --no-build)" >&2; exit 1; }
+if [ "$MODE" != app ]; then
+  [ -f "$WEB_BIN" ] || { echo "no $WEB_BIN: the full build is what produces it" >&2; exit 1; }
+fi
+
+echo "verifying the artifacts offline (the same checks flash-eq3.sh runs)"
+./scripts/flash-eq3.sh --verify --target "$TARGET" || {
+  echo "verification failed, nothing sent" >&2
+  exit 1
+}
+
+# The version stamped into the image we are about to push.
+desc=$(eq3_app_desc "$APP_BIN") || exit 1
+IFS=$'\t' read -r version_new build_time app_name image_sha <<<"$desc"
+echo "  built: version=$version_new app=$app_name built=$build_time idf-sha=${image_sha:0:16}"
+
+# Refuse to write an image bigger than the partition it goes into. Sizes are read
+# out of the build's own output, not guessed in the script: the bench targets use
+# different partition tables (tinys3 has 3 MB app slots and a 1.8 MB web partition,
+# so a full-size web image is *almost* exactly its partition), and the board only
+# refuses an oversized image after the bytes have been sent. build-<target>/config/
+# sdkconfig.json carries the table this build actually resolved, relative to the
+# project root; the CSV's own offset column gives each partition's size.
+files=()
+[ "$MODE" != web ] && files+=("$APP_BIN")
+[ "$MODE" != app ] && files+=("$WEB_BIN")
+table=$(sed -n 's/.*"PARTITION_TABLE_CUSTOM_FILENAME": * "\(.*\)".*/\1/p' \
+        "$BUILD/config/sdkconfig.json" 2>/dev/null | head -1)
+[ -n "$table" ] && [ -f "$table" ] || table=$(sed -n \
+        's/^CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="\(.*\)"$/\1/p' "$SDKCONFIG" 2>/dev/null | head -1)
+if [ -n "$table" ] && [ -f "$table" ]; then
+  echo "  table: $table"
+  for f in "${files[@]}"; do
+    [ -f "$f" ] || continue
+    case $f in "$APP_BIN") what=app ;; *) what=spiffs ;; esac
+    limit=$(eq3_partition_size "$table" "$what")
+    size=$(wc -c <"$f" | tr -d ' ')
+    if [ -n "$limit" ]; then
+      if [ "$size" -gt "$limit" ]; then
+        echo "$f is $size bytes and its partition holds $limit: refusing" >&2
+        exit 1
+      fi
+      echo "  size:  $(basename "$f") $size of $limit bytes ($(( (limit - size) * 100 / limit )) % free)"
+    else
+      echo "  size:  $(basename "$f") $size bytes, no partition found for it in $table" >&2
+    fi
+  done
+else
+  echo "note: cannot tell which partition table $BUILD used; the board itself refuses an oversized image" >&2
+fi
+
+# The version the board can tell you is the nearest git tag, truncated: measured
+# 2026-12-04, the image built 6 commits past the tag `eqiva-onboarding-iphone-2026-12-03`
+# and the board's own sysinfo both carry `eqiva-onboarding-iphone-2026-12` - the tag
+# cut to the 31 characters the descriptor's version field holds. Two consequences,
+# both worth knowing before a push: commits do not move this string, tags do, and
+# two tags that share a prefix of 31 characters are indistinguishable over the air.
+describe=$(git describe --tags 2>/dev/null || echo unknown)
+[ ${#version_new} -ge 31 ] && [ "$describe" != "$version_new" ] &&
+  echo "  note: the air-visible version is truncated to 31 chars: $describe -> $version_new" >&2
+
+if [ -n "$version_now" ] && [ "$version_now" = "$version_new" ] && [ "$ALLOW_SAME_VERSION" != 1 ] && [ "$MODE" != web ]; then
+  echo "refusing: the board already reports version $version_new." >&2
+  echo "  That string is the nearest tag, not the commit: $describe. Uncommitted work and" >&2
+  echo "  commits since the tag are invisible from the network, so after this push the only" >&2
+  echo "  thing saying a different image runs is the OTA slot flipping - and a second push" >&2
+  echo "  flips it back. Tag the build you are pushing (git tag eqiva-<what>-<date>) so the" >&2
+  echo "  board can answer which build landed, or pass --allow-same-version if that is what" >&2
+  echo "  you meant." >&2
+  eq3_record "ota host=$host result=refused reason=same-version version=$version_new"
+  exit 1
+fi
+
+if [ "$DRY" = 1 ]; then
+  echo "--dry: built and verified, nothing sent"
+  eq3_record "ota host=$host result=dry version=$version_new built=$build_time"
+  exit 0
+fi
+
+if [ "$ASSUME_YES" != 1 ]; then
+  if [ "$MODE" != app ]; then
+    echo "note: the web push erases its whole partition before the body is written" \
+      "(WebServerManager.cpp:2703), and that partition is exactly the size of the" \
+      "image. A push that dies halfway leaves no web UI - the API still answers, so" \
+      "re-pushing from here fixes it, but the browser page you would use is gone." >&2
+  fi
+  printf 'Push to %s: %s%s, rebooting the board. The lock is not touched. Continue? [y/N] ' \
+    "$host" "$(basename "$APP_BIN")" "$([ "$MODE" = app ] || printf ' + %s' "$(basename "$WEB_BIN")")"
+  read -r reply || reply=''
+  case $reply in y|Y|yes|YES) ;; *) echo "not sent"; exit 0 ;; esac
+fi
+
+AUTH=()
+[ -n "${EQ3_USER:-}" ] && AUTH=(-u "$EQ3_USER:${EQ3_PASS:-}")
+
+# One upload: the board answers when the last byte has been written, so this blocks
+# for as long as the image takes. Plain HTTP, like every other eq3 script: with
+# webHttpsEnabled on the board listens on 443 and none of these tools find it.
+push() {
+  local what=$1 file=$2 url="http://$host/ota/$1?skipReboot=true" out http
+  local size; size=$(wc -c <"$file" | tr -d ' ')
+  echo ">> pushing $what: $file ($size bytes)"
+  out=$(curl -sS --expect100-timeout 5 --max-time "${EQ3_PUSH_TIMEOUT:-600}" -X POST \
+        -H 'Content-Type: application/octet-stream' --data-binary "@$file" \
+        ${AUTH[@]+"${AUTH[@]}"} -w $'\n%{http_code}' "$url" 2>&1) || {
+    echo "the $what push failed: $out" >&2
+    return 1
+  }
+  http=${out##*$'\n'}
+  out=${out%$'\n'*}
+  if [ "${http:0:1}" != 2 ]; then
+    echo "HTTP $http from /ota/$what: $(jq -r '.error // .message // "no message"' <<<"$out" 2>/dev/null || printf '%s' "$out")" >&2
+    if [ "$http" = 401 ]; then
+      echo "  the board has web auth on: set EQ3_USER and EQ3_PASS" >&2
+    fi
+    return 1
+  fi
+  echo "   board says: $out"
+}
+
+# Web first, app second: see the header. A half-done pair never leaves a new app
+# booting over an erased web partition.
+if [ "$MODE" != app ]; then
+  push littlefs "$WEB_BIN" || {
+    echo "STOPPED before rebooting: the web push failed. The board is still running the build it was running; nothing is scheduled to boot differently." >&2
+    eq3_record "ota host=$host result=failed stage=web"
+    exit 1
+  }
+fi
+if [ "$MODE" != web ]; then
+  push firmware "$APP_BIN" || {
+    echo "STOPPED before rebooting: the app push failed. The web image on disk may be newer than the app still running; re-run once the push works." >&2
+    eq3_record "ota host=$host result=failed stage=app"
+    exit 1
+  }
+fi
+
+eq3_record "ota host=$host version_before=${version_now:-?} version_after=$version_new slot_before=${slot_now:-?} slot_next=${slot_next:-?} mode=$MODE"
+
+echo ">> rebooting the board"
+eq3_post_json "$host" /reboot_device '{}' >/dev/null || {
+  echo "the reboot request did not answer; the board may already be gone. Watch for it to come back." >&2
+}
+
+# The lease can change across a reboot, so the address is resolved again rather than
+# reused: this is the same discovery the script started with, minus the cache entry
+# for a board that has just gone away.
+rm -f "$EQ3_HOST_FILE"
+deadline=$((SECONDS + ${EQ3_OTA_TIMEOUT:-180}))
+echo "waiting for the board to come back (up to ${EQ3_OTA_TIMEOUT:-180} s)..."
+after=''
+while [ $SECONDS -lt $deadline ]; do
+  sleep 3
+  host=$(eq3_host 2>/dev/null || true)
+  [ -n "$host" ] || continue
+  after=$(eq3_get_status "$host" 2>/dev/null) || continue
+  break
+done
+if [ -z "$after" ]; then
+  echo "TIMEOUT: the board did not answer again within the deadline." >&2
+  echo "  The new image was written and made the boot target before the reboot, so either it" >&2
+  echo "  is up on a different address, or it is up and its network did not come back. Serial" >&2
+  echo "  console is the only complete answer at that point; the previous image is still in" >&2
+  echo "  the other slot and can be pushed again over the air." >&2
+  eq3_record "ota host=${host:-?} result=timeout after-reboot"
+  exit 1
+fi
+eq3_archive "$host" "$after"
+
+version_after=''
+slot_after=''
+if [ -n "$WS_RUN" ]; then
+  ws=$("$WS_RUN" "$here/eq3_ws.mjs" "$host" sysinfo ota_info 2>/dev/null || true)
+  version_after=$(printf '%s\n' "$ws" | jq -r 'select(.type=="sysinfo") | .version' 2>/dev/null | head -1)
+  slot_after=$(printf '%s\n' "$ws" | jq -r 'select(.type=="ota_info") | .running_partition' 2>/dev/null | head -1)
+fi
+echo "board $host is back"
+echo "  lock:  $(eq3_summary "$after")"
+[ -n "$version_after" ] && echo "  runs:  version=$version_after slot=${slot_after:-?}"
+
+ok=1
+if [ -n "$version_new" ] && [ -n "$version_after" ] && [ "$version_after" != "$version_new" ]; then
+  echo "MISMATCH: expected $version_new, the board reports $version_after" >&2
+  ok=0
+fi
+if [ -n "$slot_now" ] && [ -n "$slot_after" ] && [ "$slot_now" = "$slot_after" ] && [ "$MODE" != web ]; then
+  echo "NOTE: still running in $slot_after; the image was not made the boot target" >&2
+  ok=0
+fi
+
+# The web half, checked over plain HTTP: the asset names the board serves have to be
+# the ones this build produced. This is the check that would otherwise be invisible -
+# an app update with the old UI on the board looks fine and is not.
+if [ "$MODE" != app ]; then
+  served=$(curl -sS --max-time 5 "http://$host/" | grep -oE 'assets/[^"]+\.(js|css)' | sed 's#^assets/##' | sort -u)
+  built=$(gunzip -c data/dist/index.html.gz 2>/dev/null | grep -oE 'assets/[^"]+\.(js|css)' | sed 's#^assets/##' | sort -u)
+  if [ -z "$served" ] || [ -z "$built" ]; then
+    echo "note: could not compare served assets with the build (served=$(printf '%s' "$served" | wc -w | tr -d ' ') built=$(printf '%s' "$built" | wc -w | tr -d ' '))" >&2
+  elif [ "$served" != "$built" ]; then
+    echo "MISMATCH: the board serves a different web bundle than this build made" >&2
+    diff <(printf '%s\n' "$served") <(printf '%s\n' "$built") | head -8 >&2
+    ok=0
+  else
+    echo "  web:   serving this build's bundle ($(printf '%s\n' "$served" | wc -w | tr -d ' ') assets)"
+  fi
+fi
+
+if [ "$ok" = 1 ]; then
+  echo "OTA confirmed: version=${version_after:-$version_new} slot=${slot_after:-?} host=$host"
+  eq3_record "ota host=$host result=confirmed version=${version_after:-$version_new} slot=${slot_after:-?}"
+  exit 0
+fi
+echo "OTA finished with the warnings above; the board is answering, but not with what was expected" >&2
+eq3_record "ota host=$host result=mismatch version=${version_after:-?} slot=${slot_after:-?}"
+exit 1

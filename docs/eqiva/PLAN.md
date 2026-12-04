@@ -149,9 +149,14 @@ are now provably distinguishable, so the milestone is smaller than it looked:
 - a Home app button press goes `LockTargetState::update()` ->
   `LOCK_TARGET_STATE_CHANGED` (source `HOMEKIT`) -> `LockManager::setTargetState`
   -> `HW_ACTION`, which the controller listens to;
-- a lock-reported state goes `LOCK_UPDATE_STATE` -> `LockManager` ->
-  `LOCK_STATE_CHANGED` -> the HomeKit characteristic, and that path publishes no
-  `HW_ACTION` at all, so a reported state cannot loop back into a command.
+- a lock-reported state goes `LOCK_UPDATE_STATE` (or `LOCK_SYNC_STATE`, see below)
+  -> `LockManager` -> `LOCK_STATE_CHANGED` -> the HomeKit characteristic, and that
+  path publishes no `HW_ACTION` at all, so a reported state cannot loop back into a
+  command. The load-bearing fact here is HomeSpan's own: `setVal()` never sets
+  `updateFlag`, so a server-side write to a characteristic cannot re-enter the
+  service's `update()` and cannot come back as a request. Verified against
+  `components/HomeSpan/upstream/src/HomeSpan.cpp:2555`, where `updateFlag` is set
+  only in `loadUpdate()`, which only the HAP request path calls.
 
 What was missing was that `setTargetState` stamped every publish `INTERNAL`,
 which made a button press indistinguishable from the boot notification and the
@@ -164,9 +169,57 @@ So with `autoActuation` off: Home app unlock moves the bolt, boot does not. That
 is the configuration the owner wants, and it is also the reason a board with no
 NFC reader is now a complete setup.
 
-The remaining milestone 2 work is the awkward cases, not the wiring: two rapid
-commands, a command arriving during a poll, the vendor app holding the only
-connection, and how an ambiguous motor timeout is shown in the Home app.
+### What the actuation actually was doing, and what it does now
+
+Until 2026-12-03 the actuation path asked the lock for the bolt twice over, in two
+sessions, and then judged the result by the first thing the lock said afterwards.
+Both halves were wrong, and they explain the two symptoms exactly:
+
+- `Runner::driveAction` ended a command session the moment the lock reported any
+  resting position, and called it the verdict. A `COMMAND` only starts the motor:
+  the lock answers the first status question about 15 ms later with the position the
+  bolt was already in, and may not begin moving for 5-15 s. So an unlock ended in
+  "the lock ended in locked" every time, and a lock survived only when the first
+  answer happened to be `Moving` - which is "unlock never works, lock only
+  sometimes".
+- Before that, the reconcile step skipped the command whenever its own read looked
+  like the target, and its read accepted `Opened` as evidence of an unlocked bolt.
+  An `Opened` answer therefore meant no command was ever sent.
+
+It is now one session per request: inside the connection it already holds, the
+session reads where the bolt is, sends `COMMAND` only when that read says the bolt
+is not where it is being asked to go, and then watches for the position the command
+was meant to produce, asking every 1.5 s for as long as `actionMs` allows. The
+decision itself lives in `components/eqiva/include/eqiva/motion.hpp`, which is
+header-only so the host suite can hold it to the measurements (41 checks). Reading
+in a second session is what cost another 5-8 s and began with a scan for a lock that
+had stopped advertising because we had just been connected to it, which is how a
+request arrived as `scan/peer-not-found` after a good read.
+
+The two decisions are deliberately asymmetric: **refusing to move the bolt needs
+the position's own word, so `Opened` never satisfies UNLOCK there; declaring that a
+command achieved its goal settles for the best evidence available, so `Opened` does
+count there.** And the outcome is no longer just a name: `commandSent` and
+`motionSeen` separate "never asked", "asked and the bolt never moved" and "moved and
+ended elsewhere", which are three different faults with three different fixes.
+
+HomeKit's side is now constrained by what HAP allows rather than by what the bus
+happens to carry. Nothing publishes `UNLOCKING`(4) or `LOCKING`(5) into
+`LockCurrentState` (range 0-3; HomeSpan warns and sends the value anyway); a
+`Moving` report publishes nothing and is surfaced as `inMotion` instead. While a
+request is live, a read moves only the current state, because `target != current`
+*is* HAP's way of showing a request in flight. And a request that ends anywhere
+other than where it was asked for is closed with `LOCK_SYNC_STATE`, which sets both
+states without publishing `HW_ACTION`: HomeSpan commits `LockTargetState` as soon as
+`update()` returns true, so without that closing step a failed unlock leaves the
+Home app showing "unlocking" for as long as the board is powered.
+
+### Remaining milestone 2 work
+
+All of it is at the door, not in the code: the awkward cases (two rapid commands, a
+command arriving during a poll, the vendor app holding the only connection) and an
+ambiguous motor timeout shown in the Home app. BENCH check 14 - unlock from the Home
+app on a real lock - has still never been run.
 
 ## Milestone 3: browser onboarding and soak
 
