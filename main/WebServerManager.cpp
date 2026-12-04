@@ -2521,6 +2521,9 @@ std::string WebServerManager::getDeviceMetrics() {
   status.addNumber("nfc_reader_type", m_configManager.getConfig<espConfig::misc_config_t>().nfcReaderType);
   status.addBool("mqtt_connected", m_mqttManager ? m_mqttManager->isConnected() : false);
   status.addNumber("mqtt_error_code", m_mqttManager ? static_cast<uint8_t>(m_mqttManager->getLastErrorCode()) : 0);
+  // Publishes accepted since boot. The only way to see, from the board alone, whether
+  // the bridge is still putting things on the broker.
+  status.addNumber("mqtt_publishes", m_mqttManager ? m_mqttManager->publishCount() : 0u);
   status.addNumber("ws_frames_dropped", static_cast<uint64_t>(getWsFrameDropCount()));
   if (m_mqttManager && !m_mqttManager->getLastErrorMessage().empty()) {
     status.addString("mqtt_error_message", m_mqttManager->getLastErrorMessage().c_str());

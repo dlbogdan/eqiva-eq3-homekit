@@ -209,6 +209,11 @@ void MqttManager::publish(const std::string& topic, const std::string& payload, 
         return;
     }
     esp_mqtt_client_publish(m_client, topic.c_str(), payload.c_str(), payload.length(), qos, retain);
+    // Counted because "is the bridge still talking?" is otherwise unanswerable without
+    // standing at a broker: a QoS 0 publish produces no event and leaves no trace on the
+    // board. A window in which this does not move, while the lock layer reads the bolt,
+    // is the bridge going quiet.
+    m_publishCount.fetch_add(1, std::memory_order_relaxed);
 }
 
 /**

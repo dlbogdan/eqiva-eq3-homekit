@@ -2,6 +2,7 @@
 #include "app_event_loop.hpp"
 #include "eventStructs.hpp"
 #include "mqtt_client.h"
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -43,6 +44,14 @@ public:
      * @return True if connected, false otherwise.
      */
     bool isConnected() const;
+    /**
+     * @brief Publishes accepted since boot.
+     *
+     * Diagnostics only: QoS 0 publishes produce no event, so without a counter there is
+     * no way on the board to tell a bridge that publishes every read from one that has
+     * been quiet for hours.
+     */
+    uint32_t publishCount() const { return m_publishCount.load(std::memory_order_relaxed); }
 
     /**
      * @brief Gets the last MQTT error code.
@@ -174,6 +183,8 @@ private:
     // LOCK_STATE_CHANGED derived from it), and so the answer given after a reconnect is
     // counted as published.
     std::string m_lastStatePayload;
+
+    std::atomic<uint32_t> m_publishCount{0};
 
     // Status tracking (replaces event-based status publishing)
     MqttErrorCode m_lastErrorCode = MqttErrorCode::NONE;
