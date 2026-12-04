@@ -89,6 +89,14 @@ public:
     int lastError = 0;
     /** The lock's own status code (0 unknown, 1 moving, 2 unlocked, 3 locked, 4 opened), -1 = no reading. */
     int lastLockStatus = -1;
+    /**
+     * @brief The first bytes of the decoded STATUS_INFO, as `XX:XX:XX:XX`.
+     *
+     * The status code is one nibble of one byte. When it says `Unknown` that may be the
+     * lock's answer or our failure to name the value it used, and the only way to tell
+     * the two apart is the bytes themselves - so they travel with the verdict.
+     */
+    std::string lastStatusRaw;
     /** Whether the last session wrote a COMMAND, as opposed to only reading. */
     bool lastCommandSent = false;
     /** Whether the lock reported the bolt MOVING during the last session. */

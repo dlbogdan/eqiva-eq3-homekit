@@ -458,6 +458,11 @@ void MqttManager::publishEqivaDiagnostics() {
     if (snap.verifiedAgeMs != UINT32_MAX) {
         body.addNumber("verifiedAgeMs", snap.verifiedAgeMs);
     }
+    // The STATUS_INFO bytes `verifiedState` was decoded from. Without them, an
+    // `unknown` verdict cannot be distinguished from a value this parser has not named.
+    if (!snap.lastStatusRaw.empty()) {
+        body.addString("statusRaw", snap.lastStatusRaw.c_str());
+    }
     // The lock's own flag. There is no battery percentage on this wire: `batteryLow` is
     // the whole of what the lock reports, and it is only as fresh as `verifiedAgeMs`.
     body.addBool("batteryLow", snap.batteryLow);

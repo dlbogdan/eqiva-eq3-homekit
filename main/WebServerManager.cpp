@@ -3120,6 +3120,11 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
     job.addString("stage", eqiva::stageName(static_cast<eqiva::Stage>(snap.lastStage)));
     job.addString("error", eqiva::errorName(static_cast<eqiva::ErrorCode>(snap.lastError)));
     job.addNumber("lockStatus", snap.lastLockStatus);
+    // The bytes that verdict was decoded from: `lockStatus` is the low nibble of byte 2,
+    // so an `Unknown` here is only evidence about the hardware alongside these.
+    if (!snap.lastStatusRaw.empty()) {
+      job.addString("statusRaw", snap.lastStatusRaw.c_str());
+    }
     // What the session actually did, which `error` alone cannot say: whether a
     // COMMAND was written at all (a read may have found the bolt already where it
     // was asked for), and whether the lock ever reported the bolt travelling.

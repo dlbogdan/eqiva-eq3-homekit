@@ -413,6 +413,23 @@ public:
     result.timings.totalMs = elapsedMs(jobStart);
     result.timings.notifyFragments = m_notifyFragments;
 
+    // The status as the lock wrote it: three bytes, of which one nibble becomes `lock=`
+    // in the summary below. When that word says UNKNOWN these bytes are the difference
+    // between "this lock does not know where its bolt is" and "this parser has not named
+    // the value it used", and that difference decides whether a mechanically turned bolt
+    // is unknowable over this protocol or merely unread by us.
+    std::string rawStatus = "-";
+    if (result.statusValid && result.status.rawLen > 0) {
+      std::string hex;
+      const size_t shown = std::min<size_t>(result.status.rawLen, 4);
+      for (size_t i = 0; i < shown; ++i) {
+        char buf[4];
+        std::snprintf(buf, sizeof(buf), "%s%02X", i != 0 ? ":" : "", result.status.raw[i]);
+        hex += buf;
+      }
+      rawStatus = std::move(hex);
+    }
+
     if (failure != Stage::None) {
       result.stage = failure;
     } else {
@@ -423,13 +440,13 @@ public:
     ESP_LOGI(TAG,
              "%s %s -> %s/%s total=%" PRIu32 "ms scan=%" PRIu32 "ms connect=%" PRIu32 "ms discover=%" PRIu32
              "ms sub=%" PRIu32 "ms init=%" PRIu32 "ms action=%" PRIu32 "ms lock=%s cmd=%d motion=%d rssi=%d "
-             "notify=%u cccd=%s",
+             "notify=%u cccd=%s raw=%s",
              actionName(action), formatAddress(address.bytes).c_str(), stageName(result.stage), errorName(result.error),
              result.timings.totalMs, result.timings.scanMs, result.timings.connectMs, result.timings.discoverMs,
              result.timings.subscribeMs, result.timings.initMs, result.timings.actionMs,
              result.statusValid ? statusName(result.status.status) : "-", result.commandSent ? 1 : 0,
              result.motionSeen ? 1 : 0, static_cast<int>(result.timings.rssi),
-             static_cast<unsigned>(result.timings.notifyFragments), cccdModeName(m_cccdMode));
+             static_cast<unsigned>(result.timings.notifyFragments), cccdModeName(m_cccdMode), rawStatus.c_str());
 
     xSemaphoreGive(m_jobMutex);
     return result;

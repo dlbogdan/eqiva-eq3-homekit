@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdio>
 #include <cstring>
 
 #include "esp_heap_caps.h"
@@ -408,6 +409,18 @@ void EqivaController::applyResult(const Job &job, const eqiva::ble::Result &resu
   m_last.timings = result.timings;
   m_last.linkUp = m_runner.linkUp();
   m_last.lastLockStatus = result.statusValid ? static_cast<int>(result.status.status) : -1;
+  // The bytes the status word was decoded from. Kept because the word is a single
+  // nibble, and a reading of `Unknown` is only evidence about the hardware once the
+  // value that produced it is known.
+  m_last.lastStatusRaw.clear();
+  if (result.statusValid && result.status.rawLen > 0) {
+    const size_t shown = std::min<size_t>(result.status.rawLen, 4);
+    for (size_t i = 0; i < shown; ++i) {
+      char hex[4];
+      std::snprintf(hex, sizeof(hex), "%s%02X", i != 0 ? ":" : "", result.status.raw[i]);
+      m_last.lastStatusRaw += hex;
+    }
+  }
   m_last.lastCommandSent = result.commandSent;
   m_last.lastMotionSeen = result.motionSeen;
   m_last.inMotion = result.statusValid && result.status.status == eqiva::LockStatus::Moving;
