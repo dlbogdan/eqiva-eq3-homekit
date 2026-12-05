@@ -47,6 +47,13 @@ behind it - which is what made the door look dead on 2026-12-05 (BENCH 40). Watc
 the bolt, not the app: while the request is open HomeKit shows the *intent*
 (`locking…`) because the current position is `unknown` and the target is `locked`.
 
+The board names this itself now: `calibrationNeeded` with a `calibrationReason`
+(`position-lost` when it watched a known position go, `unknown-reads` when it never had
+one) on `/eqiva/status` and in the MQTT diagnostics, and a **calibration needed** badge
+on the bolt card with the sequence above on it. `scripts/status-eq3.sh -w` shows
+`calib=YES(reason)`. The badge deliberately does not disable Lock/Unlock: running that
+pair is what clears it.
+
 ## Check both directions
 
 Start with the bolt extended. Run each command separately and watch the bolt before continuing:

@@ -198,6 +198,10 @@ eq3_summary() {
       # A bootId that changes between two lines means the board restarted, and this
       # says why. Without it a restart looks identical to a hang plus a recovery.
       "boot=\(.bootId // "-")", "reset=\(.resetReason // "-")",
+      # The lock being blind to its own bolt, named by the board: YES means every
+      # actuation is unconfirmable until the bolt has travelled both directions. No
+      # apostrophes inside this filter: the whole jq program is one quoted string.
+      "calib=\(if .calibrationNeeded then "YES(\(.calibrationReason // "?"))" else "no" end)",
       "ble=\(.lastJob.bleRssi // "-")dBm", "wifi=\(.lastJob.wifiRssi // "-")dBm",
       "notify=\(.lastJob.notifyFragments // 0)", "cccd=\(.cccdMode // "-")",
       "auto=\(if .autoActuation then "ON" else "off" end)",
