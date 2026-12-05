@@ -484,6 +484,11 @@ void MqttManager::publishEqivaDiagnostics() {
     body.addNumber("writesSkipped", snap.writesSkipped);
     body.addNumber("internalHeapFree", snap.heapInternalFree);
     body.addNumber("internalHeapLowWater", snap.heapInternalLowWater);
+    // Whether the lock can see its bolt at all. A lock that cannot is not failing to
+    // obey: it will not name a position until the bolt has travelled both directions,
+    // so every actuation against it is unconfirmable until then (BENCH 40).
+    body.addBool("calibrationNeeded", snap.calibrationNeeded);
+    body.addString("calibrationReason", snap.calibrationReason.c_str());
 
     // Same topic family the board's own configuration names - every topic there is
     // `<prefix>/...`, and the prefix is what a person copies out of `/config?type=mqtt`.

@@ -516,6 +516,9 @@ void EqivaController::applyResult(const Job &job, const eqiva::ble::Result &resu
   // re-decided inside the same request, which is the difference between waiting for a
   // resting read and quietly closing a request that was never sent.
   if (result.statusValid) {
+    // First the question the read answers about the lock itself: can it see its bolt
+    // at all? Everything else here assumes it can.
+    updateCalibration(result);
     const bool lowNow = result.status.batteryLow;
     const bool wasLow = m_batteryLow.exchange(lowNow);
     if (lowNow) {
@@ -650,6 +653,30 @@ void EqivaController::publishVerified(const eqiva::StatusInfo &status, bool keep
            homeLockStateName(s.currentState), keepWanted ? "current only, a request is live" : "current and wanted");
 }
 
+void EqivaController::updateCalibration(const eqiva::ble::Result &result) {
+  const eqivaPolicy::Calibration before = m_calibration;
+  m_calibration = eqivaPolicy::nextCalibration(
+      m_calibration, {.statusValid = true, .status = result.status.status, .commandSent = result.commandSent});
+  m_calNeeded.store(m_calibration.needed);
+  m_calReason.store(static_cast<int>(m_calibration.reason));
+  m_calUnknownReads.store(m_calibration.unknownReads);
+
+  if (before.needed == m_calibration.needed) {
+    return;
+  }
+  // The edges are the news. Raised: the lock stopped naming its bolt, or never
+  // started - on 2026-12-05 that state cost eight COMMANDs and six 60 s watches before
+  // anybody had a name for it. Cleared: the bolt travelled and the lock named an end,
+  // which is what a calibration sequence (one lock, one unlock) is meant to end with.
+  if (m_calibration.needed) {
+    ESP_LOGW(TAG, "the lock cannot name its bolt position (%s after %" PRIu8 " command-free read(s)); it has to "
+                  "travel both directions before it knows again",
+             eqivaPolicy::calibrationReasonName(m_calibration.reason), m_calibration.unknownReads);
+  } else {
+    ESP_LOGI(TAG, "the lock names its bolt position again; no calibration pending");
+  }
+}
+
 /**
  * @brief Close the request that has not been satisfied, and correct what HomeKit is told.
  *
@@ -756,6 +783,10 @@ EqivaController::Snapshot EqivaController::snapshot() const {
   copy.lastFinishedRequest = request.lastFinished;
   copy.lastRequestVerdict = request.verdict;
   copy.credentialSuspect = m_credentialSuspect.load();
+  copy.calibrationNeeded = m_calNeeded.load();
+  copy.calibrationReason = eqivaPolicy::calibrationReasonName(
+      static_cast<eqivaPolicy::CalibrationReason>(m_calReason.load()));
+  copy.calibrationUnknownReads = m_calUnknownReads.load();
   copy.pollIntervalSec = m_pollIntervalSec.load();
   copy.autoActuation = m_autoActuation.load();
   copy.persistentLink = m_runner.persistentConnection();

@@ -58,6 +58,18 @@ export interface EqivaStatus {
   pairingInProgress?: boolean;
   credentialSuspect: boolean;
   linkUp: boolean;
+  /**
+   * Whether the lock can currently name where its bolt is. A lock that has lost that -
+   * the cells came out, and no read wins it back - answers "unknown" to everything
+   * until the bolt has physically travelled **both** directions. Every actuation
+   * against such a lock is unconfirmable, so the board says so here rather than letting
+   * it look like a dead radio path. `calibrationReason` is `position-lost` when the
+   * board saw the position go, `unknown-reads` when it never had one to lose.
+   */
+  calibrationNeeded?: boolean;
+  calibrationReason?: string;
+  /** Command-free reads in a row that answered "unknown". */
+  calibrationUnknownReads?: number;
   address?: string;
   userId?: number;
   /**

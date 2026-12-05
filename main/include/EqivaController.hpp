@@ -13,6 +13,7 @@
 
 #include "EqivaStore.hpp"
 #include "EqivaRequests.hpp"
+#include "EqivaCalibration.hpp"
 #include "EqivaFollowUp.hpp"
 #include "LockManager.hpp"
 #include "app_event_loop.hpp"
@@ -158,6 +159,21 @@ public:
      * all, which is a different fault from any stage/error pair.
      */
     uint32_t lastJobAgeMs = UINT32_MAX;
+
+    /**
+     * Whether the lock can currently name where its bolt is. See
+     * `EqivaCalibration.hpp`: a lock that used to name a resting position, or that
+     * keeps refusing to across reads taken while nobody asked it to move, has lost its
+     * reference - in practice because the cells came out. Nothing on the wire says the
+     * cells were touched, so this is the nearest thing the board can say, and it only
+     * ends once the bolt has travelled both directions. Measured at the door
+     * 2026-12-05, BENCH 40.
+     */
+    bool calibrationNeeded = false;
+    /** `position-lost`, `unknown-reads` or `none`: why the flag is set. */
+    std::string calibrationReason = "none";
+    /** Consecutive command-free reads that answered `Unknown`. */
+    uint8_t calibrationUnknownReads = 0;
   };
 
   enum class Trigger : uint8_t {
@@ -279,6 +295,13 @@ private:
    *        moves. False makes the reported position both current and wanted.
    */
   void publishVerified(const eqiva::StatusInfo &status, bool keepWanted);
+
+  /**
+   * @brief Advance the calibration state from one finished session, and report the
+   * edges. Sticky: it is raised by a lost or refused position and cleared only by a
+   * read that names a resting one.
+   */
+  void updateCalibration(const eqiva::ble::Result &result);
   /**
    * @brief Close the request in flight and correct what the lock layer is told.
    *
@@ -357,6 +380,14 @@ private:
   std::atomic<int> m_followUpSource {LockManager::INTERNAL};
   /** Uptime ms at which the last job finished; the worker writes it, anyone may read it. */
   std::atomic<uint32_t> m_lastJobAtMs {0};
+  /**
+   * The calibration state. Written only by the worker, between jobs, so it needs no
+   * lock; the three figures the network sees are mirrored into atomics next to it.
+   */
+  eqivaPolicy::Calibration m_calibration {};
+  std::atomic<bool> m_calNeeded {false};
+  std::atomic<int> m_calReason {0};
+  std::atomic<uint8_t> m_calUnknownReads {0};
 
   Snapshot m_last{};
   uint32_t m_jobsRun = 0;

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "PairingSlots.hpp"
+#include "EqivaCalibration.hpp"
 #include "EqivaFollowUp.hpp"
 #include "EqivaRequests.hpp"
 #include "SetupFinish.hpp"
@@ -786,6 +787,81 @@ void testBoltFollowUpPolicy() {
   CHECK(std::string_view(nextName(Next::Nothing)) == "none");
 }
 
+void testEqivaCalibration() {
+  using namespace eqivaPolicy;
+  using eqiva::LockStatus;
+
+  // The morning this exists for (BENCH 40): the lock named a resting position, the
+  // cells came out, and the reads that followed refused to name one. Nothing on the
+  // wire says the cells were touched, so losing a position we already had, with no
+  // command from us in between, is the signature - one read is enough.
+  const Calibration knew{.needed = false, .unknownReads = 0, .sawPosition = true};
+  Calibration lost = nextCalibration(knew, {.statusValid = true, .status = LockStatus::Unknown});
+  CHECK(lost.needed);
+  CHECK(lost.reason == CalibrationReason::PositionLost);
+
+  // The other shape: the board was offline during the swap, so there was no position
+  // to lose. One Unknown on its own is also what a lock says mid-motion, so it takes
+  // kUnknownReadsToFlag command-free reads before anything is claimed.
+  Calibration fresh{};
+  for (uint8_t i = 1; i < kUnknownReadsToFlag; ++i) {
+    fresh = nextCalibration(fresh, {.statusValid = true, .status = LockStatus::Unknown});
+    CHECK(!fresh.needed);
+  }
+  fresh = nextCalibration(fresh, {.statusValid = true, .status = LockStatus::Unknown});
+  CHECK(fresh.needed);
+  CHECK(fresh.reason == CalibrationReason::UnknownReads);
+  CHECK(fresh.unknownReads == kUnknownReadsToFlag);
+
+  // A resting read ends a calibration sequence and clears the flag. Opened counts too:
+  // the lock seeing its bolt is the whole question here - whether an Opened answer
+  // means an unlocked bolt is the older, separate one (check 32).
+  fresh = nextCalibration(fresh, {.statusValid = true, .status = LockStatus::Opened});
+  CHECK(!fresh.needed);
+  CHECK(fresh.reason == CalibrationReason::None);
+  CHECK(fresh.unknownReads == 0);
+  CHECK(fresh.sawPosition);
+  fresh = nextCalibration(fresh, {.statusValid = true, .status = LockStatus::Unknown});
+  CHECK(fresh.reason == CalibrationReason::PositionLost);
+
+  // Asking for a motion is not evidence about the cells. Unknown after a COMMAND must
+  // not raise the flag: it is the normal answer from a lock that was just told to
+  // move, and treating it as a calibration signal would fire on every actuation.
+  Calibration asked{};
+  for (uint8_t i = 0; i < 4 * kUnknownReadsToFlag; ++i) {
+    asked = nextCalibration(asked, {.statusValid = true, .status = LockStatus::Unknown, .commandSent = true});
+    CHECK(!asked.needed);
+    CHECK(asked.unknownReads == 0);
+  }
+  // Interleaved still arrives: commands neither raise the flag nor erase the reads
+  // taken while nobody had asked for anything.
+  Calibration mixed{};
+  mixed = nextCalibration(mixed, {.statusValid = true, .status = LockStatus::Unknown});
+  mixed = nextCalibration(mixed, {.statusValid = true, .status = LockStatus::Unknown, .commandSent = true});
+  mixed = nextCalibration(mixed, {.statusValid = true, .status = LockStatus::Unknown, .commandSent = true});
+  mixed = nextCalibration(mixed, {.statusValid = true, .status = LockStatus::Unknown});
+  CHECK(!mixed.needed);
+  mixed = nextCalibration(mixed, {.statusValid = true, .status = LockStatus::Unknown});
+  CHECK(mixed.needed);
+
+  // Moving says nothing and changes nothing, in both directions: a poll landing
+  // mid-motion neither raises the flag nor clears it.
+  const Calibration mid = nextCalibration(knew, {.statusValid = true, .status = LockStatus::Moving});
+  CHECK(!mid.needed && mid.sawPosition && mid.unknownReads == 0);
+  const Calibration still = nextCalibration(lost, {.statusValid = true, .status = LockStatus::Moving});
+  CHECK(still.needed && still.reason == CalibrationReason::PositionLost);
+
+  // A session that never got a decodable status - out of range, wrong key, a link
+  // that dropped - says nothing about the bolt either.
+  CHECK(nextCalibration(lost, {.statusValid = false}).needed);
+  CHECK(!nextCalibration(Calibration{}, {.statusValid = false}).needed);
+
+  // The reason is a token a script matches on, so it is pinned here.
+  CHECK(std::string(calibrationReasonName(CalibrationReason::PositionLost)) == "position-lost");
+  CHECK(std::string(calibrationReasonName(CalibrationReason::UnknownReads)) == "unknown-reads");
+  CHECK(std::string(calibrationReasonName(CalibrationReason::None)) == "none");
+}
+
 int main() {
   testRequestAdmission();
   testAesKnownAnswer();
@@ -804,6 +880,7 @@ int main() {
   testSetupFinishGate();
   testBoltMotionPolicy();
   testBoltFollowUpPolicy();
+  testEqivaCalibration();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

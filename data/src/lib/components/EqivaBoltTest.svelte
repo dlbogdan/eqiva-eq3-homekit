@@ -54,6 +54,19 @@
 	const fault = $derived(status?.lastJob?.error && status.lastJob.error !== 'ok' ? status.lastJob.error : '');
 
 	const verified = $derived(homeName(status?.verifiedState));
+
+	// Whether the lock can see its own bolt. The board knows this two ways: it watched
+	// a position it had already reported go away (`position-lost`, which is what the
+	// lock does when the cells come out), or it never had a position and several reads
+	// in a row refused to name one (`unknown-reads`). Neither is a radio fault, and
+	// only a bolt that has travelled both directions fixes it.
+	const calibrationReasonNote = $derived(
+		status?.calibrationReason === 'position-lost'
+			? ' - it named one before and forgot, which is what this lock does when the cells come out'
+			: status?.calibrationReason === 'unknown-reads'
+				? ` - ${status?.calibrationUnknownReads ?? 0} reads in a row refused to name it`
+				: ''
+	);
 	const verifiedAge = $derived(
 		status?.verifiedAgeMs === undefined ? '' : `${Math.round(status.verifiedAgeMs / 1000)} s ago`,
 	);
@@ -243,7 +256,20 @@
 			{:else}
 				<span class="badge badge-outline badge-sm">link down</span>
 			{/if}
+			{#if status?.calibrationNeeded}
+				<span class="badge badge-warning badge-sm" role="alert">calibration needed</span>
+			{/if}
 		</div>
+
+		{#if status?.calibrationNeeded}
+			<p class="text-sm text-warning" role="alert">
+				The lock cannot tell where its bolt is{calibrationReasonNote}. It will answer
+				&laquo;unknown&raquo; to every read, and a Lock or Unlock now cannot be confirmed
+				either way. It learns again only once the bolt has travelled <strong>both</strong>
+				directions: run one Lock, let it finish however it ends, then one Unlock, and do not
+				press again while a request is still open.
+			</p>
+		{/if}
 
 		<p class="text-sm text-base-content/70">
 			{#if status}

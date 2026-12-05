@@ -3081,6 +3081,14 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
   response.addBool("pendingPairing", snap.pendingPairing);
   response.addBool("pairingInProgress", snap.pairingInProgress);
   response.addBool("credentialSuspect", snap.credentialSuspect);
+  // Whether the lock can currently name where its bolt is. A lock that has lost that
+  // - cells out, and no read will win it back - answers `unknown` to everything until
+  // the bolt has travelled both directions (measured at the door, 2026-12-05, BENCH
+  // 40). Naming it here is what stops an uncalibrated lock from looking like a dead
+  // radio path, to the page and to whoever is pressing a button at the door.
+  response.addBool("calibrationNeeded", snap.calibrationNeeded);
+  response.addString("calibrationReason", snap.calibrationReason.c_str());
+  response.addNumber("calibrationUnknownReads", snap.calibrationUnknownReads);
   response.addBool("linkUp", snap.linkUp);
   if (snap.registered) {
     response.addString("address", eqiva::formatAddress(snap.address).c_str());
