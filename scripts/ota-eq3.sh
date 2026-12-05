@@ -348,7 +348,10 @@ echo "  lock:  $(eq3_summary "$after")"
 [ -n "$version_after" ] && echo "  runs:  version=$version_after slot=${slot_after:-?}"
 
 ok=1
-if [ -n "$version_new" ] && [ -n "$version_after" ] && [ "$version_after" != "$version_new" ]; then
+# Only an app push can move the version, so a web-only run must not be scored against
+# the version this build *would* have had: measured 2026-12-05, a web-only push landed
+# correctly and this check then cried MISMATCH over an image that was never sent.
+if [ "$MODE" != web ] && [ -n "$version_new" ] && [ -n "$version_after" ] && [ "$version_after" != "$version_new" ]; then
   echo "MISMATCH: expected $version_new, the board reports $version_after" >&2
   ok=0
 fi
@@ -361,7 +364,12 @@ fi
 # the ones this build produced. This is the check that would otherwise be invisible -
 # an app update with the old UI on the board looks fine and is not.
 if [ "$MODE" != app ]; then
-  served=$(curl -sS --max-time 5 "http://$host/" | grep -oE 'assets/[^"]+\.(js|css)' | sed 's#^assets/##' | sort -u)
+  # The board serves index.html.gz as raw gzip with no Content-Encoding to hint it, so a
+  # plain GET hands back binary and the grep below matches nothing: the check silently
+  # degraded to "could not compare" on every run. Decompress, and fall back to the raw
+  # body in case a build ever serves it plain.
+  served=$(curl -sS --max-time 5 "http://$host/" | { gunzip -c 2>/dev/null || cat; } |
+    grep -oE 'assets/[^"]+\.(js|css)' | sed 's#^assets/##' | sort -u)
   built=$(gunzip -c data/dist/index.html.gz 2>/dev/null | grep -oE 'assets/[^"]+\.(js|css)' | sed 's#^assets/##' | sort -u)
   if [ -z "$served" ] || [ -z "$built" ]; then
     echo "note: could not compare served assets with the build (served=$(printf '%s' "$served" | wc -w | tr -d ' ') built=$(printf '%s' "$built" | wc -w | tr -d ' '))" >&2
