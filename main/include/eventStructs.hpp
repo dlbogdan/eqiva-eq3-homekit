@@ -76,7 +76,7 @@ enum HomekitEventType : uint8_t {
     DEBUG_AUTH_FLOW,
     // Said by the lock layer when the hardware's low-battery bit changes. Separate from
     // BTR_PROP_CHANGED because that one carries a percentage, which this lock never
-    // sends: the wire has one bit and nothing else (docs/eqiva/05-command-interface.md).
+    // sends: the wire has one bit and nothing else (docs/eqiva/PROTOCOL_NOTES.md).
     BATTERY_LOW_REPORT
 };
 

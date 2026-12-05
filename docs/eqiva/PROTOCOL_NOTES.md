@@ -86,6 +86,19 @@ Session and crypto:
   best available evidence that the bolt is not locked and is reported as such. The
   same asymmetry is in `components/eqiva/include/eqiva/motion.hpp` as two separate
   functions, so it cannot be collapsed by whoever next reads it.
+- What a `STATUS_INFO` byte 2 does and does not say, measured 2026-12-04 (BENCH 37).
+  A bolt turned **by key**, with the motor never used, is reported: a read gave
+  `lock=UNLOCKED` with `raw=75:01:0A:00` - byte 2 low nibble `2` = Unlocked. So the
+  lock is not blind to mechanical motion, and minutes earlier the same bolt read
+  `UNKNOWN` with a successful read (`close/ok`, `notify=3`), which is what put the
+  word on the wire. Only nibbles 1-4 are named (moving/unlocked/locked/opened);
+  `0` and 5-7 all decode to Unknown, and a healthy reading carries an unnamed bit
+  (`0x08`) in that same byte. The raw bytes are now kept with the verdict they were
+  decoded from - `StatusInfo.raw`, printed as `raw=` on the session line and exposed
+  as `statusRaw` in `/eqiva/status` and the MQTT diagnostics document - because
+  before 2026-12-04 an `Unknown` could not be told apart from a value nobody had
+  named. No `Unknown` reading has ever been captured with its bytes: the field did
+  not exist yet when those two readings were taken.
 - GATT subscription, measured and cross-checked. Our NimBLE central: the notify
   characteristic (value handle 1057, properties 0x1a = read|write|notify) has a
   CCCD at handle 1072, and a Write Request to it is answered
@@ -136,4 +149,4 @@ Session and crypto:
 | Lock behaviour on a rejected credential (wrong user key) | Deciding whether a failed session means re-registration or a transient link problem | Connection outcome and any message before teardown |
 | State changes while disconnected | Whether an advertisement can trigger a status read instead of waiting for the next poll | Idle advertisement capture on both locks, plus button presses |
 | Battery life under periodic polling | Poll interval policy | Idle versus 300 s polling periods with lock firmware version recorded |
-| Lock firmware versions in the field | Discovery caching and message-shape assumptions | `bootloader_version` / `application_version` from `CONNECTION_INFO` per lock |
+| Lock firmware versions in the field | Discovery caching and message-shape assumptions | `bootloader_version` / `application_version` from `CONNECTION_INFO` per lock. **Still outstanding after 37 bench checks**, and it is the cheapest missing evidence here: both locks are in reach, the two facts come off one already-logged frame, and every message-shape assumption in this file is stated for whichever version those two locks run |

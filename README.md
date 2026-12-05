@@ -29,6 +29,31 @@ The project aims to be the easy DIY solution for using Apple's HomeKey feature w
 > to diminish the attack surface.
 
 
+## On this branch (`eqiva`)
+
+This fork adds a BLE client for the **eQ-3 eqiva smart lock**. An ESP32-S3 connects
+the lock to Apple Home and MQTT; an NFC reader is optional. For what has been
+verified on a real door and the outstanding actuation and status fixes, see the
+[reliability plan](docs/eqiva/PLAN.md). For setup and physical checks, use the
+[field guide](docs/eqiva/FIELD.md).
+
+| What | Where |
+| --- | --- |
+| EQIVA protocol core: crypto, framing, messages, session, Key Card parsing | `components/eqiva` |
+| NimBLE central and session runner | `components/eqiva_ble` |
+| Lock controller: job queue, reconcile-before-command, polling, verified state | `main/EqivaController.cpp` |
+| Credentials and settings in NVS (`eqiva_locks`) | `main/EqivaStore.cpp` |
+| Bench HTTP surface: status, pair, action, settings, forget | `/eqiva/*` in `main/WebServerManager.cpp` |
+| Lock page (Key Card scan on the phone, poll interval) | `data/src/routes/eqiva` |
+| Home Assistant bridge: diagnostics document, battery sensor | `main/MqttManager.cpp` |
+| Plan, bench results, protocol facts, at-the-door procedure | `docs/eqiva/` |
+
+Supported targets are **ESP32-S3 only** at the moment: an 8 MB board
+(`sdkconfig.defaults.tinys3`, the bench config) or a 16 MB one
+(`sdkconfig.defaults.esp32s3`). The classic 4 MB ESP32 does not fit with
+Bluetooth enabled - the app overflows upstream's dual-OTA slot by about 38 KB - see
+`docs/eqiva/PLAN.md`.
+
 ## Getting Started
 
 > [!TIP]
@@ -36,11 +61,17 @@ The project aims to be the easy DIY solution for using Apple's HomeKey feature w
 
 ### Prerequisites
 
-- **ESP32 Development Board**
-- **NFC reader** - one of:
+- **ESP32 Development Board** — for the eQ-3 lock work, an **ESP32-S3** (8 MB or 16
+  MB flash, PSRAM recommended). The classic 4 MB ESP32 does not currently fit with
+  Bluetooth enabled; see `docs/eqiva/PLAN.md`
+- **NFC reader** — one of, if you want the HomeKey tap path:
   - **PN532** (SPI)
   - **PN7161** (SPI) - available in the dev release
   - **ST25R3916** (I2C) - available in the dev release
+
+  An eQ-3 lock build needs **no reader at all**: the reader type `none` (3) claims
+  no pins and starts no polling task, which is how every measurement in
+  `docs/eqiva/BENCH.md` was taken
 - **USB Cable** (for flashing and power)
 - **Computer** (Windows, Mac, or Linux)
 - **Basic Electronics Knowledge** (not a problem if you're new to this, ask away!)
@@ -261,16 +292,22 @@ HomeKey-ESP32/
 │   ├── WebServerManager.cpp # Web interface
 │   ├── WebSocketLogSinker.cpp # WebSocket logging sinker
 │   ├── HardwareManager.cpp # Hardware manager
+│   ├── EqivaController.cpp # eQ-3 lock controller: queue, polling, verified state
+│   ├── EqivaStore.cpp      # Lock credentials and settings in NVS
 │   └── HKServices.cpp # HomeKit services
 ├── data/                   # Web interface files
-│   ├── src/               # Vue.js application
+│   ├── src/               # Svelte 5 + Tailwind application
 │   └── index.html         # Web UI entry point
-├── components/            # External dependencies
-│   ├── HK-HomeKit-Lib/   # HomeKey implementation
-│   ├── HomeSpan/         # HomeKit framework
-│   └── PN532/            # NFC driver
+├── components/            # External dependencies and the EQIVA core
+│   ├── eqiva/             # EQIVA protocol core: crypto, framing, session (host-testable)
+│   ├── eqiva_ble/         # NimBLE central and session runner
+│   ├── HomeSpan/          # HomeKit framework
+│   ├── DigitalDoorKey/    # HomeKey implementation
+│   ├── pn532_cxx/ pn532_hal/ pn7160/  # NFC backends
+│   └── loggable/ loggable_espidf/ msgpack-c/ dns_server/
 └── docs/                 # Documentation
-    └── content/          # Hugo documentation
+    ├── content/          # Hugo documentation (upstream HomeKey product)
+    └── eqiva/            # this branch: plan, bench results, protocol facts, field procedure
 ```
 
 ### Core Components
@@ -282,6 +319,10 @@ HomeKey-ESP32/
 | **HomeKit Bridge** | [`HomeKitLock.cpp`](main/HomeKitLock.cpp) | Manages Apple HomeKit integration and pairing |
 | **Lock Manager** | [`LockManager.cpp`](main/LockManager.cpp) | Controls lock state transitions and GPIO actions |
 | **MQTT Client** | [`MqttManager.cpp`](main/MqttManager.cpp) | Enables smart home integration via MQTT |
+| **EQIVA protocol core** | [`components/eqiva`](components/eqiva) | Crypto, framing, messages, session and Key Card parsing for the eQ-3 lock; verified on the host against the keyble reference (`test/host`) |
+| **EQIVA BLE runner** | [`components/eqiva_ble`](components/eqiva_ble) | NimBLE central: scan, connect, discover, subscribe, fragment/ack pacing, per-stage timings |
+| **Lock controller** | [`EqivaController.cpp`](main/EqivaController.cpp) | Job queue with expiry, reconcile-before-command, polling, verified-state cache |
+| **Lock credential store** | [`EqivaStore.cpp`](main/EqivaStore.cpp) | Registration and credentials in their own NVS namespace, staged before pairing |
 | **Web Server** | [`WebServerManager.cpp`](main/WebServerManager.cpp) | Provides configuration UI and OTA updates |
 | **Config Manager** | [`ConfigManager.cpp`](main/ConfigManager.cpp) | Handles persistent configuration storage |
 
@@ -291,13 +332,25 @@ HomeKey-ESP32/
 # Install dependencies
 git submodule update --init --recursive
 
-# Install esp-idf v5.4 or newer -- CI builds against v5.5.4.
-# Earlier versions do not compile: the pn7160 and pn532_hal components use
-# esp_log_buffer.h and spi_bus_dma_memory_alloc, both introduced in v5.4.
+# Install ESP-IDF v5.5.5. main/idf_component.yml requires idf >= 5.5.5 and CI
+# builds against v5.5.5. v5.5.4 is not enough: it fails managed-dependency solving
+# for this base. (Older notes here said "v5.4 or newer - CI builds against v5.5.4",
+# which no longer describes this tree.)
 # See https://docs.espressif.com/projects/esp-idf/en/latest/esp32/get-started/index.html#get-started
 
-# Build firmware
-idf.py build
+# Build firmware for the branch's supported targets (ESP32-S3 only at the moment)
+idf.py set-target esp32s3 && idf.py build
+# The bench board (Unexpected Maker TinyS3, 8 MB flash) uses its own config:
+idf.py -B build-tinys3 -D SDKCONFIG=sdkconfig.tinys3 build
+
+# The classic ESP32 target does not currently fit: with Bluetooth enabled the app
+# overflows upstream's dual-OTA app slot by ~38 KB. See docs/eqiva/PLAN.md.
+
+# Protocol layer, no hardware needed (246 checks as of 2026-12-05)
+cmake -S test/host -B build-host && cmake --build build-host && ./build-host/eqiva_host_tests
+
+# Front-end flow logic, no hardware and no browser (72 checks as of 2026-12-05)
+./scripts/check-web-eq3.sh
 
 # Flash to device
 idf.py -p /dev/ttyUSB0 flash

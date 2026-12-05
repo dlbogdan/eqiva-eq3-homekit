@@ -1,6 +1,6 @@
 # Build record
 
-Every firmware image this project ships must be traceable to one entry here.
+Dated build and bring-up notes. For current work and acceptance criteria see [PLAN.md](PLAN.md).
 
 ## Current base
 
@@ -76,6 +76,11 @@ cmake -S test/host -B build-host && cmake --build build-host
 | 2026-12-01 | current EQIVA app including BLE memory reservation and Wi-Fi diagnostics, `esp32` | App build passed; `0x1df7c0` of `0x1e0000` bytes, 2,112 B free. Not hardware-tested. |
 | 2026-12-01 | first flash, ProS3, `CONFIG_SPIRAM_MODE_OCT=y` | Boot aborts at PSRAM init: `octal_psram: PSRAM chip is not connected, or wrong PSRAM line mode` then `cpu_start: Failed to init external RAM!`, in a reboot loop. The ProS3's 8 MB PSRAM is quad, so the image was rebuilt with `CONFIG_SPIRAM_MODE_QUAD=y` |
 | 2026-12-03 | Wi-Fi onboarding page logic, `test/web/handoff_flow_test.mjs` | 38 checks, 0 failures; fails when the continue link moves back to `/` and when `?continue=1` stops starting the hand-over |
+| 2026-12-05 | host suites re-run from a clean build directory | `test/host`: 246 checks, 0 failures. `scripts/check-web-eq3.sh`: 72 checks, 0 failures (38 hand-off + 34 poll-interval). Neither is run by any workflow |
+| 2026-12-05 | fresh `esp32s3` app build of the current tree (IDF v5.5.5, `sdkconfig.defaults` plus the auto-included `sdkconfig.defaults.esp32s3`, `with_ota_16mb.csv`) | Builds: app `0x1e3740` (1,980,224 B), 2,214,080 B free in a 4 MB slot (53 %) |
+| 2026-12-05 | fresh `esp32` app build (`sdkconfig.defaults` + `sdkconfig.defaults.esp32`, `with_ota.csv`) | Does not fit: 2,003,904 B against a 1,966,080 B slot, 37,824 B over (`overflow 0x93c0`). |
+| 2026-12-05 | `build-tinys3` app rebuilt after the documentation pass (the only source changes were three comment lines) | Builds: app 1,980,896 B in a 3,145,728 B slot (37 % free), unchanged from 2026-12-04 |
+| 2026-12-05 | web packaging | Production gzip assets total 164,838 B. Packing the workflows' 131,072 B LittleFS image fails with `LFS_ERR_NOSPC` before the firmware matrix. TinyS3's 1,835,008 B image is padded; the OTA size guard detects an oversized artifact, not remaining filesystem space. |
 
 ## ProS3 bring-up — 2026-12-01
 
@@ -1563,10 +1568,7 @@ update recorded in this file is a cable flash, and the first OTA is still ahead.
 **Already implemented, and now measured against a live board.** The bench target's
 partition table (`with_ota_8mb.csv`, chosen per target by `sdkconfig.tinys3:597`) has
 two 3 MB app slots with an `otadata` record; the app is 1,975,968 bytes, so 37 % of a
-slot is spare. The web image is different: `spiffs.bin` is 1,835,008 bytes and the
-`spiffs` partition in the same table is 1,835,008 bytes, **exactly full** - any growth
-in `data/dist` overflows it, which is why `ota-eq3.sh` reads the partition size out of
-the build's resolved table and refuses locally before sending 1.8 MB over the network. `POST /ota/firmware` and `POST /ota/littlefs` are one handler
+slot is spare. The web image is padded to 1,835,008 bytes; see the Dec 5 packaging result above. `POST /ota/firmware` and `POST /ota/littlefs` are one handler
 (`WebServerManager.cpp:543`, `:2563`): async, 4 KB chunks, `esp_ota_begin`/`write`/
 `end` then `esp_ota_set_boot_partition`, reboot unless `?skipReboot=true`, progress
 broadcast over the WebSocket. Asking the board over `/ws` (new helper

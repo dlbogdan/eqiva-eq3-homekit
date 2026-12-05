@@ -542,9 +542,9 @@ void EqivaController::applyResult(const Job &job, const eqiva::ble::Result &resu
  * @brief Tell HomeKit what the hardware said about its batteries.
  *
  * The eqiva wire carries one low-battery bit and no percentage
- * (`docs/eqiva/05-command-interface.md`: "Battery percentage: no, only Low Battery
- * bit"). So this feeds `StatusLowBattery` and stops there: inventing a `BatteryLevel`
- * number would put a figure in front of Home app that nobody measured.
+ * (`docs/eqiva/PROTOCOL_NOTES.md`, "Wire facts used by the implementation"). So this
+ * feeds `StatusLowBattery` and stops there: inventing a `BatteryLevel` number would
+ * put a figure in front of Home app that nobody measured.
  *
  * HomeKit is the only consumer that gets told, because it is the one surface with a
  * characteristic for this. Home Assistant hears the same flag on MQTT, from the lock

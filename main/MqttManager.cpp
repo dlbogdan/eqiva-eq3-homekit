@@ -506,8 +506,9 @@ std::string MqttManager::topicBase() const {
  * @brief Publish the lock's own low-battery bit.
  *
  * This is the whole of what the hardware reports about its power: the eqiva wire has a
- * low-battery flag and no percentage (`docs/eqiva/05-command-interface.md`). HomeKit
- * gets the same flag as `StatusLowBattery`, from the lock layer directly.
+ * low-battery flag and no percentage (`docs/eqiva/PROTOCOL_NOTES.md`, "Wire facts used
+ * by the implementation"). HomeKit gets the same flag as `StatusLowBattery`, from the
+ * lock layer directly.
  */
 void MqttManager::publishBatteryState(bool low) {
     publish(topicBase() + "/eqiva/battery", low ? "LOW" : "OK", 0, true);
