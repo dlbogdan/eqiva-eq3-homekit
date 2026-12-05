@@ -27,7 +27,20 @@
 
 **Evidence:** `testBoltFollowUpPolicy` pins the re-decide/read/stop table to those rules (host suite **291 checks / 0 failures**, 21 of them this policy); putting the old always-read behaviour back fails 3 of them. The `Opened` case was already pinned in check 32. `/eqiva/status` and the MQTT diagnostics now carry `counters.commandsSent`, `counters.writesSkipped`, `lastJob.writeSkipped` and `followUpDecides`; `request-eq3.sh decide` asks the board for the position it just read and fails unless `commandsSent` is flat while `writesSkipped` moves, and `act-eq3.sh` prints which of the two happened on every request. TinyS3 `app` builds against all of it. **Not measured:** any of it at the bolt - whether a re-decide actually commands a bolt that has come to rest, how long after the `Moving` read that happens, and what Apple Home and Home Assistant show while the request is still open.
 
-**Measured at the door, 2026-12-05 (BENCH 40), against both rules of this item.** After a battery change the lock answered every read with position `Unknown` (`75:01:00:00`) for over 20 minutes and reported `STATUS_CHANGED` twice in all. `motion::alreadyAtTarget(cmd, Unknown)` is false, so a session that cannot see the bolt writes a `COMMAND` anyway: 8 of them were logged (`COMMAND LOCK sent from UNKNOWN` x4, `COMMAND UNLOCK sent from UNKNOWN` x4), in both directions, one person's presses apart - the opposite-command case the pass criteria forbid. And `reported == Unknown → KeepWaiting` hands the decision to the deadline, so each such session held the single worker for `actionMs` 60 s (331-339 STATUS_REQUEST round trips, `pollSliceMs` being only a silence timeout). **Open, not changed:** treat a streak of `Unknown` as its own outcome that ends the session early, space the polls, and refuse to write an opposite `COMMAND` while one for the same bolt is already in flight. Whether a manual key turn re-homes the lock after a cell swap is untested and gates the whole re-measurement: after the *first* swap one blind command did move it to `Locked` (`action=12499 ms notify=100`), after the *second* nothing has moved it.
+**Measured at the door, 2026-12-05 (BENCH 40), against both rules of this item.** After a battery change the lock answered every read with position `Unknown` (`75:01:00:00`) for over 20 minutes and reported `STATUS_CHANGED` twice in all. `motion::alreadyAtTarget(cmd, Unknown)` is false, so a session that cannot see the bolt writes a `COMMAND` anyway: 8 of them were logged (`COMMAND LOCK sent from UNKNOWN` x4, `COMMAND UNLOCK sent from UNKNOWN` x4), in both directions, one person's presses apart - the opposite-command case the pass criteria forbid. And `reported == Unknown → KeepWaiting` hands the decision to the deadline, so each such session held the single worker for `actionMs` 60 s (331-339 STATUS_REQUEST round trips, `pollSliceMs` being only a silence timeout). **Resolved the same morning, from the owner's observation at the door:** the lock
+names no position after a battery change until the bolt has travelled **both**
+directions, and once it has, both directions verify - `locked` (`close/ok lock=3`)
+and `unlocked` (`75:01:0A:00`, `motion=1`) both ended `verdict=verified`, with no key
+turn needed. Before that point the log shape was consistent: each `LOCK` reported
+`Moving` for about 2 s and never a terminal position, each `UNLOCK` reported no
+motion at all (per-session `positions this session: unknown=… moving=…` counts).
+So `Unknown` after a cell swap is calibration pending, and [FIELD.md](FIELD.md) now
+says to run one `l` then one `u` and expect the first outcome to end unresolved.
+**Open, not changed:** what the pending window costs - treat a streak of `Unknown` as
+its own outcome that ends the session early, space the polls, and refuse to write an
+opposite `COMMAND` while one for the same bolt is in flight. One press currently
+holds the worker for the full 60 s and may be followed by up to six re-decides: the
+alternating run above produced six 60 s command sessions inside nine minutes.
 
 ### 3H · Recover the credential the lock actually assigned
 

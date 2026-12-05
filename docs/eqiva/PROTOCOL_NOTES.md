@@ -67,6 +67,18 @@ Session and crypto:
   The authoritative observation is `STATUS_INFO` (status values 0 unknown,
   1 moving, 2 unlocked, 3 locked, 4 opened; bit flags for battery-low and
   pairing-allowed).
+- What the lock knows about its bolt after it loses power, measured 2026-12-05
+  (BENCH 40) with the owner at the door: while the cells have been out the lock
+  answers `unknown` (`statusRaw 75:01:00:00`) and **no number of status reads changes
+  that**. It names an end position only once the bolt has travelled **both**
+  directions - one lock and one unlock - and after that both `locked` and `unlocked`
+  are reported and commands verify. Before that, `MOVING` (`75:01:01:…`) can appear
+  for about 2 s and be followed by `unknown` again: that is the lock losing its
+  reference, not the motion reaching an end. Measured over six command sessions:
+  `unknown=316-333`, `moving=0-10`, not one terminal position, and the asymmetry
+  that `LOCK` produced `MOVING` while `UNLOCK` produced none is still unexplained.
+  This is the lock's own behaviour, not a wire problem - what the board got wrong was
+  to answer `unknown` with another `COMMAND` every time.
 - What a command is followed by, measured 2026-12-02 and inferred from one archived
   run on 2026-12-03. The bolt may not begin moving for 5-15 s after `COMMAND`; the
   lock volunteers nothing while the motor runs, so a quiet window is normal and only

@@ -292,6 +292,39 @@ re-established. Mechanism **not established**; the correlation is that the serve
 4 sockets with `lru_purge_enable` while WebSocket clients are attached and broadcasting
 every second. Testable in one move: close the board's web page and push again.
 
+**Check 40, same morning, and the lock half of it is now explained.** The lock's
+refusal to name a position has a rule: after the cells go back in it names nothing
+until the bolt has travelled **both** directions — owner's observation at the door,
+and the new per-session position counts say the same thing. Six command sessions of
+a deliberate alternating run: every `LOCK` reported `Moving` for about 2 s
+(`unknown=316–329, moving=7–10`) and never a terminal position; every `UNLOCK`
+reported no motion at all (`unknown=331–333, moving=0`). Once one travel in each
+direction had happened, named positions appeared and requests ended
+`verdict=verified` — `locked` (`close/ok lock=3`) and `unlocked`
+(`raw=75:01:0A:00`, `total=10623 ms`, `motion=1`) — the first verified verdicts in
+either direction on this board since the battery change, 4 commands, 0 skipped
+writes. **Unexplained and worth a look:** why `LOCK` started motions and `UNLOCK`
+did not, before calibration.
+
+**The resets are crashes.** From the running board itself: `resetReason=panic`,
+`resetUnexpected=true` — not the supply, not a watchdog. The internal-RAM path was
+measured as an A/B on a single boot, with my `/ws` log client as the only variable:
+26,204 B floor at boot with no client → 16,072 B after the first command session
+(the NimBLE pools, allocated on first use) → **6,784 B** with one client attached.
+A later boot bottomed at 1,612 B, and a DEBUG boot at 468 B. At that depth NimBLE
+itself refused: `ble_gap_disc_ext_validate rc=15`, `scan could not start`, then
+`00:1a:22:18:44:e2 not seen within 10000 ms over 0 scan passes`. Panic under failed
+allocation is the standing hypothesis and **not proven**: the backtrace still goes
+only to the console, and there is no cable on this board, which is exactly what has
+to be fixed next. One thing learned the hard way while measuring it: logging every
+STATUS_INFO answer put ~330 frames per session on the same socket that was already
+costing the radio its heap, so the per-read line is gone — a session now logs one
+`positions this session: unknown=… moving=…` summary plus a line each time the
+position changes. Still open from this check: the session policy (a bounded
+`Unknown` streak; one press can currently stack up to six follow-up re-decides, and
+the run above produced six 60 s command sessions inside nine minutes), the
+internal-RAM path, and a crash report that survives without a cable.
+
 Rollback's confirm decision was taken automatically as expected: the new image booted
 and was marked valid without being asked, because `verifyOta()` is arduino-esp32's weak
 `return true`. So the fallback covers a corrupt image only — still untested against a

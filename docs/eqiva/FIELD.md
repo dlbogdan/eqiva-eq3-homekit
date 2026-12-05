@@ -24,6 +24,29 @@ Leave `autoActuation:false` for these checks. Boot and the internal re-lock time
 
 **If pairing times out or is pending:** read status; do not repeat registration or choose **Reset Lock** as a retry. The lock may already have allocated the slot. Current firmware can retain a pending key without its assigned ID. If the read fails, preserve the record and note the ID, stage and error. Reset Lock removes the board's credentials, not the user on the lock.
 
+## After a battery change, expect the first commands to look like failures
+
+The lock reports `unknown` (`statusRaw 75:01:00:00`) for as long as it has not moved
+since the cells went back in. That is the lock's own behaviour, not a defect here -
+and measured on 2026-12-05 it does not clear on its own, however many reads are
+taken. **It clears once the bolt has travelled both directions**, lock *and* unlock.
+Owner's observation at the door, and the capture agrees: after a cell change the
+`LOCK` commands each reported `Moving` for about 2 s (7-10 consecutive reads) and
+then went back to `Unknown` with no terminal position, the `UNLOCK` commands
+reported no motion at all, and the position stayed `Unknown` for over 20 minutes.
+Once one travel in each direction had happened, named positions appeared
+(`75:01:0A:00` = unlocked, then locked) and requests ended `verdict=verified`.
+
+So after a cell swap: run **one** `./scripts/act-eq3.sh l`, let it finish, then
+**one** `u`, and expect the first of them to end `command/timeout` or
+`command/actuation-failed` with `lockStatus` still `unknown`. That is the lock
+learning its ends, not a broken path. Do not press again meanwhile: a session that
+cannot name the bolt holds the single worker for the full 60 s watch, a new press
+supersedes the request in front of it, and up to six follow-up re-decides can stack
+behind it - which is what made the door look dead on 2026-12-05 (BENCH 40). Watch
+the bolt, not the app: while the request is open HomeKit shows the *intent*
+(`locking…`) because the current position is `unknown` and the target is `locked`.
+
 ## Check both directions
 
 Start with the bolt extended. Run each command separately and watch the bolt before continuing:
