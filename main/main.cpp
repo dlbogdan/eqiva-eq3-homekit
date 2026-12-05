@@ -496,7 +496,8 @@ void setup() {
   eqivaController->begin();
   hardwareManager = std::make_unique<HardwareManager>(configManager.getConfig<espConfig::actions_config_t>());
   lockManager = std::make_unique<LockManager>(configManager.getConfig<espConfig::misc_config_t>(), configManager.getConfig<espConfig::actions_config_t>());
-  mqttManager = std::make_unique<MqttManager>(configManager);
+  lockManager->setEqivaController(eqivaController.get());
+  mqttManager = std::make_unique<MqttManager>(configManager, *lockManager);
   // The MQTT bridge answers a reconnecting broker with the position the lock layer
   // verified, which is the only position this board has evidence for.
   mqttManager->setEqivaController(eqivaController.get());

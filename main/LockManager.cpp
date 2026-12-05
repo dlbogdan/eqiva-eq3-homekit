@@ -2,6 +2,7 @@
 #include "esp_timer.h"
 #include "config.hpp"
 #include "LockManager.hpp"
+#include "EqivaController.hpp"
 #include "HardwareManager.hpp"
 #include "eventStructs.hpp"
 
@@ -49,7 +50,7 @@ LockManager::LockManager(const espConfig::misc_config_t& miscConfig, const espCo
       EventLockState s = alpaca::deserialize<EventLockState>(payload, ec);
       if(ec) { ESP_LOGE(TAG, "Failed to deserialize sync state event: %s", ec.message().c_str()); return; }
       ESP_LOGD(TAG, "Received bolt position: c:%d t:%d", s.currentState, s.targetState);
-      syncPosition(s.currentState, s.targetState);
+       syncPosition(s.currentState, effectiveTarget(s.targetState));
     });
   m_update_state_event = AppEventLoop::subscribe(LOCK_EVENT, LOCK_UPDATE_STATE, [&](const uint8_t* data, size_t size){
       if(size == 0 || data == nullptr) return;
@@ -59,7 +60,7 @@ LockManager::LockManager(const espConfig::misc_config_t& miscConfig, const espCo
       if(ec) { ESP_LOGE(TAG, "Failed to deserialize update state event: %s", ec.message().c_str()); return; }
       ESP_LOGD(TAG, "Received update state event: %d -> %d", s.currentState, s.targetState);
       m_currentState = s.currentState;
-      s.targetState = m_targetState;
+       s.targetState = effectiveTarget(m_targetState);
       s.source = LockManager::INTERNAL;
       std::array<uint8_t, sizeof(EventLockState)> d{};
       size_t d_len = alpaca::serialize(s, d);
@@ -98,12 +99,12 @@ void LockManager::begin() {
         if (!ec) {
           if (s.status) {
             if (m_miscConfig.lockAlwaysUnlock) {
-              setTargetState(lockStates::UNLOCKED, Source::NFC);
+              requestTargetState(lockStates::UNLOCKED, Source::NFC);
             } else if (m_miscConfig.lockAlwaysLock) {
-              setTargetState(lockStates::LOCKED, Source::NFC);
+              requestTargetState(lockStates::LOCKED, Source::NFC);
             } else {
               int newState = (m_currentState == lockStates::LOCKED) ? lockStates::UNLOCKED : lockStates::LOCKED;
-              setTargetState(newState, Source::NFC);
+              requestTargetState(newState, Source::NFC);
             }
           }
         } else {
@@ -115,7 +116,7 @@ void LockManager::begin() {
   EventLockState s{
     .currentState = static_cast<uint8_t>(m_currentState),
     .targetState = static_cast<uint8_t>(m_targetState),
-    .source = LockManager::INTERNAL
+    .source = LockManager::BOOT
   };
   std::array<uint8_t, sizeof(EventLockState)> d{};
   size_t d_len = alpaca::serialize(s, d);
@@ -194,6 +195,35 @@ int LockManager::getTargetState() const {
     return m_targetState;
 }
 
+// A position event may still be in the event queue when a newer target is admitted.
+int LockManager::effectiveTarget(int reported) const {
+    const int pending = m_eqiva ? m_eqiva->requestedTarget() : -1;
+    return pending >= 0 ? pending : reported;
+}
+
+bool LockManager::requestTargetState(uint8_t state, Source source) {
+    // Who asked decides whether the bolt is asked to move. A HomeKit button, an MQTT
+    // command and a HomeKey tap are all an explicit request from a named actor, so for
+    // a lock whose bolt is measured each of them is admitted at the BLE layer; the bench
+    // page is already there, calling the controller itself. Whether a GPIO follows the
+    // lock state is a separate question, answered by `hkGpioControlledState` where the
+    // action is published - it is not a test of whether a HomeKey tap may reach the
+    // bolt, and gating the motor on a GPIO switch is the failure 2U names.
+    const bool explicit_request = source == HOMEKIT || source == MQTT || source == NFC;
+    if (explicit_request && m_eqiva && m_eqiva->registered()) {
+        if (m_eqiva->enqueueReconcile(state, source)) return true;
+        ESP_LOGW(TAG, "EQIVA refused target %u from source %d", state, static_cast<int>(source));
+        return false;
+    }
+
+    // GPIO-only locks, and anything that is not an explicit request: unchanged, the
+    // request travels as an event and `setTargetState` acts on it with its own rules.
+    EventLockState event{.targetState = state, .source = static_cast<uint8_t>(source)};
+    std::array<uint8_t, sizeof(EventLockState)> payload{};
+    const size_t size = alpaca::serialize(event, payload);
+    return AppEventLoop::publish(LOCK_EVENT, LOCK_TARGET_STATE_CHANGED, payload.data(), size) == ESP_OK;
+}
+
 /**
  * @brief Change the lock's target state, propagate the change, and trigger any momentary unlock timer.
  *
@@ -207,9 +237,28 @@ int LockManager::getTargetState() const {
  */
 
 void LockManager::setTargetState(uint8_t state, Source source) {
-    if (state == m_targetState && m_currentState == m_targetState) {
+    if (source == HTTP) {
+        // The bench API controls only the EQIVA bolt, never the GPIO or re-lock timer.
+        syncPosition(m_currentState, effectiveTarget(state));
+        return;
+    }
+    // "The cache already says that" is a fact about this board's memory, not about the
+    // bolt, and for a lock that can be read the only thing that may suppress a write is
+    // a fresh authenticated read inside the BLE session (`motion::alreadyAtTarget`,
+    // decided in the worker). So an explicit request is recorded whatever the cached
+    // states say: the key can have been turned since the last read, and the request
+    // still has to be carried out. For a GPIO-only lock, where nothing measures the
+    // bolt, this shortcut is the whole behaviour and stays exactly as it was.
+    const bool measured = m_eqiva && m_eqiva->registered();
+    const bool explicit_request = source == HOMEKIT || source == MQTT || source == NFC;
+    const bool agrees_with_cache = state == m_targetState && m_currentState == m_targetState;
+    if (agrees_with_cache && !(measured && explicit_request)) {
         ESP_LOGD(TAG, "Requested state is already the current state. No action taken.");
         return;
+    }
+    if (agrees_with_cache) {
+        ESP_LOGI(TAG, "Cache already says %d and an explicit request asks for it anyway: recorded, because only a "
+                      "fresh read inside the BLE session may skip the write", state);
     }
 
     ESP_LOGI(TAG, "Setting target state to %d (c:%d,t:%d), from source %d", state, m_currentState, m_targetState, static_cast<int>(source));
@@ -307,12 +356,9 @@ void LockManager::overrideState(uint8_t c_state, uint8_t t_state, Source source)
     EventLockState s{
       .currentState = static_cast<uint8_t>(m_currentState),
       .targetState = static_cast<uint8_t>(m_targetState),
-      // overrideState is a report of state, not a request to move the bolt, so it
-      // stays INTERNAL whatever the reporter claimed to be. This matters: the
-      // HomeKit service constructor publishes an override at startup, and that
-      // one carries targetState=LOCKED, which is exactly the boot message that
-      // must never reach the motor.
-      .source = LockManager::INTERNAL
+      // The HomeKit override is its service constructor restoring characteristics.
+      // A restored target must never replay an unlock admitted before reset.
+      .source = source == HOMEKIT ? LockManager::BOOT : LockManager::INTERNAL
     };
     std::array<uint8_t, sizeof(EventLockState)> d{};
     size_t d_len = alpaca::serialize(s, d);

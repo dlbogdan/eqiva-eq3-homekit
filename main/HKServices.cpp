@@ -121,22 +121,11 @@ HomeKitLock::LockMechanismService::LockMechanismService(HomeKitLock& bridge, Loc
 /**
  * @brief Notifies the system when the HomeKit lock target state changes.
  *
- * If the LockTargetState characteristic was updated, serializes an EventLockState
- * containing the current state, the new target state, and source HOMEKIT, then
- * publishes it on the LOCK_T_STATE_CHANGED event topic.
- *
- * @return boolean `true` on completion.
+ * A measured lock must accept the request before HomeSpan commits the write.
  */
 boolean HomeKitLock::LockMechanismService::update() {
     if (m_lockTargetState->updated()) {
-      EventLockState s{
-        .currentState = static_cast<uint8_t>(m_lockCurrentState->getNewVal()),
-        .targetState = static_cast<uint8_t>(m_lockTargetState->getNewVal()),
-        .source = LockManager::HOMEKIT
-      };
-      std::vector<uint8_t> d;
-      alpaca::serialize(s, d);
-      AppEventLoop::publish(LOCK_EVENT, LOCK_TARGET_STATE_CHANGED, d.data(), d.size());
+      return m_lockManager.requestTargetState(m_lockTargetState->getNewVal(), LockManager::HOMEKIT);
     }
     return true;
 }

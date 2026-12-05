@@ -26,12 +26,12 @@ const char* MqttManager::TAG = "MqttManager";
  *
  * @param configManager Source of runtime configuration values used to initialize the MQTT manager.
  */
-MqttManager::MqttManager(const ConfigManager& configManager)
+MqttManager::MqttManager(const ConfigManager& configManager, LockManager& lockManager)
     : m_mqttConfig(configManager.getConfig<espConfig::mqttConfig_t>()),
       m_mqttSslConfig(configManager.getMqttSslConfig()),
       m_client(nullptr),
       device_name(configManager.getConfig<espConfig::misc_config_t>().deviceName),
-      m_sslConfigured(false)
+      m_sslConfigured(false), m_lockManager(lockManager)
 {
 }
 
@@ -87,7 +87,7 @@ bool MqttManager::begin(std::string deviceID) {
       EventLockState s = alpaca::deserialize<EventLockState>(payload, ec);
       if(ec) { ESP_LOGE(TAG, "Failed to deserialize lock state event: %s", ec.message().c_str()); return; }
       ESP_LOGD(TAG, "Received lock state event: %d -> %d", s.currentState, s.targetState);
-      if(!ec) publishLockState(s.currentState, s.targetState);
+      if(!ec) publishLockState(s.currentState, m_lockManager.effectiveTarget(s.targetState));
     });
     // A poll that confirms the position says nothing on the bus: LockManager drops an
     // agreeing read (syncPosition returns early), so with only the subscription above
@@ -102,7 +102,7 @@ bool MqttManager::begin(std::string deviceID) {
       std::error_code ec;
       EventLockState s = alpaca::deserialize<EventLockState>(payload, ec);
       if(ec) { ESP_LOGE(TAG, "Failed to deserialize bolt position: %s", ec.message().c_str()); return; }
-      publishLockState(s.currentState, s.targetState);
+      publishLockState(s.currentState, m_lockManager.effectiveTarget(s.targetState));
     });
     m_alt_action = AppEventLoop::subscribe(HW_EVENT, HW_ALT_ACTION, [&](const uint8_t* data, size_t size){
       (void)data; (void)size;
@@ -276,7 +276,7 @@ void MqttManager::onMqttEvent(esp_event_base_t base, int32_t event_id, void* eve
             std::string topic(event->topic, event->topic_len);
             std::string data(event->data, event->data_len);
             ESP_LOGD(TAG, "MQTT_EVENT_DATA: Received %d bytes on topic '%s'", event->data_len, topic.c_str());
-            onData(topic, data);
+            onData(topic, data, event->retain);
             break;
         }
         case MQTT_EVENT_BEFORE_CONNECT:
@@ -455,6 +455,10 @@ void MqttManager::publishEqivaDiagnostics() {
     body.addNumber("verifiedState", snap.verifiedState);
     body.addBool("inMotion", snap.inMotion);
     body.addNumber("requestedTarget", snap.requestedTarget);
+    body.addNumber("requestSeq", snap.requestSeq);
+    body.addNumber("bootId", m_eqivaController->bootId());
+    body.addNumber("lastFinishedRequest", snap.lastFinishedRequest);
+    body.addString("lastRequestVerdict", snap.lastRequestVerdict);
     if (snap.verifiedAgeMs != UINT32_MAX) {
         body.addNumber("verifiedAgeMs", snap.verifiedAgeMs);
     }
@@ -470,6 +474,14 @@ void MqttManager::publishEqivaDiagnostics() {
     body.addNumber("jobsRun", snap.jobsRun);
     body.addNumber("jobsFailed", snap.jobsFailed);
     body.addNumber("jobsDropped", snap.jobsDropped);
+    // What the last session did to the bolt. `lastRequestVerdict` says whether a
+    // request ended where it was asked for; these say whether the bolt was ever
+    // commanded to get there - a `verified` with `lastWriteSkipped` is a lock that was
+    // already in place, a `verified` with `lastCommandSent` is a motion.
+    body.addBool("lastCommandSent", snap.lastCommandSent);
+    body.addBool("lastWriteSkipped", snap.lastWriteSkipped);
+    body.addNumber("commandsSent", snap.commandsSent);
+    body.addNumber("writesSkipped", snap.writesSkipped);
     body.addNumber("internalHeapFree", snap.heapInternalFree);
     body.addNumber("internalHeapLowWater", snap.heapInternalLowWater);
 
@@ -523,7 +535,7 @@ void MqttManager::publishBatteryState(bool low) {
  * @param topic MQTT topic of the received message (used to determine the command).
  * @param data Payload of the received message as a string (interpreted per-topic).
  */
-void MqttManager::onData(const std::string& topic, const std::string& data) {
+void MqttManager::onData(const std::string& topic, const std::string& data, bool retained) {
     ESP_LOGI(TAG, "Received message on topic '%s': %s", topic.c_str(), data.c_str());
 
     // A position nobody read from the bolt must not become what HomeKit and Home
@@ -554,6 +566,14 @@ void MqttManager::onData(const std::string& topic, const std::string& data) {
     .source = LockManager::MQTT
     };
     std::array<uint8_t, sizeof(EventLockState)> d{};
+    auto requestTarget = [&](uint8_t target) {
+      // On (re)subscription a retained command predates this connection.
+      if (position_is_measured && retained) {
+        publish(topicBase() + "/eqiva/request", "refused-retained", 0, false);
+      } else if (!m_lockManager.requestTargetState(target, LockManager::MQTT)) {
+        publish(topicBase() + "/eqiva/request", "refused", 0, false);
+      }
+    };
     if (topic == m_mqttConfig.lockStateCmd) {
       uint8_t v; if (!to_u8(data, v)) { ESP_LOGW(TAG, "Invalid lockStateCmd payload: %s", data.c_str()); return; }
       s.currentState = v;
@@ -562,10 +582,7 @@ void MqttManager::onData(const std::string& topic, const std::string& data) {
       AppEventLoop::publish(LOCK_EVENT, LOCK_OVERRIDE_STATE, d.data(), d_len);
     } else if (topic == m_mqttConfig.lockTStateCmd) {
       uint8_t v; if (!to_u8(data, v)) { ESP_LOGW(TAG, "Invalid lockTStateCmd payload: %s", data.c_str()); return; }
-      s.currentState = LockManager::UNKNOWN;
-      s.targetState = v;
-      size_t d_len = alpaca::serialize(s, d);
-      AppEventLoop::publish(LOCK_EVENT, LOCK_TARGET_STATE_CHANGED, d.data(), d_len);
+      requestTarget(v);
     } else if (topic == m_mqttConfig.lockCStateCmd) {
       uint8_t v; if (!to_u8(data, v)) { ESP_LOGW(TAG, "Invalid lockCStateCmd payload: %s", data.c_str()); return; }
       s.currentState = v;
@@ -578,15 +595,9 @@ void MqttManager::onData(const std::string& topic, const std::string& data) {
       const auto& states = m_mqttConfig.customLockStates;
       auto stateOf = [&](size_t i) { return states[i]; };
       if (stateOf(1) == v) {        // C_UNLOCKING
-        s.currentState = LockManager::MAX;
-        s.targetState = LockManager::UNLOCKED;
-        size_t d_len = alpaca::serialize(s, d);
-        AppEventLoop::publish(LOCK_EVENT, LOCK_TARGET_STATE_CHANGED, d.data(), d_len);
+        requestTarget(LockManager::UNLOCKED);
       } else if (stateOf(3) == v) { // C_LOCKING
-        s.currentState = LockManager::MAX;
-        s.targetState = LockManager::LOCKED;
-        size_t d_len = alpaca::serialize(s, d);
-        AppEventLoop::publish(LOCK_EVENT, LOCK_TARGET_STATE_CHANGED, d.data(), d_len);
+        requestTarget(LockManager::LOCKED);
       } else if (stateOf(2) == v) { // C_UNLOCKED
         s.currentState = LockManager::UNLOCKED;
         s.targetState = LockManager::UNLOCKED;

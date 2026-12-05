@@ -12,6 +12,7 @@
 #include "freertos/task.h"
 
 #include "EqivaStore.hpp"
+#include "EqivaRequests.hpp"
 #include "LockManager.hpp"
 #include "app_event_loop.hpp"
 #include "eqiva_ble/runner.hpp"
@@ -71,6 +72,9 @@ public:
      * controller the request is in flight.
      */
     int requestedTarget = -1;
+    uint32_t requestSeq = 0;
+    uint32_t lastFinishedRequest = 0;
+    const char *lastRequestVerdict = "none";
     bool credentialSuspect = false;
 
     uint16_t pollIntervalSec = 0;
@@ -143,7 +147,10 @@ public:
    * re-lock timer - go through enqueueStatus() instead, unless an owner has
    * turned Settings::autoActuation on.
    */
-  bool enqueueReconcile(uint8_t targetState);
+  bool enqueueReconcile(uint8_t targetState, LockManager::Source source, uint32_t *receipt = nullptr);
+  bool registered() const;
+  int requestedTarget() const { return m_requests.snapshot().target; }
+  uint32_t bootId() const { return m_bootId; }
   /**
    * @brief Queue a Key Card registration.
    * @param cardKeyHex 32 hex characters recovered from the card.
@@ -191,12 +198,13 @@ private:
   struct Job {
     Trigger trigger = Trigger::Status;
     uint8_t targetState = 255;
+    LockManager::Source source = LockManager::INTERNAL;
     /** Uptime ms at enqueue; a job past its deadline is dropped. */
     uint32_t enqueuedAtMs = 0;
     /**
      * Sequence number of an actuation request, so a worker that finally gets to a
      * queued ask can tell whether the person has since asked for something else.
-     * Compare against m_reconcileSeq.
+     * Status reads capture this generation when the worker starts them.
      */
     uint32_t seq = 0;
     // Only used by Trigger::Pair, and only the already-validated card payload:
@@ -211,7 +219,7 @@ private:
   void workerLoop();
 
   /** Returns false when the job must be dropped as stale. */
-  bool fresh(const Job &job) const;
+  bool fresh(Job &job);
   void handleJob(const Job &job);
   void applyResult(const Job &job, const eqiva::ble::Result &result);
   /**
@@ -226,9 +234,7 @@ private:
    * A request that ended anywhere other than where it was asked for has to be
    * said out loud, or the Home app shows it as pending forever.
    */
-  void finishRequest(const eqiva::ble::Result &result, const char *why);
-  /** Close an outstanding request that nothing can any longer satisfy. */
-  void abandonRequest(const char *why);
+  void finishRequest(uint32_t seq, const eqiva::ble::Result &result, const char *why);
   /** Make the wanted state equal the position the lock reported. */
   void publishConsistentTarget(int position, const char *why);
   /**
@@ -238,35 +244,23 @@ private:
    * so this reaches `StatusLowBattery` and deliberately nothing else.
    */
   void reportBatteryLow(bool low);
-  /** True while a person's request is still being worked towards. */
-  bool requestOutstanding() const;
-  /** How long that request has been outstanding, in ms. */
-  uint32_t elapsedSinceRequestMs() const;
   void markCredentialSuspect(bool suspect);
   void refreshSnapshotRecord();
 
   static const char *TAG;
   /**
-   * After an observation that leaves the lock mid-motion, read again this often.
+   * After an observation that leaves the bolt unresolved, look again this often.
    * Without it a command that ends while the bolt is still travelling leaves the
    * published state transitional until the next poll, which is minutes away.
    */
   static constexpr uint32_t kFollowUpDelayMs = 5000;
   /** Bound on those follow-ups, so a lock stuck moving cannot drive constant polling. */
   static constexpr uint8_t kFollowUpMaxTries = 6;
-  /**
-   * How long a person's request stays live. A real actuation, from the request to
-   * a terminal position the lock reports, costs one 5-8 s session plus the 5-15 s
-   * the lock may take to start the motor plus the travel, and the follow-up reads
-   * that adds up to; two minutes is that with room. Past it the board stops
-   * chasing the bolt and corrects what HomeKit is shown instead, because a state
-   * the accessory keeps promising is worse than one it admits it did not reach.
-   */
-  static constexpr uint32_t kRequestExpiryMs = 120000;
   static constexpr UBaseType_t kWorkerPriority = 4;
   static constexpr uint32_t kWorkerStackWords = 4096;
 
   EqivaStore &m_store;
+  const uint32_t m_bootId;
   eqiva::ble::Runner m_runner;
   QueueHandle_t m_queue = nullptr;
   TaskHandle_t m_task = nullptr;
@@ -277,28 +271,12 @@ private:
   std::atomic<uint32_t> m_verifiedAtMs{0};
   /** The lock's own low-battery flag, from the last status read that carried one. */
   std::atomic<bool> m_batteryLow{false};
-  /**
-   * The state a person last asked for that has not been reached, or
-   * LockManager::UNKNOWN for none. This is what a follow-up read is judged
-   * against, and what expiring closes with a correction to HomeKit rather than a
-   * silently pending request.
-   */
-  std::atomic<int> m_requestTarget{LockManager::UNKNOWN};
-  /** Uptime ms at which that request was made; 0 when there is none. */
-  std::atomic<uint32_t> m_requestAtMs{0};
-  /**
-   * True once the session carrying that request has run. Until it has, a read from
-   * anywhere else (the 300 s poll, a boot read) cannot say whether the request
-   * worked, and must not retire it.
-   */
-  std::atomic<bool> m_requestSessionRan{false};
-  /** Bumped for every actuation request that reached the queue; see Job::seq. */
-  std::atomic<uint32_t> m_reconcileSeq{0};
+  EqivaRequests m_requests;
   std::atomic<bool> m_credentialSuspect{false};
   std::atomic<uint16_t> m_pollIntervalSec{0};
   /** See EqivaStore::Settings::autoActuation. Ships false. */
   std::atomic<bool> m_autoActuation{false};
-  /** Uptime ms at which to read the lock again after a mid-motion observation, 0 = never. */
+  /** Uptime ms at which to look at the lock again after an unresolved observation, 0 = never. */
   std::atomic<uint32_t> m_followUpDueMs {0};
   /** Follow-ups already scheduled for the current motion, reset by a terminal read. */
   std::atomic<uint8_t> m_followUpTries {0};
@@ -306,5 +284,4 @@ private:
   Snapshot m_last{};
   uint32_t m_jobsRun = 0;
   uint32_t m_jobsFailed = 0;
-  uint32_t m_jobsDropped = 0;
 };

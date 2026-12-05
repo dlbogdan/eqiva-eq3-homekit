@@ -26,7 +26,7 @@ public:
      * @param lockManager Reference to the core lock logic manager.
      * @param configManager Reference to the application configuration manager.
      */
-     MqttManager(const ConfigManager& configManager);
+     MqttManager(const ConfigManager& configManager, LockManager& lockManager);
 
      /**
       * @brief Destroys the MqttManager and cleans up resources.
@@ -113,7 +113,7 @@ private:
     static void mqttEventHandler(void* handler_args, esp_event_base_t base, int32_t event_id, void* event_data);
     void onMqttEvent(esp_event_base_t base, int32_t event_id, void* event_data);
     void onConnected();
-    void onData(const std::string& topic, const std::string& data);
+    void onData(const std::string& topic, const std::string& data, bool retained);
 
     // --- Publishing Logic ---
     void publish(const std::string& topic, const std::string& payload, int qos = 0, bool retain = false);
@@ -193,5 +193,5 @@ private:
     // The lock layer, for the answer a reconnecting broker is given. Never owned here;
     // set once at startup, and absent (nullptr) on a board with no eqiva controller.
     EqivaController *m_eqivaController = nullptr;
+    LockManager& m_lockManager;
 };
-

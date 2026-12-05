@@ -1109,13 +1109,6 @@ esp_err_t WebServerManager::handleSaveConfig(httpd_req_t *req) {
       std::vector<uint8_t> d;
       alpaca::serialize(s, d);
       AppEventLoop::publish(HW_EVENT, HW_CONFIG_CHANGED, d.data(), d.size());
-      
-      if (keyStr == "gpioActionPin" && it->valueint != 255) {
-        cJSON* dumbSwitch = cJSON_GetObjectItem(obj.get(), "hkDumbSwitchMode");
-        if (dumbSwitch && cJSON_IsTrue(dumbSwitch)) {
-          cJSON_SetBoolValue(dumbSwitch, false); // Mutates in-place safely
-        }
-      }
     } else if (keyStr == "btrLowStatusThreshold") {
       EventValueChanged s{.name = "btrLowThreshold", .newValue = (uint8_t)it->valueint};
       std::vector<uint8_t> d;
@@ -3033,15 +3026,18 @@ const char *jsonStringField(const cJSON *root, const char *key) {
   return item->valuestring;
 }
 
-esp_err_t sendQueued(httpd_req_t *req, bool queued, const char *what) {
+esp_err_t sendQueued(httpd_req_t *req, bool queued, const char *what, uint32_t requestSeq = 0, uint32_t bootId = 0) {
   httpd_resp_set_type(req, "application/json");
-  std::string body = JsonBuilder::object()
-                         .addBool("success", queued)
-                         .addBool("queued", queued)
-                         .addString("message", queued ? "Queued for the BLE worker" : what)
-                         .toStringUnformatted();
-  httpd_resp_send(req, body.c_str(), body.length());
-  return ESP_OK;
+  JsonBuilder response = JsonBuilder::object();
+  response.addBool("success", queued);
+  response.addBool("queued", queued);
+  response.addString("message", queued ? "Queued for the BLE worker" : what);
+  if (requestSeq) {
+    response.addNumber("requestSeq", requestSeq);
+    response.addNumber("bootId", bootId);
+  }
+  const std::string body = response.toStringUnformatted();
+  return httpd_resp_send(req, body.c_str(), body.length());
 }
 
 }  // namespace
@@ -3096,6 +3092,10 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
   // unlock shows as "unknown" and a real lock as "moving".
   response.addNumber("verifiedState", snap.verifiedState);
   response.addBool("inMotion", snap.inMotion);
+  response.addNumber("requestSeq", snap.requestSeq);
+  response.addNumber("bootId", instance->m_eqivaController->bootId());
+  response.addNumber("lastFinishedRequest", snap.lastFinishedRequest);
+  response.addString("lastRequestVerdict", snap.lastRequestVerdict);
   if (snap.requestedTarget >= 0) {
     // A request the board is still working towards. Its presence is the whole
     // sign that anything is in flight: HAP has no "in progress" lock state.
@@ -3111,8 +3111,12 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
   response.addString("cccdMode", eqiva::ble::cccdModeName(static_cast<eqiva::ble::CccdMode>(snap.cccdMode)));
   if (snap.followUpInMs != 0) {
     // The worker already decided it needs to look at the lock again; showing the
-    // countdown is what tells a bench run why a job appeared on its own.
+    // countdown is what tells a bench run why a job appeared on its own, and
+    // `followUpDecides` says whether that job may still command the bolt (nothing has
+    // been written for this request yet) or only watch it (a command may already have
+    // been delivered, and repeating it is the thing that must not happen).
     response.addNumber("followUpInMs", snap.followUpInMs);
+    response.addBool("followUpDecides", snap.followUpDecides);
   }
 
   response.withObject("lastJob", [&](JsonBuilder &job) {
@@ -3131,6 +3135,11 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
     // "never moved" and "moved and ended elsewhere" are different faults with
     // different fixes, and this is what tells them apart from the bench.
     job.addBool("commandSent", snap.lastCommandSent);
+    // Distinguishes the two reasons `commandSent` can be false that matter at the door:
+    // a fresh read in that same session proved the bolt was already where the request
+    // would put it (a pass, and the only lawful reason to skip a write), versus a
+    // session that never got to decide.
+    job.addBool("writeSkipped", snap.lastWriteSkipped);
     job.addBool("motionSeen", snap.lastMotionSeen);
     job.withObject("timingsMs", [&](JsonBuilder &ms) {
       ms.addNumber("total", snap.timings.totalMs);
@@ -3155,6 +3164,11 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
     counters.addNumber("jobsRun", snap.jobsRun);
     counters.addNumber("jobsFailed", snap.jobsFailed);
     counters.addNumber("jobsDropped", snap.jobsDropped);
+    // The pair that decides the 2U question from the bench: a request for the position
+    // the bolt already holds must move `writesSkipped` and leave `commandsSent` alone,
+    // and the opposite request must move `commandsSent` by exactly one.
+    counters.addNumber("commandsSent", snap.commandsSent);
+    counters.addNumber("writesSkipped", snap.writesSkipped);
   });
 
   // Internal-RAM figures are the ones the milestone-1 acceptance criteria name;
@@ -3192,16 +3206,18 @@ esp_err_t WebServerManager::handleEqivaAction(httpd_req_t *req) {
   }
 
   bool queued = false;
+  uint32_t requestSeq = 0;
   if (strcmp(action, "status") == 0) {
     queued = instance->m_eqivaController->enqueueStatus();
   } else if (strcmp(action, "lock") == 0) {
-    queued = instance->m_eqivaController->enqueueReconcile(LockManager::LOCKED);
+    queued = instance->m_eqivaController->enqueueReconcile(LockManager::LOCKED, LockManager::HTTP, &requestSeq);
   } else if (strcmp(action, "unlock") == 0) {
-    queued = instance->m_eqivaController->enqueueReconcile(LockManager::UNLOCKED);
+    queued = instance->m_eqivaController->enqueueReconcile(LockManager::UNLOCKED, LockManager::HTTP, &requestSeq);
   } else {
     return sendJsonError(req, "Unknown action");
   }
-  return sendQueued(req, queued, "Worker queue is full");
+  if (!queued) httpd_resp_set_status(req, "503 Service Unavailable");
+  return sendQueued(req, queued, "BLE worker unavailable or queue full", requestSeq, instance->m_eqivaController->bootId());
 }
 
 esp_err_t WebServerManager::handleEqivaPair(httpd_req_t *req) {

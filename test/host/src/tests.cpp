@@ -6,12 +6,14 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <future>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "PairingSlots.hpp"
+#include "EqivaRequests.hpp"
 #include "SetupFinish.hpp"
 #include "eqiva/crypto.hpp"
 #include "eqiva/framing.hpp"
@@ -636,7 +638,85 @@ void testBoltMotionPolicy() {
   CHECK(std::string_view(verdictName(Verdict::ReachedTarget)) == "reached");
 }
 
+// Exercise the firmware admission/ownership code with a bounded host queue.
+// The send deliberately wakes the consumer before returning to the producer.
+void testRequestAdmission() {
+  EqivaRequests requests;
+  uint32_t now = UINT32_MAX - 1000;
+  auto clock = [&] { return now; };
+  std::promise<uint32_t> queued;
+  std::promise<void> received;
+  auto worker = std::async(std::launch::async, [&] {
+    const uint32_t id = queued.get_future().get();
+    received.set_value();
+    return requests.snapshot().live(id);
+  });
+  const auto first = requests.admit(0, clock, [&](uint32_t id) {
+    queued.set_value(id);
+    received.get_future().wait();
+    return true;
+  });
+  CHECK(first.seq == 1);
+  CHECK(worker.get());
+
+  // A poll captured this generation while the reconcile was still queued.
+  const uint32_t poll = requests.snapshot().seq;
+  CHECK(!requests.snapshot().ownsResult(poll, false, true));
+  requests.awaitRead(first.seq);
+  CHECK(requests.snapshot().ownsResult(first.seq, false, true));
+
+  // Release two producers together. Only the admission lock protects the
+  // fake send, just as it protects sequence assignment around xQueueSend.
+  std::promise<void> start;
+  auto gate = start.get_future().share();
+  std::vector<uint32_t> queue;
+  auto submit = [&](int target) {
+    gate.wait();
+    return requests.admit(target, clock, [&](uint32_t seq) {
+      if (queue.size() == 2) return false;
+      queue.push_back(seq);
+      return true;
+    });
+  };
+  auto home = std::async(std::launch::async, submit, 0);
+  auto http = std::async(std::launch::async, submit, 1);
+  start.set_value();
+  auto a = home.get();
+  auto b = http.get();
+  CHECK(a.seq != b.seq);
+  CHECK((queue == std::vector<uint32_t>{2, 3}));
+  CHECK(a.replaced == a.seq - 1 && b.replaced == b.seq - 1);
+  CHECK(std::string_view(a.replacedVerdict) == "superseded");
+  CHECK(std::string_view(b.replacedVerdict) == "superseded");
+  CHECK(submit(0).seq == 0); // Full: neither the target nor its deadline changes.
+  const auto newest = requests.snapshot();
+  CHECK(newest.live(3) && newest.target == (a.seq == 3 ? 0 : 1));
+  CHECK(!newest.ownsResult(poll, false, true));
+  CHECK(!newest.ownsResult(first.seq, true, false));
+  CHECK(!requests.finish(first.seq, "failed"));
+  requests.awaitRead(first.seq);
+  CHECK(!requests.snapshot().awaitingRead);
+  CHECK(!newest.expired(now + EqivaRequests::expiryMs - 1));
+  now += EqivaRequests::expiryMs; // cross the 32-bit uptime wrap
+  CHECK(newest.expired(now));
+  queue.clear();
+  const auto next = submit(0);
+  CHECK(next.replaced == 3 && std::string_view(next.replacedVerdict) == "expired");
+  CHECK(requests.finish(next.seq, "verified"));
+  CHECK(!requests.finish(next.seq, "failed"));
+  CHECK(std::string_view(requests.snapshot().verdict) == "verified");
+  const auto failed = submit(1);
+  CHECK(requests.finish(failed.seq, "failed"));
+  CHECK(requests.snapshot().target == -1 && requests.snapshot().lastFinished == failed.seq);
+  EqivaRequests rebooted;
+  CHECK(rebooted.snapshot().seq == 0 && rebooted.snapshot().target == -1);
+}
+
+// What the worker does next about a bolt it has just looked at. The two rules under
+// test are `docs/eqiva/PLAN.md` 2U, and both were violated by the code this replaces:
+
 int main() {
+  testRequestAdmission();
   testAesKnownAnswer();
   testCryptoVectors();
   testPadLengthClasses();

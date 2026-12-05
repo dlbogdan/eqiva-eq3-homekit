@@ -5,6 +5,7 @@
 class HardwareManager;
 class ConfigManager;
 class LockApplication;
+class EqivaController;
 
 namespace espConfig { struct misc_config_t; struct actions_config_t; };
 
@@ -28,6 +29,8 @@ public:
         HOMEKIT,
         NFC,
         MQTT,
+        HTTP,
+        BOOT,
     };
 
     /**
@@ -74,10 +77,13 @@ public:
      * @brief Initializes the lock state to its default.
      */
     void begin();
+    void setEqivaController(EqivaController *controller) { m_eqiva = controller; }
+    bool requestTargetState(uint8_t state, Source source);
 
     // --- State Getters ---
     int getCurrentState() const;
     int getTargetState() const;
+    int effectiveTarget(int reported) const;
 
     // --- Command Methods ---
 
@@ -112,6 +118,7 @@ public:
      */
     void syncPosition(int currentState, int targetState);
 private:
+    EqivaController *m_eqiva = nullptr;
     const espConfig::misc_config_t& m_miscConfig;
     const espConfig::actions_config_t& m_actionsConfig;
 

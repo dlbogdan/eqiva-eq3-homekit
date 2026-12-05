@@ -113,14 +113,7 @@ void HomeKitLock::initKeypad() {
         if(ec) { ESP_LOGE(TAG, "Failed to deserialize keypad event: %s", ec.message().c_str()); return; }
         if (m_accessCodeManager->validateCode(s.code)) {
             ESP_LOGI(TAG, "Access code accepted, unlocking.");
-            EventLockState ls{
-              .currentState = static_cast<uint8_t>(m_lockManager.getTargetState()),
-              .targetState = static_cast<uint8_t>(LockManager::lockStates::UNLOCKED),
-              .source = LockManager::HOMEKIT
-            };
-            std::vector<uint8_t> d;
-            alpaca::serialize(ls, d);
-            AppEventLoop::publish(LOCK_EVENT, LOCK_TARGET_STATE_CHANGED, d.data(), d.size());
+            m_lockManager.requestTargetState(LockManager::UNLOCKED, LockManager::HOMEKIT);
         }
     });
     m_keypad->registerCodeEnteredCallback([](const std::string& code){
@@ -164,7 +157,7 @@ void HomeKitLock::begin() {
         EventLockState s = alpaca::deserialize<EventLockState>(payload, ec);
         if(ec) { ESP_LOGE(TAG, "Failed to deserialize EventLockState event: %s", ec.message().c_str()); return; }
         ESP_LOGI(TAG, "Received lock state event: %d -> %d", m_lockTargetState->getVal(), s.targetState);
-        updateLockState(s.currentState, s.targetState);
+        updateLockState(s.currentState, m_lockManager.effectiveTarget(s.targetState));
     });
     const auto& miscConfig = m_configManager.getConfig<espConfig::misc_config_t>();
     const auto& app_version = esp_app_get_description()->version;
