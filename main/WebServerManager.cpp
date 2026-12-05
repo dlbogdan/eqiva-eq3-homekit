@@ -18,6 +18,7 @@
 #include "MqttManager.hpp"
 #include "NfcManager.hpp"
 #include "ReaderDataManager.hpp"
+#include "ResetReason.hpp"
 #include "SetupAp.hpp"
 #include "SetupFinish.hpp"
 #include "cJSON.h"
@@ -2536,6 +2537,13 @@ std::string WebServerManager::getDeviceInfo() {
   esp_chip_info(&chipInfo);
   info.addNumber("chip_model", chipInfo.model);
   info.addNumber("backlog_max_size", wsBacklogSize);
+  // Why this boot happened, served over the socket instead of only in the boot log.
+  // The backlog that would carry the boot log does not exist until the web server is
+  // up, so a crash-reboot left no witness: measured 2026-12-05, three unattributed
+  // reboots over one morning, twice mid-session while watching a commanded bolt.
+  const esp_reset_reason_t why = esp_reset_reason();
+  info.addString("reset_reason", resetReasonName(why));
+  info.addBool("reset_unexpected", resetReasonUnexpected(why));
   return info.toStringUnformatted();
 }
 
@@ -3094,6 +3102,12 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
   response.addBool("inMotion", snap.inMotion);
   response.addNumber("requestSeq", snap.requestSeq);
   response.addNumber("bootId", instance->m_eqivaController->bootId());
+  // A different bootId since the last poll means the board restarted, and this says
+  // why. Attributing those restarts is otherwise impossible over the network: the
+  // boot log, which carries the same answer, dies with the process that wrote it.
+  const esp_reset_reason_t why = esp_reset_reason();
+  response.addString("resetReason", resetReasonName(why));
+  response.addBool("resetUnexpected", resetReasonUnexpected(why));
   response.addNumber("lastFinishedRequest", snap.lastFinishedRequest);
   response.addString("lastRequestVerdict", snap.lastRequestVerdict);
   if (snap.requestedTarget >= 0) {
@@ -3109,6 +3123,12 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
   response.addBool("autoActuation", snap.autoActuation);
   response.addBool("persistentLink", snap.persistentLink);
   response.addString("cccdMode", eqiva::ble::cccdModeName(static_cast<eqiva::ble::CccdMode>(snap.cccdMode)));
+  // The radio's own state, and the worker's. A board that answers every request with
+  // `scan/peer-not-found` for the rest of its boot, because the NimBLE host reset and
+  // nothing restarts it, looks from here exactly like a lock that is out of range.
+  response.addBool("bleHostUp", snap.bleHostUp);
+  response.addNumber("jobQueueBacklog", snap.jobQueueBacklog);
+  response.addNumber("lastJobAgeMs", snap.lastJobAgeMs);
   if (snap.followUpInMs != 0) {
     // The worker already decided it needs to look at the lock again; showing the
     // countdown is what tells a bench run why a job appeared on its own, and

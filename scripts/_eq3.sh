@@ -189,6 +189,15 @@ eq3_summary() {
       "total=\(.lastJob.timingsMs.total)ms", "jobs=\(.counters.jobsRun)/\(.counters.jobsFailed)/\(.counters.jobsDropped)",
       "heap=\(.memory.internalFree)/\(.memory.internalLargestBlock)",
       "low=\(.memory.internalLowWater)", "stack=\(.memory.workerStackFreeBytes)",
+      # The three that separate "the lock would not answer" from "this board cannot"
+      # ask: the latched state of the NimBLE host, the depth of the worker queue, and
+      # how long it is since any session ran at all. No apostrophes in this filter:
+      # the whole jq program is one single-quoted shell string.
+      "host=\(if .bleHostUp then "up" else "DOWN" end)", "queue=\(.jobQueueBacklog // 0)",
+      "age=\(.lastJobAgeMs // "-")ms",
+      # A bootId that changes between two lines means the board restarted, and this
+      # says why. Without it a restart looks identical to a hang plus a recovery.
+      "boot=\(.bootId // "-")", "reset=\(.resetReason // "-")",
       "ble=\(.lastJob.bleRssi // "-")dBm", "wifi=\(.lastJob.wifiRssi // "-")dBm",
       "notify=\(.lastJob.notifyFragments // 0)", "cccd=\(.cccdMode // "-")",
       "auto=\(if .autoActuation then "ON" else "off" end)",

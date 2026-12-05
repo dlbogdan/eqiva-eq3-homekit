@@ -21,6 +21,7 @@
 
 #include "eqiva/key_card.hpp"
 #include "eqiva/motion.hpp"
+#include "esp_heap_caps.h"
 #include "host/ble_gap.h"
 #include "host/ble_gatt.h"
 #include "host/ble_hs.h"
@@ -33,6 +34,18 @@ namespace ble {
 namespace {
 
 constexpr const char *TAG = "EqivaBle";
+
+/**
+ * @brief Internal-heap low water below which a session also logs an error.
+ *
+ * `heap_caps_get_minimum_free_size()` is the all-time minimum since boot, so it is a
+ * ratchet: once a session has emptied internal RAM, every later line repeats the same
+ * number and says nothing about which session did it. Logging it per session, and
+ * loudly below this floor, is what ties a mid-session reboot to the session that ran
+ * out of RAM. Measured 2026-12-05: 39828 -> 13620 on a boot that then rebooted itself
+ * 3.7 s after its last log line, mid-watch on a commanded bolt.
+ */
+constexpr uint32_t kInternalHeapFloorBytes = 8192;
 
 /**
  * GATT identifiers in canonical display order, reversed once into NimBLE's
@@ -404,6 +417,9 @@ public:
       Deframer deframer;
       m_session = &session;
       m_deframer = &deframer;
+      m_positionCounts.fill(0);
+      m_lastPosition = LockStatus::Unknown;
+      m_positionSeen = false;
       failure = drive(action, credentials, budget, cardKey, userName, newUserKey, result);
       m_session = nullptr;
       m_deframer = nullptr;
@@ -440,13 +456,34 @@ public:
     ESP_LOGI(TAG,
              "%s %s -> %s/%s total=%" PRIu32 "ms scan=%" PRIu32 "ms connect=%" PRIu32 "ms discover=%" PRIu32
              "ms sub=%" PRIu32 "ms init=%" PRIu32 "ms action=%" PRIu32 "ms lock=%s cmd=%d motion=%d rssi=%d "
-             "notify=%u cccd=%s raw=%s",
+             "notify=%u cccd=%s raw=%s heap=%" PRIu32 " low=%" PRIu32,
              actionName(action), formatAddress(address.bytes).c_str(), stageName(result.stage), errorName(result.error),
              result.timings.totalMs, result.timings.scanMs, result.timings.connectMs, result.timings.discoverMs,
              result.timings.subscribeMs, result.timings.initMs, result.timings.actionMs,
              result.statusValid ? statusName(result.status.status) : "-", result.commandSent ? 1 : 0,
              result.motionSeen ? 1 : 0, static_cast<int>(result.timings.rssi),
-             static_cast<unsigned>(result.timings.notifyFragments), cccdModeName(m_cccdMode), rawStatus.c_str());
+             static_cast<unsigned>(result.timings.notifyFragments), cccdModeName(m_cccdMode), rawStatus.c_str(),
+             heap_caps_get_free_size(MALLOC_CAP_INTERNAL), heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    // One line instead of one per read: what the lock said about its bolt through the
+    // whole session. This is the figure that separates "the lock cannot see its bolt"
+    // (329 unknown, 0 moving) from "the bolt was moving while we looked" (10 moving) -
+    // both shapes were seen on 2026-12-05 and the old log showed neither.
+    ESP_LOGI(TAG, "positions this session: unknown=%u moving=%u unlocked=%u locked=%u opened=%u",
+             static_cast<unsigned>(m_positionCounts[static_cast<size_t>(LockStatus::Unknown)]),
+             static_cast<unsigned>(m_positionCounts[static_cast<size_t>(LockStatus::Moving)]),
+             static_cast<unsigned>(m_positionCounts[static_cast<size_t>(LockStatus::Unlocked)]),
+             static_cast<unsigned>(m_positionCounts[static_cast<size_t>(LockStatus::Locked)]),
+             static_cast<unsigned>(m_positionCounts[static_cast<size_t>(LockStatus::Opened)]));
+    // `low` is the all-time minimum since boot, so reading it after every session says
+    // which session drove it down. Measured 2026-12-05: the figure went 39828 -> 13620
+    // across a boot that then rebooted itself mid-session, and 1068 on the next boot.
+    // A reboot with no warning line and no reset reason is what that looked like from
+    // the bench, and a supply dip was then only one candidate left standing.
+    const uint32_t lowWater = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+    if (lowWater < kInternalHeapFloorBytes) {
+      ESP_LOGE(TAG, "internal heap has been within %" PRIu32 " bytes of empty this boot (now %" PRIu32 " free)",
+               lowWater, heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    }
 
     xSemaphoreGive(m_jobMutex);
     return result;
@@ -929,6 +966,31 @@ private:
     ESP_LOGI(TAG, "<- %s (0x%02x) %u byte(s)%s", messageName(framed.messageId), framed.messageId,
              static_cast<unsigned>(framed.data.size()), msg::isSecure(framed.messageId) ? " secure" : "");
     ESP_LOGD(TAG, "   payload %s", hexDump(framed.data.data(), framed.data.size()).c_str());
+    // The position behind every STATUS_INFO, not just the last one of the session. The
+    // summary line carries one reading; on 2026-12-05 a 60 s watch answered 337 reads
+    // and every one of them was `Unknown`, which nothing in the log said. "This lock
+    // cannot see its own bolt" and "the bolt was moving while we looked" have to be
+    // separable after the fact, from the bench, with no cable attached.
+    // The position behind every STATUS_INFO, counted rather than printed. A session
+    // that watches a commanded bolt asks the lock hundreds of times, and printing each
+    // answer is socket traffic on a board already short of internal RAM; what the bench
+    // needs is the distribution (see m_positionCounts) and every moment it changed.
+    if (event.kind == Session::Event::Kind::StatusInfo) {
+      const LockStatus position = event.status.status;
+      if (static_cast<size_t>(position) < m_positionCounts.size()) {
+        ++m_positionCounts[static_cast<size_t>(position)];
+      }
+      if (!m_positionSeen || position != m_lastPosition) {
+        char raw[16];
+        std::snprintf(raw, sizeof(raw), "%02X:%02X:%02X", event.status.raw[0], event.status.raw[1],
+                      event.status.raw[2]);
+        ESP_LOGI(TAG, "   position=%s raw=%s userRight=%u%s", statusName(position), raw,
+                 static_cast<unsigned>(event.status.userRightType),
+                 event.status.batteryLow ? " battery-low" : "");
+        m_lastPosition = position;
+        m_positionSeen = true;
+      }
+    }
     if (event.kind == Session::Event::Kind::SecurityFailure) {
       ESP_LOGW(TAG, "security failure: %s", event.detail.c_str());
       result.error = event.detail.find("counter") != std::string::npos ? ErrorCode::SecurityReplay
@@ -1369,6 +1431,21 @@ private:
   Deframer *m_deframer = nullptr;
   std::deque<Session::Event> m_events;
   uint32_t m_acks = 0;
+
+  /**
+   * @brief Positions seen during the session in hand, indexed by `LockStatus`, plus
+   * the last one that was logged.
+   *
+   * Measured 2026-12-05: a 60 s watch asked the lock 337 times and it answered
+   * `Unknown` 329 of them, and nothing in the log said so - while the internal-heap
+   * floor with a log client attached had already fallen to 6,784 B from 16,072 B, and
+   * on a DEBUG boot to 468 B. Every answer on the socket is therefore part of the
+   * pressure being measured. The evidence stays, at one line of counts per session
+   * plus one line each time the position actually changes.
+   */
+  std::array<uint32_t, 5> m_positionCounts{};
+  LockStatus m_lastPosition = LockStatus::Unknown;
+  bool m_positionSeen = false;
 
   uint32_t m_generation = 0;
   volatile uint16_t m_connHandle = BLE_HS_CONN_HANDLE_NONE;

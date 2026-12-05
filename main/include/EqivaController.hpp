@@ -135,6 +135,29 @@ public:
     uint32_t heapInternalLargest = 0;
     uint32_t heapInternalLowWater = 0;
     uint32_t workerStackFreeBytes = 0;
+
+    /**
+     * Whether the NimBLE host is up. The host latches this off when it resets
+     * (`onHostReset`) and nothing brings it back: `Runner::startHost()` runs once, at
+     * `EqivaController::begin()`. So a host reset means every later session answers
+     * `radio/radio-unavailable` until the board is restarted, and without this figure
+     * that state is indistinguishable from a lock that is merely out of range.
+     */
+    bool bleHostUp = false;
+    /**
+     * Jobs sitting in the worker's queue right now (depth 8). A full queue is the one
+     * reason an explicit request is refused at admission - `enqueueReconcile` sends
+     * non-blocking - so "the Home app press never reached the lock" is only decidable
+     * if the backlog is visible.
+     */
+    UBaseType_t jobQueueBacklog = 0;
+    /**
+     * Milliseconds since the worker last finished a job. With `pollIntervalSec` at 300
+     * a healthy idle board is expected to show roughly that age; a figure far above it
+     * while requests are being accepted means the worker is not running sessions at
+     * all, which is a different fault from any stage/error pair.
+     */
+    uint32_t lastJobAgeMs = UINT32_MAX;
   };
 
   enum class Trigger : uint8_t {
@@ -332,6 +355,8 @@ private:
   std::atomic<uint32_t> m_followUpSeq {0};
   /** Who made the request that @ref m_followUpSeq points at, carried to the re-attempt. */
   std::atomic<int> m_followUpSource {LockManager::INTERNAL};
+  /** Uptime ms at which the last job finished; the worker writes it, anyone may read it. */
+  std::atomic<uint32_t> m_lastJobAtMs {0};
 
   Snapshot m_last{};
   uint32_t m_jobsRun = 0;

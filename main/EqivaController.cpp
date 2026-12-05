@@ -203,13 +203,12 @@ void EqivaController::workerThunk(void *arg) {
 }
 
 void EqivaController::workerLoop() {
-  uint32_t lastJobAtMs = 0;
   while (true) {
     uint32_t waitMs = UINT32_MAX;
     const uint16_t interval = m_pollIntervalSec.load();
     if (interval != 0 && m_last.registered) {
       const uint32_t periodMs = static_cast<uint32_t>(interval) * 1000U;
-      const uint32_t elapsed = uptimeMs() - lastJobAtMs;
+      const uint32_t elapsed = uptimeMs() - m_lastJobAtMs.load();
       waitMs = periodMs > elapsed ? periodMs - elapsed : 1;
     }
     // A mid-motion follow-up outranks the poll tick: the point is to catch up
@@ -260,7 +259,7 @@ void EqivaController::workerLoop() {
     // so the record fields of the snapshot are refreshed with it. The heap and
     // stack figures in snapshot() are sampled per call; these belong to the lock.
     refreshSnapshotRecord();
-    lastJobAtMs = uptimeMs();
+    m_lastJobAtMs.store(uptimeMs());
   }
 }
 
@@ -779,6 +778,15 @@ EqivaController::Snapshot EqivaController::snapshot() const {
     // stack is kWorkerStackWords * 4 = 16,384 bytes: measured 11.6-11.9 KB free
     // through registration and both actuations, so about 71 % never touched.
     copy.workerStackFreeBytes = uxTaskGetStackHighWaterMark(m_task);
+  }
+  // The three figures that separate "the lock would not answer" from "this board
+  // cannot ask": a NimBLE host that reset stays down for the rest of the boot, and
+  // a full job queue refuses an explicit request at admission without ever logging
+  // a session. Both were invisible on 2026-12-05 while a door sat unanswered.
+  copy.bleHostUp = eqiva::ble::Runner::hostStarted();
+  copy.lastJobAgeMs = uptimeMs() - m_lastJobAtMs.load();
+  if (m_queue != nullptr) {
+    copy.jobQueueBacklog = uxQueueMessagesWaiting(m_queue);
   }
   xSemaphoreGive(m_snapMutex);
   return copy;
