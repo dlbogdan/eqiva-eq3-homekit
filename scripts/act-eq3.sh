@@ -13,10 +13,8 @@
 # (rejected for security reasons). "skip" is how we find out whether the lock
 # notifies anyway. The mode stays set on the board until it is changed back.
 #
-# A request is only queued by the endpoint; the real result is the next
-# /eqiva/status snapshot, so this script records the job counters first and
-# waits for a new job to land. Reading "success": true from the POST alone
-# would only prove the queue accepted it.
+# A queued lock/unlock has a boot-scoped request ID. Wait for its verdict;
+# another request or a later poll is not evidence that this one succeeded.
 #
 # One request is one Bluetooth session. Inside the connection it already holds,
 # the board reads where the bolt is and only writes COMMAND when that read says the
@@ -118,6 +116,12 @@ posted=$(eq3_post_json "$host" /eqiva/action "{\"action\":\"$action\"}") || {
   exit 1
 }
 echo "queued: $(jq -r '.queued' <<<"$posted" 2>/dev/null || printf '%s' "$posted")"
+if ! jq -e '.queued == true' >/dev/null <<<"$posted"; then
+  eq3_record "action=$action result=refused"
+  exit 1
+fi
+request=$(jq -r '.requestSeq // empty' <<<"$posted")
+boot=$(jq -r '.bootId // empty' <<<"$posted")
 eq3_record "action=$action host=$host cccd=${cccd:-unchanged} queued=$(jq -r '.queued' <<<"$posted" 2>/dev/null || echo '?')"
 
 # A status read can legitimately take ~28 s: up to 15 s of scan passes when the
@@ -134,6 +138,28 @@ while [ $SECONDS -lt $deadline ]; do
   json=$(eq3_get_status "$host") || continue
   eq3_archive "$host" "$json"
   printf '%s\n' "$(eq3_summary "$json")"
+  if [ -n "$request" ]; then
+    if [ "$(jq -r '.bootId' <<<"$json")" != "$boot" ]; then
+      verdict=board-restarted
+    elif [ "$(jq -r '.lastFinishedRequest' <<<"$json")" = "$request" ]; then
+      verdict=$(jq -r '.lastRequestVerdict' <<<"$json")
+    elif [ "$(jq -r '.requestSeq' <<<"$json")" = "$request" ]; then
+      continue
+    else
+      verdict=result-no-longer-in-snapshot
+    fi
+    wrote=$(jq -r 'if .lastJob.commandSent then "COMMAND sent"
+                   elif .lastJob.writeSkipped then "no COMMAND: a fresh read said the bolt was already there"
+                   else "no COMMAND, for a reason the board did not name" end' <<<"$json")
+    eq3_record "action=$action request=$request boot=$boot result=$verdict cmd=$(jq -r '.lastJob.commandSent // false' <<<"$json") write_skipped=$(jq -r '.lastJob.writeSkipped // false' <<<"$json")"
+    if [ "$verdict" = verified ]; then
+      echo "PASS request #$request verified by the lock ($wrote); verify physically"
+      exit 0
+    fi
+    echo "FAIL request #$request: $verdict ($wrote)"
+    exit 1
+  fi
+  # Status-only reads and older firmware have no actuation receipt.
   [ "$(jq -r '.counters.jobsRun' <<<"$json")" = "$runs" ] && continue
 
   # A verdict must come from the job we asked for: the board runs jobs of its own

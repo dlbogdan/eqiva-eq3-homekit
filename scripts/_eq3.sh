@@ -182,6 +182,10 @@ eq3_summary() {
       "state=\(.verifiedState|hk)", "addr=\(.address // "-")", "user=\(.userId // "-")",
       "stage=\(.lastJob.stage)", "err=\(.lastJob.error)", "lock=\(.lastJob.lockStatus|eq)",
       "cmd=\(.lastJob.commandSent // false)", "motion=\(.lastJob.motionSeen // false)",
+      # The two figures that separate "the bolt was asked to move" from "a fresh read
+      # said it was already there" - which `cmd=false` alone cannot tell apart.
+      "wrote=\(if .lastJob.commandSent then "yes" else (if .lastJob.writeSkipped then "skipped" else "none" end) end)",
+      "sends=\(.counters.commandsSent // "-")/skips=\(.counters.writesSkipped // "-")",
       "total=\(.lastJob.timingsMs.total)ms", "jobs=\(.counters.jobsRun)/\(.counters.jobsFailed)/\(.counters.jobsDropped)",
       "heap=\(.memory.internalFree)/\(.memory.internalLargestBlock)",
       "low=\(.memory.internalLowWater)", "stack=\(.memory.workerStackFreeBytes)",

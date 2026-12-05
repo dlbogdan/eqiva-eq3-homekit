@@ -164,6 +164,18 @@ struct Result {
   bool statusValid = false;
   /** A COMMAND was written to the lock during this session. */
   bool commandSent = false;
+  /**
+   * @brief A COMMAND was **not** written because a read inside this same session
+   *        proved the bolt already sat where the request would put it.
+   *
+   * This is the positive evidence for the one case `commandSent:false` cannot tell
+   * apart on its own: `commandSent:false` also covers a session that failed before
+   * deciding, and one that found the bolt `MOVING` and declined to fight it. Only
+   * `motion::alreadyAtTarget()` against a fresh authenticated read in this session
+   * may suppress a write, and when it does, this says so - so "the request cost a
+   * read and no motor sound" stays provable rather than assumed.
+   */
+  bool writeSkippedForRead = false;
   /** The lock reported MOVING at some point during this session. */
   bool motionSeen = false;
   Credentials credentials{};

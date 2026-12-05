@@ -9,7 +9,7 @@ The `LockManager` class is the central authority for managing the logical state 
 ## Key Responsibilities
 
 *   **State Management:** Maintains the official current and target states of the lock.
-*   **Business Logic:** Implements rules such as "always unlock on NFC tap," "dumb switch" mode, and timed momentary unlocks.
+*   **Business Logic:** Implements rules such as "always unlock on NFC tap" and timed momentary unlocks.
 *   **Event Aggregation:** Listens for events from multiple sources that intend to change the lock's state.
 *   **State Publication:** Notifies other system components (like `HardwareManager` and `HomeKitLock`) about state changes by publishing events via `AppEventLoop`.
 

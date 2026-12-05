@@ -139,9 +139,14 @@ void LockManager::stopMomentaryTimer() {
 }
 
 void LockManager::startMomentaryTimerIfNeeded(Source source) {
-    uint8_t momentarySources = (((m_actionsConfig.gpioActionMomentaryEnabled |
-                                  m_actionsConfig.gpioActionPin) == 255) &
-                                !m_actionsConfig.hkDumbSwitchMode)
+    // The momentary re-lock is a GPIO action feature: it exists to pulse an output back
+    // to its resting level. With no action pin configured (`gpioActionPin` 255) the OR of
+    // the two is 255 and no source qualifies, which is the honest answer. The
+    // dummy-switch flag used to override exactly that and re-lock the *state* on a timer
+    // with nothing behind it - and a board whose bolt is read from hardware must not move
+    // a wanted state on a timer either.
+    uint8_t momentarySources = ((m_actionsConfig.gpioActionMomentaryEnabled |
+                                 m_actionsConfig.gpioActionPin) == 255)
                                    ? 0
                                    : m_actionsConfig.gpioActionMomentaryEnabled;
     uint8_t sourceMask = 0;                                   
@@ -229,7 +234,7 @@ bool LockManager::requestTargetState(uint8_t state, Source source) {
  *
  * Updates the stored target state, stops any running momentary timer, and publishes the resulting
  * current/target state to the lock state topic. If hardware actions should be performed for the
- * given source (and dumb-switch mode is not enabled), publishes a hardware action event as well.
+ * given source, publishes a hardware action event as well.
  * When a target unlock is requested by a configured momentary source, starts the momentary timer.
  *
  * @param state Desired target lock state (use values from lockStates).
@@ -278,13 +283,7 @@ void LockManager::setTargetState(uint8_t state, Source source) {
     };
     std::array<uint8_t, sizeof(EventLockState)> d{};
     size_t d_len = alpaca::serialize(s, d);
-    if (m_actionsConfig.hkDumbSwitchMode) {
-      ESP_LOGI(TAG, "Dummy Action is enabled!");
-      m_currentState = m_targetState;
-      s.currentState = m_targetState;
-      d_len = alpaca::serialize(s, d);
-      AppEventLoop::publish(HW_EVENT, HW_ACTION, d.data(), d_len);
-    } else if((source == NFC && m_actionsConfig.hkGpioControlledState) || source != NFC) {
+    if ((source == NFC && m_actionsConfig.hkGpioControlledState) || source != NFC) {
       AppEventLoop::publish(HW_EVENT, HW_ACTION, d.data(), d_len);
     }
     AppEventLoop::publish(LOCK_EVENT, LOCK_STATE_CHANGED, d.data(), d_len);

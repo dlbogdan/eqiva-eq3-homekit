@@ -135,7 +135,7 @@ const ConfigManager::ConfigField ConfigManager::kConfigFields[ConfigManager::kFi
   F("misc", misc_config_t, keypadMinCodeLength, U8),
   F("misc", misc_config_t, keypadMaxCodeLength, U8),
   F("misc", misc_config_t, keypadMaxCodes, U8),
-  // --- actions (30) ---
+  // --- actions (29) ---
   F("actions", actions_config_t, nfcNeopixelPin, U8),
   F("actions", actions_config_t, neoPixelType, U8),
   F("actions", actions_config_t, neopixelSuccessColor, ColorMap),
@@ -159,7 +159,6 @@ const ConfigManager::ConfigField ConfigManager::kConfigFields[ConfigManager::kFi
   F("actions", actions_config_t, gpioActionMomentaryEnabled, U8),
   F("actions", actions_config_t, hkGpioControlledState, Bool),
   F("actions", actions_config_t, gpioActionMomentaryTimeout, U16),
-  F("actions", actions_config_t, hkDumbSwitchMode, Bool),
   F("actions", actions_config_t, hkAltActionPin, U8),
   F("actions", actions_config_t, hkAltActionTimeout, U16),
   F("actions", actions_config_t, hkAltActionGpioState, U8),

@@ -97,7 +97,9 @@ Configures hardware feedback (Relays, LEDs, NeoPixels) triggered by HomeKey even
 ### 4.2. State Triggers
 
 *   **Simple GPIO:** Primary relay action pin for lock/unlock state transitions with configurable HIGH/LOW levels per state, momentary pulse timeouts, and a toggle for whether HomeKey taps may control the pin.
-*   **Dummy Mode:** "Dumb Switch" HomeKit mode with configurable momentary timeouts.
+*   **Momentary:** Which sources (HomeKit, HomeKey) start the timed "unlocked, then back" cycle. A cycle needs a configured action pin: with none, the timer does not run.
+
+There is no "dumb switch" state façade in this fork: the reported lock state comes from hardware, never from the switch's own position.
 
 ---
 

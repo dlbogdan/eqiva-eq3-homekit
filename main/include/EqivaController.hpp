@@ -13,6 +13,7 @@
 
 #include "EqivaStore.hpp"
 #include "EqivaRequests.hpp"
+#include "EqivaFollowUp.hpp"
 #include "LockManager.hpp"
 #include "app_event_loop.hpp"
 #include "eqiva_ble/runner.hpp"
@@ -83,6 +84,12 @@ public:
     int cccdMode = 1;
     /** ms until the mid-motion follow-up read, 0 = none scheduled. */
     uint32_t followUpInMs = 0;
+    /**
+     * Whether that follow-up decides again (`true`: the request was never written, so
+     * the next session reads and may still command the bolt) or only looks (`false`: a
+     * command may already have reached the lock, so the next session must not repeat it).
+     */
+    bool followUpDecides = false;
     /** Whether lock-layer target-state broadcasts are allowed to move the bolt. */
     bool autoActuation = false;
 
@@ -103,12 +110,26 @@ public:
     std::string lastStatusRaw;
     /** Whether the last session wrote a COMMAND, as opposed to only reading. */
     bool lastCommandSent = false;
+    /**
+     * Whether the last session declined to write because its own read in that session
+     * said the bolt already sat where the request would put it. `lastCommandSent:false`
+     * alone cannot say this: it also covers a session that never got to decide.
+     */
+    bool lastWriteSkipped = false;
     /** Whether the lock reported the bolt MOVING during the last session. */
     bool lastMotionSeen = false;
     eqiva::ble::Timings timings{};
     uint32_t jobsRun = 0;
     uint32_t jobsFailed = 0;
     uint32_t jobsDropped = 0;
+    /**
+     * `COMMAND` writes and read-suppressed writes since boot, counted per session.
+     * These are what make the 2U rule decidable from the bench: request the position
+     * the bolt already holds and `writesSkipped` must move while `commandsSent` does
+     * not; request the opposite one and `commandsSent` must move by exactly one.
+     */
+    uint32_t commandsSent = 0;
+    uint32_t writesSkipped = 0;
 
     uint32_t heapInternalFree = 0;
     uint32_t heapInternalLargest = 0;
@@ -207,6 +228,13 @@ private:
      * Status reads capture this generation when the worker starts them.
      */
     uint32_t seq = 0;
+    /**
+     * A second attempt at the same request, woken by the follow-up timer rather than
+     * by a producer. It carries an existing `seq`, so it is not a new ask: it must not
+     * restart the request's deadline, must not announce its target a second time, and
+     * must not reset the follow-up budget the first attempt spent.
+     */
+    bool followUp = false;
     // Only used by Trigger::Pair, and only the already-validated card payload:
     // POD so a job can travel through a FreeRTOS queue without a heap item.
     std::array<uint8_t, 16> cardKey{};
@@ -235,6 +263,20 @@ private:
    * said out loud, or the Home app shows it as pending forever.
    */
   void finishRequest(uint32_t seq, const eqiva::ble::Result &result, const char *why);
+  /**
+   * @brief Arm the next look at the bolt, and say what that look is allowed to do.
+   *
+   * @param job the session that just finished: its `seq` is the request a re-attempt
+   *        must carry on, and its `source` is who asked for it.
+   * @param tries follow-ups already spent on this bolt's current motion.
+   * @param owns_request whether that session is the one that settles the request.
+   * @param next what @ref eqivaPolicy::nextStep decided: a read, or a fresh
+   *        read-and-decide for the same request.
+   * @param because how the session ended, for the log line.
+   * @return true when a follow-up was scheduled.
+   */
+  bool scheduleFollowUp(const Job &job, uint8_t tries, bool owns_request, eqivaPolicy::Next next,
+                        const char *because);
   /** Make the wanted state equal the position the lock reported. */
   void publishConsistentTarget(int position, const char *why);
   /**
@@ -280,8 +322,21 @@ private:
   std::atomic<uint32_t> m_followUpDueMs {0};
   /** Follow-ups already scheduled for the current motion, reset by a terminal read. */
   std::atomic<uint8_t> m_followUpTries {0};
+  /**
+   * The request that the pending follow-up must **decide again**, or 0 when that
+   * follow-up is only a read. Set when a session ends with the request still unwritten
+   * (the bolt was `MOVING`, or the lock would not name a position), so the next session
+   * reads and commands if the bolt is now at rest and still misplaced. Consumed by the
+   * worker when the follow-up fires.
+   */
+  std::atomic<uint32_t> m_followUpSeq {0};
+  /** Who made the request that @ref m_followUpSeq points at, carried to the re-attempt. */
+  std::atomic<int> m_followUpSource {LockManager::INTERNAL};
 
   Snapshot m_last{};
   uint32_t m_jobsRun = 0;
   uint32_t m_jobsFailed = 0;
+  /** COMMAND writes and read-suppressed writes since boot; worker task only. */
+  uint32_t m_commandsSent = 0;
+  uint32_t m_writesSkipped = 0;
 };

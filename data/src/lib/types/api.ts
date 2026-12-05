@@ -260,8 +260,6 @@ export interface ActionsConfig {
   hkGpioControlledState: boolean;
   /** Timeout in milliseconds for momentary GPIO action */
   gpioActionMomentaryTimeout: number;
-  /** Enable HomeKey dumb switch mode */
-  hkDumbSwitchMode: boolean;
   /** GPIO pin for HomeKey alternate action initialization */
   hkAltActionInitPin: number;
   /** GPIO pin for HomeKey alternate action initialization LED */

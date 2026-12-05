@@ -1210,6 +1210,7 @@ private:
 
     if (motion::alreadyAtTarget(command, before)) {
       result.timings.actionMs = elapsedMs(start);
+      result.writeSkippedForRead = true;
       ESP_LOGI(TAG, "bolt already reports %s; no %s command sent", statusName(before), commandName(command));
       return true;
     }

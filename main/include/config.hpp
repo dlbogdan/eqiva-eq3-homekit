@@ -250,7 +250,6 @@ namespace espConfig
     uint8_t gpioActionMomentaryEnabled = GPIO_ACTION_MOMENTARY_STATE;
     bool hkGpioControlledState = GPIO_HK_CONTROLLED_STATE;
     uint16_t gpioActionMomentaryTimeout = GPIO_ACTION_MOMENTARY_TIMEOUT;
-    bool hkDumbSwitchMode = HK_DUMB_SWITCH_MODE;
     uint8_t hkAltActionPin = GPIO_HK_ALT_ACTION_PIN;
     uint16_t hkAltActionTimeout = GPIO_HK_ALT_ACTION_TIMEOUT;
     uint8_t hkAltActionGpioState = GPIO_HK_ALT_ACTION_GPIO_STATE;

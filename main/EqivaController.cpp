@@ -227,6 +227,22 @@ void EqivaController::workerLoop() {
       // Poll tick, or the follow-up scheduled after an unresolved observation.
       job.trigger = Trigger::Status;
       job.enqueuedAtMs = uptimeMs();
+      // A request that was never written is not over: the follow-up re-decides it in
+      // its own session instead of merely watching, because a bolt that was merely
+      // travelling when the person asked still has to be asked once it is at rest.
+      const uint32_t attempt = m_followUpSeq.exchange(0);
+      if (attempt != 0) {
+        const auto pending = m_requests.snapshot();
+        if (pending.live(attempt) && pending.target >= 0) {
+          job.trigger = Trigger::Reconcile;
+          job.seq = attempt;
+          job.targetState = static_cast<uint8_t>(pending.target);
+          job.source = static_cast<LockManager::Source>(m_followUpSource.load());
+          job.followUp = true;
+          ESP_LOGI(TAG, "request #%" PRIu32 " still outstanding and never written: reading and deciding again",
+                   attempt);
+        }
+      }
       // Consumed here, not only in applyResult: a job that never reaches it (no
       // credential, a pairing failure) would otherwise leave a due time in the
       // past, and the wait below would then collapse to 1 ms forever.
@@ -321,15 +337,21 @@ void EqivaController::handleJob(const Job &job) {
     }
     if (job.trigger == Trigger::Reconcile) {
       action = job.targetState == LockManager::LOCKED ? eqiva::ble::Action::Lock : eqiva::ble::Action::Unlock;
-      m_followUpTries.store(0);
-      m_followUpDueMs.store(0);
-      // The wanted state is announced once, at admission, so the lock layer and HAP
-      // see the ask while the session is still queued.
-      if (job.source != LockManager::INTERNAL) {
-        EventLockState event{.targetState = job.targetState, .source = static_cast<uint8_t>(job.source)};
-        std::array<uint8_t, sizeof(EventLockState)> payload{};
-        size_t size = alpaca::serialize(event, payload);
-        AppEventLoop::publish(LOCK_EVENT, LOCK_TARGET_STATE_CHANGED, payload.data(), size);
+      // Only a fresh ask restarts the follow-up budget or re-announces the wanted
+      // state. A re-decide belongs to the request that already announced it, and it
+      // has to keep the budget the first attempt spent: without that, an unwritten
+      // request buys a new run of sessions every attempt and only the 120 s deadline
+      // bounds the radio.
+      if (!job.followUp) {
+        m_followUpTries.store(0);
+        m_followUpDueMs.store(0);
+        m_followUpSeq.store(0);
+        if (job.source != LockManager::INTERNAL) {
+          EventLockState event{.targetState = job.targetState, .source = static_cast<uint8_t>(job.source)};
+          std::array<uint8_t, sizeof(EventLockState)> payload{};
+          size_t size = alpaca::serialize(event, payload);
+          AppEventLoop::publish(LOCK_EVENT, LOCK_TARGET_STATE_CHANGED, payload.data(), size);
+        }
       }
     }
   }
@@ -413,10 +435,22 @@ void EqivaController::applyResult(const Job &job, const eqiva::ble::Result &resu
     }
   }
   m_last.lastCommandSent = result.commandSent;
+  m_last.lastWriteSkipped = result.writeSkippedForRead;
+  // Counted per session, not per request: this is the pair of figures that makes
+  // "exactly one motor command when needed, none when a fresh read already matches"
+  // something a bench run can assert rather than listen for.
+  if (result.commandSent) {
+    ++m_commandsSent;
+  }
+  if (result.writeSkippedForRead) {
+    ++m_writesSkipped;
+  }
   m_last.lastMotionSeen = result.motionSeen;
   m_last.inMotion = result.statusValid && result.status.status == eqiva::LockStatus::Moving;
   m_last.jobsRun = m_jobsRun;
   m_last.jobsFailed = m_jobsFailed;
+  m_last.commandsSent = m_commandsSent;
+  m_last.writesSkipped = m_writesSkipped;
   xSemaphoreGive(m_snapMutex);
 
   if (credentialRejected(result.error)) {
@@ -454,32 +488,34 @@ void EqivaController::applyResult(const Job &job, const eqiva::ble::Result &resu
   // 17.6 s each of scanning. Those are closed, not chased.
   const bool reached_lock = result.stage != eqiva::Stage::Radio && result.stage != eqiva::Stage::Scan &&
                             result.stage != eqiva::Stage::Connect && result.stage != eqiva::Stage::Local;
-  const bool wants_follow_up =
-      reached_lock && !request_expired && (moving || (owns_request && request.target >= 0 && !at_rest));
-  bool following_up = false;
-  if (wants_follow_up) {
-    const unsigned tries = m_followUpTries.load();
-    if (tries < kFollowUpMaxTries) {
-      m_followUpTries.store(static_cast<uint8_t>(tries + 1));
-      m_followUpDueMs.store(uptimeMs() + kFollowUpDelayMs);
-      if (owns_request) m_requests.awaitRead(job.seq);
-      following_up = true;
-      ESP_LOGI(TAG, "bolt unresolved after %s; reading again in %" PRIu32 " ms (follow-up %u of %u)",
-               moving ? "a mid-motion read" : eqiva::errorName(result.error), kFollowUpDelayMs, tries + 1,
-               static_cast<unsigned>(kFollowUpMaxTries));
-    } else {
-      ESP_LOGW(TAG, "bolt still unresolved after %u follow-ups; reporting that instead of polling forever",
-               static_cast<unsigned>(kFollowUpMaxTries));
-    }
-  }
-  if (!following_up && (owns_request || request.target < 0)) {
+  const uint8_t tries = m_followUpTries.load();
+  const eqivaPolicy::Facts facts{
+    .ownsRequest = owns_request,
+    .requestLive = request.target >= 0,
+    .requestExpired = request_expired,
+    .reachedLock = reached_lock,
+    .terminalRead = at_rest,
+    .boltMoving = moving,
+    .commandSent = result.commandSent,
+    .followUpsLeft = static_cast<uint8_t>(tries < kFollowUpMaxTries ? kFollowUpMaxTries - tries : 0),
+  };
+  const eqivaPolicy::Next next = eqivaPolicy::nextStep(facts);
+  const bool following_up = scheduleFollowUp(job, tries, owns_request, next,
+                                             moving ? "a mid-motion read" : eqiva::errorName(result.error));
+  if (next == eqivaPolicy::Next::Nothing && (owns_request || request.target < 0)) {
+    // Nothing else is being asked and this bolt is settled: a pending due time would
+    // otherwise collapse the worker's wait to 1 ms forever. A pair job or an unrelated
+    // read that neither carries a request nor found motion leaves this untouched.
     m_followUpTries.store(0);
     m_followUpDueMs.store(0);
+    m_followUpSeq.store(0);
   }
 
-  // The follow-up is always a read, never a repeat of the command: a bolt that has
-  // been asked once needs watching, not asking again, and a COMMAND issued
-  // mid-motion risks a second motion nobody asked for.
+  // A bolt that has been asked once is watched, never asked a second time: a COMMAND
+  // issued mid-motion risks a motion nobody asked for. A bolt that has *not* been
+  // asked - the first read said `MOVING`, or the lock would not name a position - is
+  // re-decided inside the same request, which is the difference between waiting for a
+  // resting read and quietly closing a request that was never sent.
   if (result.statusValid) {
     const bool lowNow = result.status.batteryLow;
     const bool wasLow = m_batteryLow.exchange(lowNow);
@@ -506,6 +542,46 @@ void EqivaController::applyResult(const Job &job, const eqiva::ble::Result &resu
   }
 }
 
+/**
+ * @brief Arm the next look at the bolt, and say what that look is allowed to do.
+ *
+ * Two kinds, decided by @ref eqivaPolicy::nextStep and named in the log so a bench run
+ * can tell them apart:
+ *  - **read** - something may already have reached the lock, so the worker only looks.
+ *    This read is the follow-up that request was waiting for, so it may also settle it
+ *    (`awaitRead`).
+ *  - **re-decide** - nothing has been written for this request yet, so the next session
+ *    reads and commands if the bolt is now at rest and still in the wrong place. It
+ *    deliberately does *not* mark the request as awaiting a read: while a re-attempt is
+ *    pending, a poll that happens to land must not retire the request as "failed" for a
+ *    bolt nobody was ever asked to move.
+ */
+bool EqivaController::scheduleFollowUp(const Job &job, uint8_t tries, bool owns_request, eqivaPolicy::Next next,
+                                       const char *because) {
+  if (next == eqivaPolicy::Next::Nothing) {
+    return false;
+  }
+  if (tries >= kFollowUpMaxTries) {
+    ESP_LOGW(TAG, "bolt still unresolved after %u follow-ups; reporting that instead of polling forever",
+             static_cast<unsigned>(kFollowUpMaxTries));
+    return false;
+  }
+  const uint32_t seq = job.seq;
+  m_followUpTries.store(static_cast<uint8_t>(tries + 1));
+  m_followUpDueMs.store(uptimeMs() + kFollowUpDelayMs);
+  if (next == eqivaPolicy::Next::Reconcile) {
+    m_followUpSeq.store(seq);
+    m_followUpSource.store(static_cast<int>(job.source));
+  } else {
+    m_followUpSeq.store(0);
+    if (owns_request) {
+      m_requests.awaitRead(seq);
+    }
+  }
+  ESP_LOGI(TAG, "bolt unresolved after %s; %s in %" PRIu32 " ms (follow-up %u of %u)", because,
+           eqivaPolicy::nextName(next), kFollowUpDelayMs, tries + 1, static_cast<unsigned>(kFollowUpMaxTries));
+  return true;
+}
 
 /**
  * @brief Tell HomeKit what the hardware said about its batteries.
@@ -689,6 +765,7 @@ EqivaController::Snapshot EqivaController::snapshot() const {
   if (followUpAt != 0) {
     const uint32_t now = uptimeMs();
     copy.followUpInMs = followUpAt > now ? followUpAt - now : 1;
+    copy.followUpDecides = m_followUpSeq.load() != 0;
   }
   // Sampled here rather than at job end: the bench needs heap and stack
   // headroom from `/eqiva/status` before any BLE session has run, and
@@ -833,6 +910,7 @@ bool EqivaController::forgetLocks() {
   }
   m_followUpTries.store(0);
   m_followUpDueMs.store(0);
+  m_followUpSeq.store(0);
   // Without a credential every remembered bolt position is worthless; report
   // unknown rather than the last state we proved for a lock we no longer hold.
   m_verifiedState.store(LockManager::UNKNOWN);

@@ -773,22 +773,9 @@
               </div>
               <div class="collapse collapse-arrow bg-base-200">
                 <input type="checkbox" name="state-collapse" />
-                <div class="collapse-title font-medium">Dummy</div>
+                <div class="collapse-title font-medium">Momentary</div>
                 <div class="collapse-content">
                   <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
-                    <div class="form-control">
-                      <!-- svelte-ignore a11y_label_has_associated_control -->
-                      <label class="label">
-                        <span class="label-text text-sm">Status</span>
-                      </label>
-                      <select
-                        bind:value={actionsConfig.hkDumbSwitchMode}
-                        class="select select-bordered w-full"
-                      >
-                        <option value={false}>Disabled</option>
-                        <option value={true}>Enabled</option>
-                      </select>
-                    </div>
                     <div class="form-control">
                       <!-- svelte-ignore a11y_label_has_associated_control -->
                       <label class="label">

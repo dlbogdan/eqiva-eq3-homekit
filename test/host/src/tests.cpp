@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "PairingSlots.hpp"
+#include "EqivaFollowUp.hpp"
 #include "EqivaRequests.hpp"
 #include "SetupFinish.hpp"
 #include "eqiva/crypto.hpp"
@@ -714,6 +715,76 @@ void testRequestAdmission() {
 
 // What the worker does next about a bolt it has just looked at. The two rules under
 // test are `docs/eqiva/PLAN.md` 2U, and both were violated by the code this replaces:
+// a request whose first read answered MOVING was closed with a verdict although no
+// COMMAND had ever been written, and the follow-up that was meant to catch up with the
+// bolt was a bare read that could report the bolt's resting place but never put it
+// right. The expectations are written from the plan, not from the function.
+void testBoltFollowUpPolicy() {
+  using namespace eqivaPolicy;
+
+  // The case that was got wrong: the bolt was travelling when the person asked, so the
+  // session sent nothing. The request is not over - it is re-decided, in its own
+  // session, inside the same deadline.
+  CHECK(nextStep({.ownsRequest = true, .requestLive = true, .reachedLock = true, .boltMoving = true,
+                  .followUpsLeft = 6}) == Next::Reconcile);
+  // Same answer when the lock reached but would not name a position at all: silence is
+  // not a verdict, and nothing has been written yet.
+  CHECK(nextStep({.ownsRequest = true, .requestLive = true, .reachedLock = true,
+                  .followUpsLeft = 6}) == Next::Reconcile);
+
+  // A COMMAND that may have been delivered is watched, never repeated: a second write
+  // mid-motion risks a motion nobody asked for. Every unwritten-follow-up answer above
+  // becomes a read here, and that is the whole difference between the two kinds.
+  CHECK(nextStep({.ownsRequest = true, .requestLive = true, .reachedLock = true, .boltMoving = true,
+                  .commandSent = true, .followUpsLeft = 6}) == Next::Read);
+  CHECK(nextStep({.ownsRequest = true, .requestLive = true, .reachedLock = true, .commandSent = true,
+                  .followUpsLeft = 6}) == Next::Read);
+
+  // A resting read ends the request wherever it ended, whether or not a command went
+  // out: watching is for a bolt that is still travelling, and re-asking one that has
+  // come to rest is how a single request becomes a row of motions.
+  CHECK(nextStep({.ownsRequest = true, .requestLive = true, .reachedLock = true, .terminalRead = true,
+                  .boltMoving = true, .commandSent = true, .followUpsLeft = 6}) == Next::Nothing);
+  CHECK(nextStep({.ownsRequest = true, .requestLive = true, .reachedLock = true, .terminalRead = true,
+                  .followUpsLeft = 6}) == Next::Nothing);
+
+  // A session that never reached the lock says nothing about the bolt. Measured at the
+  // bench, two such attempts back to back cost 17.6 s each of scanning, so those are
+  // closed, not chased - even though nothing was written.
+  CHECK(nextStep({.ownsRequest = true, .requestLive = true, .reachedLock = false, .boltMoving = true,
+                  .followUpsLeft = 6}) == Next::Nothing);
+  // And a request whose deadline has passed stops being chased, in both kinds.
+  CHECK(nextStep({.ownsRequest = true, .requestLive = true, .requestExpired = true, .reachedLock = true,
+                  .boltMoving = true, .followUpsLeft = 6}) == Next::Nothing);
+  CHECK(nextStep({.ownsRequest = true, .requestLive = true, .requestExpired = true, .reachedLock = true,
+                  .boltMoving = true, .commandSent = true, .followUpsLeft = 6}) == Next::Nothing);
+
+  // The follow-up budget is per motion, not per attempt: a re-decide must not buy a
+  // fresh run of sessions, or only the 120 s deadline bounds the radio.
+  CHECK(nextStep({.ownsRequest = true, .requestLive = true, .reachedLock = true, .boltMoving = true,
+                  .followUpsLeft = 1}) == Next::Reconcile);
+  CHECK(nextStep({.ownsRequest = true, .requestLive = true, .reachedLock = true, .boltMoving = true,
+                  .commandSent = true, .followUpsLeft = 1}) == Next::Read);
+  CHECK(nextStep({.ownsRequest = true, .requestLive = true, .reachedLock = true, .boltMoving = true,
+                  .followUpsLeft = 0}) == Next::Nothing);
+  CHECK(nextStep({.ownsRequest = true, .requestLive = true, .reachedLock = true, .boltMoving = true,
+                  .commandSent = true, .followUpsLeft = 0}) == Next::Nothing);
+
+  // A read that does not carry the request can never move the bolt and can never
+  // retire what somebody else asked for. This is a poll landing while an actuation is
+  // in flight: it may keep watch, and that is all.
+  CHECK(nextStep({.requestLive = true, .reachedLock = true, .boltMoving = true, .followUpsLeft = 6}) == Next::Nothing);
+  CHECK(nextStep({.requestLive = true, .reachedLock = true, .terminalRead = true, .followUpsLeft = 6}) == Next::Nothing);
+  // With nobody asking, a poll that sees the bolt travelling is worth another look.
+  CHECK(nextStep({.reachedLock = true, .boltMoving = true, .followUpsLeft = 6}) == Next::Read);
+  CHECK(nextStep({.reachedLock = true, .terminalRead = true, .boltMoving = true, .followUpsLeft = 6}) == Next::Nothing);
+  CHECK(nextStep({.reachedLock = true, .boltMoving = true, .followUpsLeft = 0}) == Next::Nothing);
+
+  // The words a bench run reads out of the log for these two kinds.
+  CHECK(std::string_view(nextName(Next::Reconcile)) == "re-decide");
+  CHECK(std::string_view(nextName(Next::Read)) == "read");
+  CHECK(std::string_view(nextName(Next::Nothing)) == "none");
+}
 
 int main() {
   testRequestAdmission();
@@ -732,6 +803,7 @@ int main() {
   testPairingSlotPolicy();
   testSetupFinishGate();
   testBoltMotionPolicy();
+  testBoltFollowUpPolicy();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
