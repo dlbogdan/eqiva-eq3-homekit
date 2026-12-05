@@ -36,6 +36,12 @@ export interface EqivaJob {
   lockStatus: number;
   /** Whether this session wrote a COMMAND, as opposed to only reading the bolt. */
   commandSent: boolean;
+  /**
+   * Whether the session skipped the write because a read taken inside that same session
+   * said the bolt already sat where the request would put it. `commandSent:false` alone
+   * cannot say this: it also covers a session that never got to decide.
+   */
+  writeSkipped?: boolean;
   /** Whether the lock reported the bolt MOVING at any point during this session. */
   motionSeen: boolean;
   timingsMs: EqivaTimings;
@@ -79,6 +85,22 @@ export interface EqivaStatus {
   persistentLink: boolean;
   cccdMode: string;
   followUpInMs?: number;
+  /**
+   * Whether the pending follow-up may still command the bolt (`true`: nothing has been
+   * written for this request yet, so the next session reads and decides again) or only
+   * watches it (`false`: a command may already have been delivered, and repeating it is
+   * the thing that must not happen). Present whenever `followUpInMs` is.
+   */
+  followUpDecides?: boolean;
+  /**
+   * The request the board is working on and the last one it finished, both scoped to
+   * this boot (`bootId`). A receipt, not a counter: without it a verdict on screen could
+   * belong to somebody else's ask or to a later poll.
+   */
+  requestSeq?: number;
+  bootId?: number;
+  lastFinishedRequest?: number;
+  lastRequestVerdict?: string;
   /** Where the board lives on the home network, e.g. `http://10.9.30.144/`. */
   boardUrl?: string;
   /** Whether this answer came from a client on the board's own setup access point. */
@@ -90,7 +112,18 @@ export interface EqivaStatus {
    * answer.
    */
   lastJob: EqivaJob;
-  counters: { jobsRun: number; jobsFailed: number; jobsDropped: number };
+  counters: {
+    jobsRun: number;
+    jobsFailed: number;
+    jobsDropped: number;
+    /**
+     * `COMMAND` writes since boot, and writes skipped because a fresh read in that same
+     * session proved the bolt was already there. This is the pair that answers "was the
+     * bolt asked to move exactly once, or not at all" without listening for it.
+     */
+    commandsSent?: number;
+    writesSkipped?: number;
+  };
   memory?: {
     internalFree: number;
     internalLargestBlock: number;
@@ -104,6 +137,9 @@ export interface EqivaAck {
   queued?: boolean;
   message?: string;
   error?: string;
+  /** On an accepted lock/unlock: the request id this boot owns, and the boot it belongs to. */
+  requestSeq?: number;
+  bootId?: number;
   /** On /eqiva/forget: whether a credential is still stored afterwards. */
   registered?: boolean;
 }

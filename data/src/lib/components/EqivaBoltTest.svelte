@@ -107,21 +107,58 @@
 		}
 	}
 
+	/**
+	 * The arithmetic of "exactly one motion" and "no motion at all", from the board's own
+	 * counters rather than from ears at the door: `commandsSent` moves only when a
+	 * COMMAND reached the bolt, `writesSkipped` only when a read inside that same session
+	 * proved the bolt was already where the ask would put it.
+	 */
+	function receiptLine(receipt: { seq: number; sendsBefore: number }) {
+		const sends = status?.counters.commandsSent;
+		const skips = status?.counters.writesSkipped;
+		const delta = typeof sends === 'number' && receipt.sendsBefore >= 0 ? sends - receipt.sendsBefore : undefined;
+		const asked =
+			delta === undefined ? '' : delta === 0 ? 'no COMMAND sent' : `${delta} COMMAND${delta === 1 ? '' : 's'} sent`;
+		const skipped = status?.lastJob?.writeSkipped ? ', a fresh read said the bolt was already there' : '';
+		return (
+			`request #${receipt.seq} ${status?.lastRequestVerdict ?? 'no verdict'}` +
+			`${asked ? `, ${asked}` : ''}${skipped} (sends ${sends ?? '-'} / skips ${skips ?? '-'})`
+		);
+	}
+
+	// An accepted actuation answers with a request id owned by this boot. Waiting on that
+	// id, rather than on the job counters, is what keeps a verdict on this card about the
+	// tap that produced it: a poll, or somebody else's ask, moves the counters just the
+	// same. A boot id that moves mid-request means the answer is lost, not late.
+	async function awaitRequest(seq: number, boot: number | undefined, seconds = 120) {
+		const deadline = Date.now() + seconds * 1000;
+		while (Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 2000));
+			await refresh();
+			if (boot !== undefined && status?.bootId !== undefined && status.bootId !== boot) return 'rebooted';
+			if ((status?.lastFinishedRequest ?? 0) === seq) return 'finished';
+		}
+		return 'timeout';
+	}
+
 	/** What the last session actually did, in the order the facts arrive. */
-	function verdict(which: 'lock' | 'unlock') {
+	function verdict(which: 'lock' | 'unlock', receipt?: { seq: number; sendsBefore: number }) {
 		const job = status?.lastJob;
 		if (!job) return `${which}: the board has not run a session yet`;
 		const said = `lock said ${wireName(job.lockStatus)}`;
 		const want = which === 'lock' ? 1 : 0;
+		const facts = receipt ? ` | ${receiptLine(receipt)}` : '';
 		if ((status?.verifiedState ?? -1) === want) {
-			return `${which}: bolt is ${verified}${job.commandSent ? '' : ', and no command was needed'}`;
+			return `${which}: bolt is ${verified}${job.commandSent ? '' : ', and no command was needed'}${facts}`;
 		}
-		if (status?.inMotion) return `${which}: bolt still moving (${said}); the board is reading again`;
-		if (!job.commandSent) return `${which}: nothing was sent - ${said}`;
+		if (status?.inMotion) return `${which}: bolt still moving (${said}); the board is reading again${facts}`;
+		if (!job.commandSent) {
+			return `${which}: nothing was sent - ${said}${job.writeSkipped ? ', because a fresh read in that session found the bolt already there' : ''}${facts}`;
+		}
 		if (!job.motionSeen) {
-			return `${which}: the lock never reported the bolt moving - ${said}${fault ? ` (${explainEqivaError(fault)})` : ''}`;
+			return `${which}: the lock never reported the bolt moving - ${said}${fault ? ` (${explainEqivaError(fault)})` : ''}${facts}`;
 		}
-		return `${which}: the bolt moved and ended ${verified} - ${said}${fault ? ` (${explainEqivaError(fault)})` : ''}`;
+		return `${which}: the bolt moved and ended ${verified} - ${said}${fault ? ` (${explainEqivaError(fault)})` : ''}${facts}`;
 	}
 
 	async function act(which: 'lock' | 'unlock') {
@@ -129,13 +166,29 @@
 		note = `Sending ${which}…`;
 		error = '';
 		const prevJobs = status?.counters.jobsRun ?? 0;
+		const sendsBefore = status?.counters.commandsSent ?? -1;
 		try {
 			const ack = await eqivaAction(which);
-			note = ack.queued
-				? `${which} queued: the session runs on the board, then the bolt may take 5-15 s to start`
-				: (ack.message ?? 'not queued');
-			await awaitVerdict(prevJobs, which === 'lock' ? 1 : 0);
-			note = verdict(which);
+			if (!ack.queued) {
+				note = ack.message ?? `${which} was refused before it reached the worker`;
+				return;
+			}
+			if (ack.requestSeq) {
+				note = `${which} accepted as request #${ack.requestSeq}: the session runs on the board, then the bolt may take 5-15 s to start`;
+				const how = await awaitRequest(ack.requestSeq, ack.bootId ?? status?.bootId);
+				if (how === 'rebooted') {
+					note = `request #${ack.requestSeq}: the board restarted, so this boot has no answer for it`;
+				} else {
+					note = verdict(which, { seq: ack.requestSeq, sendsBefore }) +
+						(how === 'timeout' ? ' | no verdict within 120 s, and an unfinished request is not a pass' : '');
+				}
+			} else {
+				// Older firmware answers without a receipt: fall back to watching the job
+				// counters, and say so rather than presenting that as the same evidence.
+				note = `${which} queued (no request id from this board): the session runs on the board, then the bolt may take 5-15 s to start`;
+				await awaitVerdict(prevJobs, which === 'lock' ? 1 : 0);
+				note = verdict(which);
+			}
 		} catch (err) {
 			error = explainEqivaError(err instanceof Error ? err.message : String(err));
 			note = '';
@@ -200,6 +253,16 @@
 				{#if status.userId !== undefined}· user {status.userId}{/if}
 				· jobs {status.counters.jobsRun} run / {status.counters.jobsFailed} failed
 				{#if status.counters.jobsDropped}/ {status.counters.jobsDropped} dropped{/if}
+				{#if status.counters.commandsSent !== undefined}
+					· since boot: {status.counters.commandsSent} COMMAND {status.counters.commandsSent === 1 ? 'write' : 'writes'}
+					/ {status.counters.writesSkipped ?? 0} skipped by a fresh read
+				{/if}
+				{#if status.requestSeq}
+					· request #{status.requestSeq} outstanding{#if status.lastFinishedRequest}
+						, last was #{status.lastFinishedRequest}: {status.lastRequestVerdict ?? 'unknown'}{/if}
+				{:else if status.lastFinishedRequest}
+					· last request #{status.lastFinishedRequest}: {status.lastRequestVerdict ?? 'unknown'}
+				{/if}
 			{:else}
 				Reading the board…
 			{/if}
@@ -209,7 +272,7 @@
 			<p class="text-sm text-base-content/60">
 				last session: {lastJob.stage}
 				· lock said {wireName(lastJob.lockStatus)}
-				· {lastJob.commandSent ? 'command sent' : 'read only'}
+				· {lastJob.commandSent ? 'command sent' : lastJob.writeSkipped ? 'write skipped: the bolt was already there' : 'read only'}
 				· {lastJob.motionSeen ? 'motion seen' : 'no motion'}
 				{#if fault}· {explainEqivaError(fault)}{/if}
 				{#if lastJob.bleRssi !== undefined}· BLE {lastJob.bleRssi} dBm{/if}
@@ -218,7 +281,7 @@
 
 		{#if status?.followUpInMs}
 			<p class="text-sm text-base-content/60">
-				the board will read the lock again in {Math.ceil(status.followUpInMs / 1000)} s
+				the board will {status.followUpDecides === false ? 'read the lock again' : 'read and decide again for the request it never wrote'} in {Math.ceil(status.followUpInMs / 1000)} s
 			</p>
 		{/if}
 
