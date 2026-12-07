@@ -168,12 +168,14 @@ struct Result {
    * @brief A COMMAND was **not** written because a read inside this same session
    *        proved the bolt already sat where the request would put it.
    *
-   * This is the positive evidence for the one case `commandSent:false` cannot tell
-   * apart on its own: `commandSent:false` also covers a session that failed before
-   * deciding, and one that found the bolt `MOVING` and declined to fight it. Only
-   * `motion::alreadyAtTarget()` against a fresh authenticated read in this session
-   * may suppress a write, and when it does, this says so - so "the request cost a
-   * read and no motor sound" stays provable rather than assumed.
+   * Nothing sets this any more. The command session stopped reading before it
+   * moved (2026-12-05: an unanswered status question cost the door six seconds,
+   * twice, before the motor was told to turn), so no session decides to skip a
+   * write and `counters.writesSkipped` is expected to stay at zero. The field and
+   * its counter stay live on purpose: "not one motor command more than asked" is
+   * only assertable if the session can say which writes it did not send, and any
+   * future skip decision has to report through here rather than leave
+   * `commandSent:false` to be read as that.
    */
   bool writeSkippedForRead = false;
   /** The lock reported MOVING at some point during this session. */

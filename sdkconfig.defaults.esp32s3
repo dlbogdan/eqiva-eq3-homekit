@@ -11,14 +11,45 @@ CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
 # OTA-compatibility caveat.
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="with_ota_16mb.csv"
 
-# PSRAM is enabled to give the NimBLE + Wi-Fi + HomeSpan combination headroom,
-# but with a deliberately conservative allocation policy: small allocations,
-# which is what BLE and Wi-Fi drivers ask for, stay in internal RAM. Which
+# PSRAM is enabled to give the NimBLE + Wi-Fi + HomeSpan combination headroom.
+# The policy below sends the radio, TCP/IP and crypto stacks into it and keeps
+# everything else, including every small allocation, in internal RAM. Which
 # allocations actually leave internal RAM is measured, not assumed
-# (docs/eqiva/BENCH.md).
+# (docs/eqiva/BENCH.md "Memory": internalTotal, psramFree and taskStacks).
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_QUAD=y
 CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
 CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
-CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=n
+# See sdkconfig.defaults.tinys3 for the source references behind these four:
+# wifi_malloc/wifi_calloc and LwIP's mem_clib_malloc prefer SPIRAM first under
+# TRY_ALLOCATE_WIFI_LWIP (and that option also makes the Wi-Fi TX buffers
+# static), mbedTLS and the NimBLE host get their own switches, and the 32 KB
+# internal reserve above is the DMA pool esp_psram.c carves back out.
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+# Unexpected Maker S3 Wi-Fi stability workaround, same as sdkconfig.defaults.tinys3:
+# the 15 dBm TX power this family ships with leaves the access point in a state where
+# a station join is unstable (docs/eqiva/BUILD_RECORD.md, ProS3 bring-up: repeated
+# station-join failures at -76 dBm). The ProS3 shows the same behaviour as the TinyS3,
+# so the cap belongs in this layer too, not only in the bench one.
+CONFIG_EQIVA_WIFI_TX_POWER_15_DBM=y
+# Data cache: left at IDF's default 32 KB. Halving it to 16 KB was tried on
+# 2026-12-06 and measured to buy nothing, so it is deliberately NOT set here.
+# Same source, same toolchain, only this option differing: heap_init regions are
+# byte-identical (3FCAB180/0x3E590, 3FCE9710/0x5724, 3FCF0000/0x8000) at 16 KB and
+# at 32 KB, the 16 KB DRAM region at 0x3c000000 that
+# components/heap/port/esp32s3/memory_layout.c adds under the option never
+# appears in either, and the linker's D/IRAM segment does not move. Keeping 32 KB
+# also avoids the cache mismatch between an app and a bootloader that an
+# application-only update cannot fix. See docs/eqiva/BENCH.md, "Measured on the
+# ProS3, 2026-12-06".
+
+# Panic images to the `coredump` partition in with_ota_16mb.csv, read on the host
+# with `idf.py coredump-info`. Same reasoning as sdkconfig.defaults.tinys3.
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+# And the same pairing, measured there too: without this line the feature costs
+# 17,052 B of internal heap. Keeps both ESP32-S3 layers consistent - one line, the
+# numbers and the IDF caveat are in docs/eqiva/BENCH.md "Memory".
+CONFIG_ESP_PANIC_HANDLER_IRAM=n

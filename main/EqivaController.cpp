@@ -147,7 +147,9 @@ bool EqivaController::begin() {
                   "from HomeKit, an NFC tag or MQTT still actuates");
   }
 
-  if (!eqiva::ble::Runner::startHost()) {
+  // Keep the shared radio and internal heap available for Wi-Fi provisioning
+  // until an unregistered board actually has a pairing request.
+  if (m_store.lockCount() != 0 && !eqiva::ble::Runner::startHost()) {
     // Registration and diagnostics stay useful without the radio, and the
     // failure is reported rather than retried behind the caller's back.
     ESP_LOGE(TAG, "NimBLE host did not start; lock sessions will report RadioUnavailable");
@@ -362,6 +364,9 @@ void EqivaController::handleJob(const Job &job) {
   eqiva::ble::Budget budget;
 
   if (action == eqiva::ble::Action::Pair) {
+    if (!eqiva::ble::Runner::hostStarted()) {
+      eqiva::ble::Runner::startHost();
+    }
     const eqiva::ble::Result result =
         m_runner.run(address, action, eqiva::Credentials{}, budget, &cardKey, name, &newUserKey);
     applyResult(job, result);
@@ -388,8 +393,10 @@ void EqivaController::handleJob(const Job &job) {
   }
 
   // One session for the whole request. Inside the connection it already holds,
-  // the session reads where the bolt is and only writes COMMAND when that read
-  // says the bolt is not where it is being asked to go - see `eqiva::ble::Action`.
+  // the session writes COMMAND straight away and then reads for the position that
+  // command was meant to produce - see `eqiva::ble::Action`. It does not ask
+  // where the bolt is first: that question costs up to 12 s when the lock is
+  // quiet, and the answer was only ever used to decide not to move.
   // Reading in a session of its own cost another 5-8 s and began with a scan for
   // a lock that had stopped advertising because we were just connected to it, so
   // a person's request arrived as `scan/peer-not-found` after a good read.
@@ -511,10 +518,10 @@ void EqivaController::applyResult(const Job &job, const eqiva::ble::Result &resu
   }
 
   // A bolt that has been asked once is watched, never asked a second time: a COMMAND
-  // issued mid-motion risks a motion nobody asked for. A bolt that has *not* been
-  // asked - the first read said `MOVING`, or the lock would not name a position - is
-  // re-decided inside the same request, which is the difference between waiting for a
-  // resting read and quietly closing a request that was never sent.
+  // issued mid-motion risks a motion nobody asked for. Only a session that never got
+  // as far as writing is re-decided inside the same request, and that is now the whole
+  // of it: since the command stopped being preceded by a read, a session that reaches
+  // the lock writes whatever the bolt was doing.
   if (result.statusValid) {
     // First the question the read answers about the lock itself: can it see its bolt
     // at all? Everything else here assumes it can.
@@ -806,8 +813,10 @@ EqivaController::Snapshot EqivaController::snapshot() const {
   copy.heapInternalLowWater = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
   if (m_task != nullptr) {
     // ESP-IDF reports the high-water mark in bytes, not words, and the worker
-    // stack is kWorkerStackWords * 4 = 16,384 bytes: measured 11.6-11.9 KB free
-    // through registration and both actuations, so about 71 % never touched.
+    // stack is kWorkerStackWords * 4 = 12,288 bytes: the marks BENCH carries
+    // (11,476-12,796 B free of the previous 16,384) are what that cut was made
+    // from. `taskStacks` on /eqiva/status now reports the same figure for every
+    // task, which is where the next one comes from.
     copy.workerStackFreeBytes = uxTaskGetStackHighWaterMark(m_task);
   }
   // The three figures that separate "the lock would not answer" from "this board

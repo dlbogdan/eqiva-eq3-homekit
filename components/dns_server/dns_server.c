@@ -23,10 +23,7 @@
 #define DNS_PORT (53)
 #define DNS_MAX_LEN (256)
 
-#define OPCODE_MASK (0x7800)
-#define QR_FLAG (1 << 7)
 #define QD_TYPE_A (0x0001)
-#define ANS_TTL_SEC (300)
 
 static const char *TAG = "example_dns_redirect_server";
 
@@ -70,38 +67,33 @@ struct dns_server_handle {
     Parse the name from the packet from the DNS name format to a regular .-seperated name
     returns the pointer to the next part of the packet
 */
-static char *parse_dns_name(char *raw_name, char *parsed_name, size_t parsed_name_max_len)
+static char *parse_dns_name(char *raw_name, const char *end, char *parsed_name, size_t capacity)
 {
-
     char *label = raw_name;
-    char *name_itr = parsed_name;
-    int name_len = 0;
-
-    do {
-        int sub_name_len = *label;
-        // (len + 1) since we are adding  a '.'
-        name_len += (sub_name_len + 1);
-        if (name_len > parsed_name_max_len) {
+    size_t written = 0;
+    while (label < end) {
+        size_t length = (uint8_t)*label++;
+        if (length == 0) {
+            parsed_name[written] = '\0';
+            return label;
+        }
+        if (written != 0 && written < capacity - 1) {
+            parsed_name[written++] = '.';
+        }
+        if (length > 63 || length > (size_t)(end - label) || length >= capacity - written) {
             return NULL;
         }
-
-        // Copy the sub name that follows the the label
-        memcpy(name_itr, label + 1, sub_name_len);
-        name_itr[sub_name_len] = '.';
-        name_itr += (sub_name_len + 1);
-        label += sub_name_len + 1;
-    } while (*label != 0);
-
-    // Terminate the final string, replacing the last '.'
-    parsed_name[name_len - 1] = '\0';
-    // Return pointer to first char after the name
-    return label + 1;
+        memcpy(parsed_name + written, label, length);
+        written += length;
+        label += length;
+    }
+    return NULL;
 }
 
 // Parses the DNS request and prepares a DNS response with the IP of the softAP
 static int parse_dns_request(char *req, size_t req_len, char *dns_reply, size_t dns_reply_max_len, dns_server_handle_t h)
 {
-    if (req_len > dns_reply_max_len) {
+    if (req_len < sizeof(dns_header_t) || req_len > dns_reply_max_len) {
         return -1;
     }
 
@@ -115,72 +107,49 @@ static int parse_dns_request(char *req, size_t req_len, char *dns_reply, size_t 
              ntohs(header->id), ntohs(header->flags), ntohs(header->qd_count));
 
     // Not a standard query
-    if ((header->flags & OPCODE_MASK) != 0) {
+    if ((ntohs(header->flags) & 0xF800) != 0 || ntohs(header->qd_count) != 1) {
         return 0;
     }
 
     // Set question response flag
-    header->flags |= QR_FLAG;
-
-    uint16_t qd_count = ntohs(header->qd_count);
-    header->an_count = htons(qd_count);
-
-    int reply_len = qd_count * sizeof(dns_answer_t) + req_len;
-    if (reply_len > dns_reply_max_len) {
-        return -1;
-    }
-
-    // Pointer to current answer and question
-    char *cur_ans_ptr = dns_reply + req_len;
+    header->flags = htons(0x8400 | (ntohs(header->flags) & 0x0100)); // response, authoritative, preserve RD
+    header->an_count = header->ns_count = header->ar_count = 0;
     char *cur_qd_ptr = dns_reply + sizeof(dns_header_t);
     char name[128];
-
-    // Respond to all questions based on configured rules
-    for (int qd_i = 0; qd_i < qd_count; qd_i++) {
-        char *name_end_ptr = parse_dns_name(cur_qd_ptr, name, sizeof(name));
-        if (name_end_ptr == NULL) {
-            ESP_LOGE(TAG, "Failed to parse DNS question: %s", cur_qd_ptr);
-            return -1;
+    char *fields = parse_dns_name(cur_qd_ptr, dns_reply + req_len, name, sizeof(name));
+    if (!fields || (size_t)(dns_reply + req_len - fields) < sizeof(dns_question_t)) {
+        return -1;
+    }
+    dns_question_t question;
+    memcpy(&question, fields, sizeof(question));
+    // Echo the question only. An EDNS record in the request isn't an answer.
+    size_t reply_len = fields + sizeof(question) - dns_reply;
+    if (ntohs(question.type) != QD_TYPE_A || ntohs(question.class) != 1) {
+        return reply_len; // No IPv6 or HTTPS records on this IPv4 setup AP.
+    }
+    for (int i = 0; i < h->num_of_entries; ++i) {
+        const dns_entry_pair_t *rule = &h->entry[i];
+        if (strcmp(rule->name, "*") != 0 && strcmp(rule->name, name) != 0) {
+            continue;
         }
-
-        dns_question_t *question = (dns_question_t *)(name_end_ptr);
-        uint16_t qd_type = ntohs(question->type);
-        uint16_t qd_class = ntohs(question->class);
-
-        ESP_LOGD(TAG, "Received type: %d | Class: %d | Question for: %s", qd_type, qd_class, name);
-
-        if (qd_type == QD_TYPE_A) {
-            esp_ip4_addr_t ip = { .addr = IPADDR_ANY };
-            // Check the configured rules to decide whether to answer this question or not
-            for (int i = 0; i < h->num_of_entries; ++i) {
-                // check if the name either corresponds to the entry, or if we should answer to all queries ("*")
-                if (strcmp(h->entry[i].name, "*") == 0 || strcmp(h->entry[i].name, name) == 0) {
-                    if (h->entry[i].if_key) {
-                        esp_netif_ip_info_t ip_info;
-                        esp_netif_get_ip_info(esp_netif_get_handle_from_ifkey(h->entry[i].if_key), &ip_info);
-                        ip.addr = ip_info.ip.addr;
-                        break;
-                    } else if (h->entry[i].ip.addr != IPADDR_ANY) {
-                        ip.addr = h->entry[i].ip.addr;
-                        break;
-                    }
-                }
-            }
-            if (ip.addr == IPADDR_ANY) {    // no rule applies, continue with another question
+        esp_ip4_addr_t ip = rule->ip;
+        if (rule->if_key) {
+            esp_netif_ip_info_t info;
+            if (esp_netif_get_ip_info(esp_netif_get_handle_from_ifkey(rule->if_key), &info) != ESP_OK) {
                 continue;
             }
-            dns_answer_t *answer = (dns_answer_t *)cur_ans_ptr;
-
-            answer->ptr_offset = htons(0xC000 | (cur_qd_ptr - dns_reply));
-            answer->type = htons(qd_type);
-            answer->class = htons(qd_class);
-            answer->ttl = htonl(ANS_TTL_SEC);
-
-            ESP_LOGD(TAG, "Answer with PTR offset: 0x%" PRIX16 " and IP 0x%" PRIX32, ntohs(answer->ptr_offset), ip.addr);
-
-            answer->addr_len = htons(sizeof(ip.addr));
-            answer->ip_addr = ip.addr;
+            ip = info.ip;
         }
+        if (ip.addr == IPADDR_ANY || reply_len + sizeof(dns_answer_t) > dns_reply_max_len) {
+            continue;
+        }
+        const dns_answer_t answer = {
+            .ptr_offset = htons(0xC000 | sizeof(dns_header_t)), .type = question.type,
+            .class = question.class, .ttl = 0, .addr_len = htons(sizeof(ip.addr)), .ip_addr = ip.addr
+        };
+        memcpy(dns_reply + reply_len, &answer, sizeof(answer));
+        header->an_count = htons(1);
+        return reply_len + sizeof(answer);
     }
     return reply_len;
 }
@@ -219,6 +188,10 @@ void dns_server_task(void *pvParameters)
             ESP_LOGE(TAG, "Socket unable to bind: errno %d", errno);
         }
         ESP_LOGI(TAG, "Socket bound, port %d", DNS_PORT);
+        // Probe, 2026-12-06: this is the point where the task died with a 4096 B
+        // stack, so its headroom is reported here whether or not a query arrives.
+        ESP_LOGI(TAG, "dns_server stack after setup: %lu B of its stack still unused",
+                 (unsigned long) uxTaskGetStackHighWaterMark(NULL));
 
         while (handle->started) {
             ESP_LOGI(TAG, "Waiting for data");
@@ -256,6 +229,11 @@ void dns_server_task(void *pvParameters)
                         ESP_LOGE(TAG, "Error occurred during sending: errno %d", errno);
                         break;
                     }
+                    // Probe, 2026-12-06: this task overflowed its stack on the bench
+                    // (see docs/eqiva/BUILD_RECORD.md), so the headroom is now read
+                    // off the device instead of guessed at.
+                    ESP_LOGI(TAG, "dns_server stack: %lu B of its stack still unused",
+                             (unsigned long) uxTaskGetStackHighWaterMark(NULL));
                 }
             }
         }
@@ -278,10 +256,16 @@ dns_server_handle_t start_dns_server(dns_server_config_t *config)
     handle->num_of_entries = config->num_of_entries;
     memcpy(handle->entry, config->item, config->num_of_entries * sizeof(dns_entry_pair_t));
 
+    // 8192, not the example's 4096: measured on the bench on 2026-12-06 this task
+    // overflowed its 4096 B stack (canary check, method 2) and panicked the board
+    // every boot while unprovisioned - the log shows "Socket created" and no
+    // "Socket bound", so it died in the socket setup. The captive portal is the
+    // only way to provision a board, so this crash blocks everything else. See
+    // docs/eqiva/BUILD_RECORD.md and BENCH.md "Measured on the ProS3, 2026-12-06".
 #ifndef CONFIG_FREERTOS_UNICORE
-    xTaskCreatePinnedToCore(dns_server_task, "dns_server", 4096, handle, 5, &handle->task, 1);
+    xTaskCreatePinnedToCore(dns_server_task, "dns_server", 8192, handle, 5, &handle->task, 1);
 #else
-    xTaskCreate(dns_server_task, "dns_server", 4096, handle, 5, &handle->task);
+    xTaskCreate(dns_server_task, "dns_server", 8192, handle, 5, &handle->task);
 #endif
     return handle;
 }

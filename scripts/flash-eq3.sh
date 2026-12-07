@@ -186,8 +186,11 @@ fi
 # ---------------------------------------------------------------------------
 
 if [ -z "$PORT" ]; then
-  PORT=$(ls /dev/cu.usbmodem* 2>/dev/null | head -1 || true)
-  [ -n "$PORT" ] || { echo "no /dev/cu.usbmodem* device; plug the board in or pass --port" >&2; exit 1; }
+  # The S3 bench boards enumerate as USB-Serial-JTAG (`usbmodem`); a classic ESP32
+  # board on a bridge chip does not - the PICO-D4 bench board shows up as
+  # /dev/cu.wchusbserial*, and CP210x/FTDI boards as usbserial*/SLAB*.
+  PORT=$(ls /dev/cu.usbmodem* /dev/cu.usbserial* /dev/cu.wchusbserial* /dev/cu.SLAB* 2>/dev/null | head -1 || true)
+  [ -n "$PORT" ] || { echo "no serial device; plug the board in or pass --port" >&2; exit 1; }
 fi
 
 # Resolve the real toolchain commands (an activation leaves idf.py as an alias or
@@ -241,6 +244,17 @@ else
   TOOL=("$PY" -m esptool)
 fi
 
+# Chip and entry reset follow the build's own target, not the board name. The S3
+# bench boards are on USB-Serial-JTAG, where `usb_reset` is the only reliable way
+# in; a classic ESP32 on a UART bridge is entered by the DTR/RTS auto-download
+# circuit, which is `default_reset` and nothing else.
+CHIP=$(sed -n 's/^CONFIG_IDF_TARGET="\(.*\)"$/\1/p' "$SDKCONFIG" | head -1)
+[ -n "$CHIP" ] || { echo "no CONFIG_IDF_TARGET in $SDKCONFIG" >&2; exit 1; }
+case $CHIP in
+  esp32) BEFORE=default_reset ;;
+  *)     BEFORE=usb_reset ;;
+esac
+
 echo "flashing to $PORT: ${PARTS[*]}"
 # --after watchdog_reset, never hard_reset: on the S3's USB-Serial-JTAG the modem
 # lines are boot strapping (DTR drives IO0), and a hard reset there has caused
@@ -249,8 +263,8 @@ echo "flashing to $PORT: ${PARTS[*]}"
 # from there; the log path is absolute to keep that harmless.
 (
   cd "$BUILD"
-  "${TOOL[@]}" --chip esp32s3 -p "$PORT" -b "$BAUD" \
-    --before usb_reset --after watchdog_reset --connect-attempts 3 \
+  "${TOOL[@]}" --chip "$CHIP" -p "$PORT" -b "$BAUD" \
+    --before "$BEFORE" --after watchdog_reset --connect-attempts 3 \
     write_flash $ARGS "${PARTS[@]}"
 ) >"$LOG_DIR/${TARGET}_flash.log" 2>&1 || {
   tail -15 "$LOG_DIR/${TARGET}_flash.log" >&2

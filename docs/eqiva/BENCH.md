@@ -1,6 +1,6 @@
 # Milestone 1 bench plan and results
 
-Bench observations through check 40. Use [FIELD.md](FIELD.md) for the procedure
+Bench observations through check 41. Use [FIELD.md](FIELD.md) for the procedure
 and [PLAN.md](PLAN.md) for the open lock-reliability tests.
 
 ## Setup to record once
@@ -49,9 +49,17 @@ build produced. Two facts it exists to handle, both measured on the live board
   script refuses to push an image whose version equals what the board already
   reports: after such a push the only evidence anything changed is the slot flipping,
   and a second push flips it back. Tag what you push.
-- TinyS3's web image is padded to 1,835,008 bytes. Its byte length measures
-  transfer size, not filesystem use. An interrupted web push can leave the UI
-  unavailable because the partition is erased before the upload completes.
+- TinyS3's web image is padded to the size of its partition - 1,835,008 bytes until
+  2026-12-06, 917,504 B since `with_ota_8mb.csv` was rebalanced. Either way its byte
+  length measures transfer size, not filesystem use: the bundle inside it is 165,901 B
+  in 6 files. Since 2026-12-06 the default push sends only the files whose SHA-256
+  differs (`GET /eqiva/webassets`, then `POST /ota/file?path=…`, each written to
+  `<path>.part` and renamed into place); `--full-web` still rewrites the partition, and
+  that route still erases it before the upload completes, which is how a push can leave
+  the UI unavailable. Per-file pushing has not been measured on a board yet;
+  `scripts/webassets-eq3.sh` answers the question without pushing (digest of the board
+  vs digest of `data/dist`, then the per-file verdict), and it exits 0/1/2 so a run can
+  use it as a precondition.
 
 `flash-eq3.sh` exists because the short form of the command loses the web assets:
 it builds with `idf.py build` rather than `app` (only `build` regenerates the
@@ -250,6 +258,7 @@ What the numbers say:
 | 38 | What the board was asked, what it wrote, and what it decided to do next are three separate facts it can name | For a request from a named actor, the only thing that may skip a `COMMAND` is `motion::alreadyAtTarget()` against a read taken inside that same authenticated session, and the board must say afterwards which of the two happened: `commandsSent` and `writesSkipped` move apart, and `lastJob.writeSkipped` names the session. A request whose first read answers `MOVING` is not finished - it is re-decided in a fresh session carrying the same request id, inside the original 120 s deadline and the original follow-up budget - while a request whose write may already have been delivered is only ever watched with reads. Request the position the lock itself just reported and `commandsSent` must stay flat while `writesSkipped` moves by one; request the opposite position and `commandsSent` must move by exactly one | host-verified 2026-12-05 (host suite **291 checks / 0 failures**; `testBoltFollowUpPolicy` holds 21 of them and fails 3 when the previous always-read behaviour is put back), TinyS3 `app` compiles against it. Five defects this closes, all found by reading the path rather than by a run: (a) the runner's `MOVING` branch promises "the caller re-reads shortly and asks **again** once the bolt is at rest", and the caller did not - its follow-up was a bare status read that could report where the bolt had got to but never put it right, so a request that had never written anything closed as `failed`; (b) that follow-up set `awaitRead`, so a poll landing in the window could retire somebody else's request; (c) a HomeKey tap on a registered lock reached the bolt only if `hkGpioControlledState` or `hkDumbSwitchMode` happened to be on - GPIO switches were gating the motor; (d) the worker re-publishes an accepted target as `LOCK_TARGET_STATE_CHANGED`, and `setTargetState`'s cached-equality return swallowed exactly the requests whose cached state already agreed with the ask, which is the key-turned case the plan names; (e) `hkDumbSwitchMode` wrote `m_currentState = m_targetState` for a lock whose position is measured, putting an unconfirmed position in front of HomeKit - that mode is now gone from the fork outright, see 39. **Measured at the board 2026-12-05**, on `eqiva-bolt-decide-2026-12-05-1-` (slot `app1`, bootId 880938609, OTA over HTTP, bolt at rest and unlocked, `autoActuation:false`): the skip half passed. `request-eq3.sh decide` asked for the position the lock itself had just read and the board answered `sends=0/skips=1 … wrote=skipped … total=5286ms`, verdict `verified` - so the cached-equality return was bypassed (cache said unlocked, the ask said unlock, and the request still reached a fresh authenticated session at the lock, `notify=3`), and that session decided no `COMMAND` at the bolt rather than at the cache. `poll` alongside it: a status read admitted nothing, closed nothing, `seq` stayed 0, `jobsRun` 2->3. **Still not measured:** that the opposite ask costs exactly one movement (`sends=` +1) - needs a witness at the door; that a re-decide really commands a bolt that has come to rest, and how long after the `MOVING` read; a HomeKey tap at all (no reader: `nfcReaderType:3`); and what Apple Home and Home Assistant show while a request is being re-decided. What has to be watched - that a re-decide really commands a bolt that has come to rest and how many seconds after the `MOVING` read it does it, that `decide` costs no motor sound, that the witnessed opposite request shows `sends=` +1 and one movement, and what Apple Home and Home Assistant display while a request is being re-decided. Bench entries: `request-eq3.sh decide` (safe half, no bolt gate - passed on the live board) and `one <l|u>` (the movement half, with a witness), both now printing `wrote=… sends=…/skips=…` |
 | 39 | The fork cannot report a position no hardware confirmed, because it has no knob that says "the state is its own truth" | `hkDumbSwitchMode` (upstream's "dumb switch": the HomeKit lock service is a facade with no bolt behind it) must not be reachable from this fork's config surface, must not appear in the field table, and must not decide whether a bolt is asked to move | removed from the fork 2026-12-05, off `main/LockManager.cpp`, not off a run. Why it exists upstream: that board is an NFC HomeKey **reader**, so its lock service has no bolt and "don't validate the state against hardware" is the right answer; it is `HK_DUMB_SWITCH_MODE true` in `main/include/defaults.h`, with the same `true` inherited here. What carried it, all now deleted: the default macro, the `actions_config_t` member, the `kConfigFields` entry (`kFieldCount` 97 -> 96), the `hkDumbSwitchMode` type in `data/src/lib/types/api.ts`, the whole "Dummy" panel in `AppActions.svelte` (its momentary controls stay, under a "Momentary" heading), and the `HW_ACTION` dummy branch in `setTargetState` - the branch that also set `m_currentState = m_targetState`. **One real behaviour change, for GPIO-only users:** `startMomentaryTimerIfNeeded` let this flag bypass its own "no action pin" gate (`(gpioActionMomentaryEnabled \| gpioActionPin) == 255`), so a board with `gpioActionPin: 255` could run the momentary re-lock on the *state* alone; the timer now runs only when an action pin is configured. Likewise a HomeKey tap now publishes `HW_ACTION` only if `hkGpioControlledState`, where dumb mode used to publish it unconditionally. **Was it live here:** no - `GET /config?type=actions` on the bench board answered `hkDumbSwitchMode: false`, `gpioActionPin: 255`, `hkGpioControlledState: true`, `gpioActionMomentaryEnabled: 0`, `nfcReaderType: 3` (none), so neither fabrication path ran on this board and this removal closes a latent defect, not one that fired here; it also means **not measured**: the removed paths were never exercised, so their absence cannot be shown by a run, only by their absence from the source. **Mixed-version behaviour, read from the source and not run:** the key survives in the stored NVS blob until the actions section is next written - `findField` has no entry for it, so it is skipped - and a stale web bundle that still posts it is refused up front by `validateRequest` (`"hkDumbSwitchMode" is not a valid configuration key`), not applied and not ignored. TinyS3 `app` builds and the host suite is unchanged at 291 checks / 0 failures |
 | 40 | A battery change at the door: one request either reaches a terminal position or says why it cannot, no opposite `COMMAND` is written for one person's presses, and a board restart names its reason over the network | **measured 2026-12-05, owner-swap plus a witnessed second swap, and it fails on all three clauses.** Sequence, from `/tmp/eqiva/ws_battery_watch.log` (board log over `/ws`) and `/tmp/eqiva/both_directions.log`: cells out → `scan/peer-not-found` twice, `connect to 00:1a:22:18:44:e2 within 1500 ms failed: timeout`, 9 scan passes, with the worker still alive (`jobsRun` advancing) — so neither the `radio-unavailable` latch nor `connect could not start: no-memory` was involved at that point. Cells in, then presses from HomeKit and from HTTP. **What the lock answered:** every read of STATUS_INFO was `75:01:00:00` → position `Unknown`, for over 20 minutes; `STATUS_CHANGED (0x05)` appeared **twice** in the whole capture. **What the board did with it:** 8 `COMMAND`s written, 4 LOCK and 4 UNLOCK, each one logged `COMMAND … sent from UNKNOWN`, because `motion::alreadyAtTarget(cmd, Unknown)` is false; 33 sessions, of which 25 were plain reads (`close/ok`) and 5 ended `command/actuation-failed` or `command/timeout` after holding the single worker for `total=60,851–67,395 ms`. `Request #2: superseded`, and `#1`, `#3`, `#4` all `expired` at the 120 s deadline. That is the outage the owner saw: no press ever settles, and a reboot clears the queue and the request record, which is exactly why it "started working normally" afterwards. **Not established:** whether the bolt physically travelled at all — the owner was not at the door, and the inference that it did not rests on the two `STATUS_CHANGED` reports and the position still `Unknown` a quarter of hour later. **A comparison that rules two theories out:** the session at 08:21:15, just after the *first* swap, did move the bolt — `cmd=1 motion=1 action=12499 ms notify=100 raw=75:81:0B:00` → `Locked`. It polled *faster* (8 reads/s) than the failures (5.6/s), so read rate is not the cause, and `batteryLow` was set in the answer of the session that worked and clear in the ones that did not. What differs is the lock: after the second swap no command has moved it, in either direction, which points at the lock needing a manual turn to re-home — **not tested, and it is the first thing to test at the door.** **Separate fault found in the same capture: the board rebooted itself three times** (08:20:37, noticed by the owner; 09:02:16 and 09:06:21, inside the capture), each time mid-session while watching a commanded bolt, 3.7 s after its last log line, with no WARN or ERROR anywhere before it, and nothing over the network saying why. See the Memory table: the same boot's internal low water went 39,828 B → 13,620 B, and the next boot reached 1,068 B. **Diagnostics landed with this row** (compiled, not yet pushed to the board): `esp_reset_reason()` as a token on `/eqiva/status` (`resetReason`, `resetUnexpected`) and in the `sysinfo` frame (`reset_reason`, `reset_unexpected`) plus the boot log line, because the `/ws` backlog does not exist until the web server is up and cannot carry that line; `bleHostUp` (the latched `hostUp()` in `runner.cpp`, which nothing clears — `Runner::startHost()` runs once at `EqivaController.cpp:150`), `jobQueueBacklog` (`uxQueueMessagesWaiting`, depth 8, the one reason `enqueueReconcile` refuses a press) and `lastJobAgeMs` on `/eqiva/status`; a `position=` line for every STATUS_INFO instead of only the session's last one; and `heap=`/`low=` on the session summary line with an error below 8,192 B. `scripts/_eq3.sh` prints `host=`, `queue=`, `age=`, `boot=` and `reset=`. **Still open, and deliberately not changed by this row:** the policy — a bounded `Unknown` streak instead of a 60 s deadline-decided watch, real spacing between `STATUS_REQUEST`s, and never answering an in-flight `COMMAND` with the opposite one. PLAN 1U/2U stay open until the lock is re-homed and one clean request in each direction is seen |
+| 41 | `COMMAND` goes out before anything is asked of the lock, so a press costs one link setup and not a link setup plus a status answer that may never arrive | The command is written as soon as the session is open; the session then watches for the position that command was meant to produce. Nothing may skip a write, `writesSkipped` stays at 0, and a command can reach a bolt already travelling | changed 2026-12-05 on the owner's instruction: at the door, press-to-motor had grown to several seconds. The wait is the pre-write read — `messageMs` is 6 s per attempt, twice, paid in full whenever the lock does not answer the question, and a session that gets no answer then fails into a re-decide 5 s later in a *fresh* connection. Bought back: that wait, ~0.1–0.3 s when the lock answers and 12 s plus a reconnect when it does not. Given up, stated rather than discovered later: a request for the position the bolt already holds now costs a real `COMMAND` and a possible redundant motion; the "do not fight a bolt mid-motion" guard is gone; `eqivaPolicy::Next::Reconcile` survives only for a session that never reached the write. Kept: the verdict comes only from the lock — `sendCommandAndWatch` still watches for the position the command was meant to produce, and only a report naming it settles a request `verified`, with `motion::observe` now called at `before = Unknown`, which leaves an unchanged bolt `never-moved` instead of proof. This supersedes the skip half of 6 and 38: `request-eq3.sh decide` now asserts exactly one `COMMAND` with `writesSkipped` flat, and stands behind `--bolt-ok` because it moves the bolt. Off-door: host suite **336 checks / 0 failures**, TinyS3 `app` builds (`0x1e44c0` B, 37 % free in its slot). **Not measured:** the one thing this change exists for — press-to-motor at the door, before and after |
 **Check 33, the update itself, 2026-12-04.** It landed: the board now answers
 `sysinfo.version` = `eqiva-bolt-motion-2026-12-04-di`, running `app1`, uptime back to
 seconds, and serves the new bundle (`index-CSJtlKIT.js` et al, matched against
@@ -325,6 +334,47 @@ position changes. Still open from this check: the session policy (a bounded
 the run above produced six 60 s command sessions inside nine minutes), the
 internal-RAM path, and a crash report that survives without a cable.
 
+**Check 41, that same evening, and `rc=15` is not a heap symptom.** Read from the vendored
+NimBLE (`components/bt/host/nimble/nimble/nimble/host/src/ble_gap.c`), `ble_gap_disc_ext_validate`
+has exactly one path that returns 15 — `BLE_HS_EBUSY`, returned when `ble_gap_conn_active()` is
+true — so every `rc=15` in this project's logs, including the low-heap one in check 40, means a
+**connection procedure was still in flight**, not that the allocator had failed. The bench console
+of 21:42:45 shows the whole sequence, and the sequence is ours:
+
+```
+21:42:45 [E][NimBLE]  ble_gap_disc_ext_validate rc=15
+21:42:45 [E][EqivaBle] scan could not start
+21:42:45 [W][EqivaBle] 00:1a:22:18:44:56 not seen within 10000 ms over 0 scan passes
+21:42:45 [I][EqivaBle] status ... -> scan/peer-not-found total=1517ms scan=13ms connect=0ms
+```
+
+`connectPeer()` cancels its direct connect with `ble_gap_conn_cancel()` and returns; that call is
+a request, and the host clears its in-flight flag when the controller answers a few milliseconds
+later. `run()` then calls `scanPeer()` immediately, GAP refuses, and the session reports
+`scan/peer-not-found` for a lock that was never listened for — 13 ms and 0 passes of a 10 s
+budget. That is the shape of "hit and miss" at the door, and it has nothing to do with signal:
+that same session window carried RSSI −51…−59 dBm and 8 clean sessions out of 10.
+
+Three changes, all on the board as of 22:07:53, and the reason a failed connect was invisible:
+
+- GAP is now given up to 1 s to unwind after a cancelled connect before anything else is asked of
+  it, and a scan that is refused is retried up to four times when the reason is one that clears by
+  itself (`gap-busy`, `gap-already`, `preempted`, `try-again`). Refusal class, retry rule and the
+  reporting decision live in `components/eqiva/include/eqiva/gap.hpp` and are host-checked (the
+  suite is at 355 checks, 0 failures).
+- A scan that never ran is reported as `scan/radio-unavailable`, never as `peer-not-found`. The
+  page already renders that token, so nothing new is needed on the front end.
+- The connect failure reason moved from `LOGD` to `LOGI`: at log level 3 it was not being printed
+  at all, which is why the 9,698 ms session at 21:46:47 ended `connect/connect-failed` with no
+  reason recorded anywhere. On the new build the same line appears:
+  `connect to 00:1a:22:18:44:56 within 1500 ms failed: no response` (22:07:58, and that session
+  then scanned, connected and ended `locked=1`).
+
+What is **not** established: whether the refusal caused any of the door board's panics — it is a
+session failure, not a memory event. What is established is that the log blamed the lock for our
+own GAP race, and that the real absence case is now distinguishable: the honest full-budget
+failure looks like `not seen within 10000 ms over 9 scan passes`, `scan=10169 ms`.
+
 Rollback's confirm decision was taken automatically as expected: the new image booted
 and was marked valid without being asked, because `verifyOta()` is arduino-esp32's weak
 `return true`. So the fallback covers a corrupt image only — still untested against a
@@ -387,12 +437,182 @@ Same sequence, three configurations, as the brief requires:
 ## Memory
 
 Reported by `/eqiva/status` under `memory`: internal free, largest internal
-block, internal low water since boot, and the BLE worker's minimum free stack.
+block, internal low water since boot, the internal total the allocator was
+handed, PSRAM free and largest PSRAM block, the BLE worker's minimum free stack,
+and `taskStacks` - every live task's minimum free stack, worst headroom first.
 All values are bytes on ESP-IDF — including the stack, whose field used to be
 called `workerStackFreeWords` and is now `workerStackFreeBytes`, because
-`uxTaskGetStackHighWaterMark()` returns bytes there. The worker stack is 16,384
-bytes. A milestone is only closed if the low water does not fall between runs and
-the worker never drops below 1 KiB free.
+`uxTaskGetStackHighWaterMark()` returns bytes there. A task that has already
+deleted itself is not in that list, so the transient ones (`ota_task`,
+`wifi_save_task`, `eth_save_task`, `ap_start`, `ap_off`, `ap_watch`, `hs_cmd`)
+log their own mark with `task <name> ends with N B of its stack unused` when
+they finish. A milestone is only closed if the low water does not fall between
+runs and no task ends below 1 KiB free.
+
+### The 2026-12-06 RAM change, and what it was measured against
+
+Nothing here was measured on a board yet — the numbers are linker-map figures
+from `idf.py size` on `build-ram-tinys3` against `build-tinys3`, both from this
+tree. The board rows are what close it.
+
+One table, both sides of the trade, from `idf.py size` on the two maps (`esp_idf_size`, IDF v5.5.5, target esp32s3). The RAM did not appear out of nothing: it is code that stopped being copied into D/IRAM at load time and now executes from flash.
+
+| Build | Static D/IRAM | Used Flash (`.text` + `.rodata`) | app .bin |
+| --- | --- | --- | --- |
+| baseline: `sdkconfig.defaults` + `.tinys3`, `build-tinys3` | 173,659 B of 341,760 (50.8 %) | 1,829,913 B (1,524,048 + 305,312) | 1,983,680 B |
+| the switches below + the diagnostics + the two web-asset routes, coredump **off** | 144,787 B (42.4 %) — 28,872 B back to the heap | 1,865,553 B (1,559,112 + 305,888) | 1,990,400 B |
+| same, with `CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y` and the panic handler in IRAM | 161,839 B (47.4 %) — only 11,820 B back | 1,865,533 B (1,559,004 + 305,976) | 2,004,720 B |
+| **as shipped:** same, coredump on with `CONFIG_ESP_PANIC_HANDLER_IRAM=n` | **143,591 B (42.0 %)** — 30,068 B back to the heap | 1,885,097 B | 2,005,008 B |
+| **as shipped now:** same, at IDF's 32 KB data cache (the 16 KB cache line removed, see below) | **143,543 B (42.0 %)** — 30,116 B back to the heap | 1,885,061 B | 2,005,952 B |
+
+So the price of the RAM change is ~35,600 B of flash sections, net +21,000 B in the image: the same functions, relocated from `dram0_0_seg` to `.flash.text` and into the panic path. That is affordable in `with_ota_8mb.csv`'s 3,145,728 B slot (36 % free after this change) and fatal in `with_ota.csv`'s 1,966,080 B slot, which the esp32 target was already over.
+
+The fourth row is the one that matters, and it was not obvious: coredump-to-flash costs **17,052 B of internal heap** unless the panic handler is also moved to flash. `components/espcoredump/linker.lf` says that with `ESP_PANIC_HANDLER_IRAM=y` (which `sdkconfig.defaults:107` sets, against IDF's default of `n`) every `core_dump_*` object is `noflash` and `esp_flash_api`/`esp_flash_spi_init` are pulled out of flash text as well. Turning that one switch off pays for the whole feature and leaves 1,196 B more than never enabling it at all. IDF's own caveat for the option: if the flash cache is disabled when the crash happens, the handler runs from flash after re-enabling it - a small added risk if cache state itself is corrupted, which is a plausible shape for a failure at a 1,068-byte heap low water.
+
+A trap worth writing down, because it wasted a build: `sdkconfig.defaults*` is only consulted when the target `sdkconfig` file is **created**. An existing `sdkconfig.ram-tinys3` keeps whatever it already decided, so a line added to `.tinys3` afterwards is silently ignored - the first `build-ram-tinys3` with the coredump line in it still had `CONFIG_ESP_COREDUMP_ENABLE_TO_NONE=y`. Delete the generated `sdkconfig.<name>` (they are gitignored) or use a new `-DSDKCONFIG=` name after changing a defaults layer. A CI checkout is clean, so CI always gets the new values.
+
+- `ESP_WIFI_IRAM_OPT=n`, `ESP_WIFI_RX_IRAM_OPT=n`: 18 KB of `libpp`/`libnet80211`
+  stops being placed in D/IRAM. Price: Wi-Fi ISR latency, i.e. throughput.
+- `FREERTOS_PLACE_FUNCTIONS_INTO_FLASH=y`: 9,879 B of `libfreertos`.
+- `LIBC_LOCKS_PLACE_IN_IRAM=n`: 719 B. `LIBC_MISC_IN_IRAM` stays on because
+  something selects it; the probe that asked for it off was ignored.
+- `ESP32S3_DATA_CACHE_16KB=y`: **tried, measured to buy nothing, removed the same
+  day.** The claim written earlier - that `components/heap/port/esp32s3/memory_layout.c`
+  adds a 16 KB DRAM region at `0x3c000000` to the heap under a 16 KB data cache, so
+  +16,384 B - was wrong. Same source, same toolchain, one option different
+  (`build-c32-pros3`, a last defaults layer selecting `ESP32S3_DATA_CACHE_32KB`):
+  `heap_init` regions are byte-identical at 16 KB and at 32 KB
+  (`3FCAB180/0x3E590`, `3FCE9710/0x5724`, `3FCF0000/0x8000`), `0x3c000000` appears in
+  neither, and static D/IRAM moves 48 B (143,591 → **143,543**), not 16 KB. The 32 KB
+  region at `0x3fcf0000` is present under both cache sizes, so it is not this switch's
+  doing. It is also set in the *bootloader*, so a board flashed with a 32 KB-cache
+  bootloader and updated over the air with a 16 KB-cache app is a mismatch an app push
+  cannot fix. Left at IDF's 32 KB default.
+
+### Measured on the ProS3, 2026-12-06
+
+The first board numbers. `ESP32-S3`, MAC `60:55:f9:f5:56:a8`, 16 MB Winbond W25Q128
+(`Manufacturer: ef Device: 4018`), 8 MB quad PSRAM, flashed full-erase then the whole
+image set (`bootloader` 18,384 B `@0x0`, table 3,072 B `@0x8000`, otadata 8,192 B
+`@0x19000`, app 2,006,016 B `@0x20000`, `spiffs.bin` 1,048,576 B `@0x820000`), every
+write hash-verified. Transcript: `/tmp/eqiva/pros3_boot_full.log`.
+
+```
+heap_init: At 3FCAB180 len 0003E590 (249 KiB): RAM      <- this build
+heap_init: At 3FCE9710 len 00005724 (21 KiB): RAM
+heap_init: At 3FCF0000 len 00008000 (32 KiB): DRAM
+heap_init: At 600FE000 len 00001FE8 (7 KiB): RTCRAM
+
+heap_init: At 3FCB26C8 len 00037048 (220 KiB): RAM      <- earlier build, same board
+heap_init: At 3FCE9710 len 00005724 (21 KiB): RAM
+heap_init: At 3FCF0000 len 00008000 (32 KiB): DRAM
+heap_init: At 600FE000 len 00001FE8 (7 KiB): RTCRAM
+```
+
+The main heap region starts 30,472 B lower and is **30,024 B larger** (0x3E590 vs
+0x37048), against the predicted static D/IRAM reduction of 30,068 B - the RAM change set
+is real on hardware, to within 44 B of alignment. Caveat that keeps the number honest:
+the two logs are not the same source tree, so a few hundred bytes of that belong to
+`MemReport.cpp` and the new routes, and the cache-size difference between them
+(32 KB then, 16 KB now) contributed nothing measurable - the `0x3fcf0000` region is in
+both.
+
+Everything else the boot answers:
+
+- `esp_core_dump_flash: Found partition 'coredump' @ 920000 262144 bytes` - the partition
+  added to `with_ota_16mb.csv` is on the board and the app finds it. An over-the-air app
+  update could never have produced this line.
+- `esp_psram: Found 8MB PSRAM device`, `Speed: 80MHz`, `SPI SRAM memory test OK`,
+  `Adding pool of 8192K of PSRAM`, `Reserving pool of 32K of internal memory for
+  DMA/internal allocations` - quad, not octal, as the bring-up note requires.
+- `Wi-Fi transmit power limit applied: 60 quarter-dBm` - the cap is now in the ProS3 layer
+  too, and the board applies it.
+- `Setup AP channel: choosing channel 6 (9 networks heard)`, `Setup access point
+  HK_F9F556AA at 192.168.4.1` - expected, because the chip erase took NVS with it: the
+  board is unprovisioned, no Wi-Fi address, so `internalFree`/`psramFree`/`taskStacks`
+  from `/eqiva/status` and the per-file web push are still blocked on a re-provision.
+- `HTTP server started, free heap: 8465643` - PSRAM in the pool; internal numbers need the
+  status endpoint.
+
+### Same-source config A/B on the board, 2026-12-06
+
+Both sides built from one tree with one toolchain and each flashed to the same ProS3:
+branch layers (`build-pros3`) versus HEAD's layers (`build-oldcfg-pros3`,
+`/tmp/head.defaults` + `/tmp/head-s3.defaults`). Script `/tmp/stack-ab.sh`, logs
+`/tmp/eqiva/ab-{newcfg,oldcfg}-boot.log`. No third file differs, so this - not the
+220 KiB row above, which came from a different source tree - is the number of record.
+
+| | static D/IRAM | main heap region at boot (`heap_init`) | Used Flash sections | app `.bin` |
+| --- | --- | --- | --- | --- |
+| HEAD config | 173,659 B (50.8 %) | `3FCB2758` len 0x36FB8 = 225,208 B | 1,834,585 B | 1,988,352 B |
+| this branch | **143,543 B (42.0 %)** | `3FCAB180` len 0x3E590 = **255,376 B** | 1,885,161 B | 2,006,048 B |
+| difference | **-30,116 B** | **+30,168 B** | +50,576 B | +17,696 B |
+
+The internal heap the board actually got moved by 30,168 B against a predicted 30,116 B -
+the RAM change set is confirmed on hardware, to within 52 B of alignment. The cost is
+50,576 B of flash sections and 17,696 B of image, and the image still has 2,188,352 B
+(52 %) free in its 4 MB slot.
+
+### The stack margin this exposed, and what it really was
+
+`components/dns_server` (the vendored IDF captive-portal example) creates its task with
+`xTaskCreatePinnedToCore(..., 4096, ...)`. Under the branch config that task **panicked the
+board every boot while unprovisioned** - `A stack overflow in task dns_server has been
+detected`, reached via the coredump in flash (`idf.py coredump-info`, `Crashed task ...
+name: 'dns_server'`). Seven older captures of this board starting the same server show no
+overflow, all on pre-change configs, so the change set is the trigger. The measurement
+shows it is not the cause:
+
+| build | stack still unused after socket setup | used |
+| --- | --- | --- |
+| branch config, 8,192 B stack | 4,172 B | 4,020 B |
+| HEAD config, 8,192 B stack | 4,272 B | 3,920 B |
+| branch config, same image, second boot | 4,336 B | 3,856 B |
+
+Setup alone consumes 3,856-4,020 B of the example's 4,096 B - a margin of 76-240 B before
+a single DNS query is answered - and the difference between the two configs is 100 B,
+smaller than the 164 B spread between two boots of the same image. So the example's stack
+was already the wrong size for this build; the change set only removed the last hundred
+bytes of slack. Fixed by sizing the task at 8,192 B with its high-water mark logged, which
+is the honest fix; it also means every other small stack in this tree is worth auditing on
+its own terms, not because the change set eats kilobytes: `ws_send_task` 4,096, `hs_cmd`
+4,096 (which has overflowed before, `/tmp/eqiva/serial_fix.log`), `initiator_task` 3,580,
+`hw_event_task` 3,580. The mechanism question - whether Wi-Fi out of IRAM or
+`SPIRAM_TRY_ALLOCATE_WIFI_LWIP` (which also makes the Wi-Fi TX buffers static) costs the
+sending task stack - is answered "not measurably, at 100 B, for this path".
+
+- `SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y`, `MBEDTLS_EXTERNAL_MEM_ALLOC=y`,
+  `BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y`: the Wi-Fi driver's, LwIP's, mbedTLS's
+  and NimBLE host's allocations go to the 8 MB PSRAM. No map effect at all - this
+  is 100 % dynamic, so the only proof is `internalFree`/`psramFree` here. It also
+  forces the Wi-Fi TX buffers from dynamic to static allocation
+  (`esp_wifi/Kconfig`: dynamic `depends on !(SPIRAM_TRY_ALLOCATE_WIFI_LWIP && ...)`),
+  16 × ~1.6 KB allocated once at `esp_wifi_init()`.
+- Worker stack 16,384 → **12,288 B**, from the rows above: the deepest path
+  measured 4,908 B used (11,476 B free of 16,384), so 12,288 leaves 7.4 KiB
+  untouched, 2.5x the measured peak. Task stacks cannot move to PSRAM
+  (`portFREERTOS_HEAP_CAPS = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT`,
+  `components/freertos/heap_idf.c:43`), so shrinking is the only lever there.
+- `FREERTOS_USE_TRACE_FACILITY=y` + `main/MemReport.cpp`: the cost of the above
+  being measurable, +2,228 B of flash, ~20 B per task control block.
+- `CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y` **with `CONFIG_ESP_PANIC_HANDLER_IRAM=n`**:
+  what it buys is a readable ELF image after the next `resetReason=panic` at a
+  1,068-byte low water (BENCH checks 33/35/40), read on the host with
+  `idf.py coredump-info` rather than a register dump over a serial cable. Enabled the
+  obvious way it costs 17,052 B of the heap the crash is happening in; with the panic
+  handler placed in flash it costs 1,196 B *less* than leaving it off. Only the
+  `CONFIG_ESP_PANIC_HANDLER_IRAM=n` line in `sdkconfig.defaults.tinys3` makes the
+  feature affordable, so the two lines ship together or not at all.
+
+Measured and rejected, so nobody re-tries them: turning off Arduino modules
+(`ARDUINO_SELECTIVE_SimpleBLE`, `ESP_Video`) bought **0 bytes**;
+`ESP_WIFI_ENTERPRISE_SUPPORT=n` bought 781 B; `ESP_WIFI_AMPDU_*` off and the LwIP
+socket/TCP-window trims were dropped from this change because the first is a
+throughput feature and the second buys ~480 B statically while `TRY_ALLOCATE_WIFI_LWIP`
+already sends the LwIP heap to PSRAM; `SPI_MASTER_IN_IRAM=n` buys 295 B and was
+left on. Feature switches in this image are free in general, because
+`--gc-sections` already discarded anything unreferenced — the flash that costs
+something is the flash that is called.
 
 | Point in sequence | internal free | largest block | low water | worker stack free |
 | --- | --- | --- | --- | --- |
@@ -428,6 +648,461 @@ one answer; read them as a pair only when `largest <= free`. Two things are now
 measured per session, because the ratchet alone cannot say who moved it: the
 session summary line carries `heap=` and `low=`, and an error is logged when the
 boot's low water has fallen below 8,192 B.
+
+## Sizes, classic ESP32 target, 2026-12-06
+
+Reference build for everything below: `build-esp32-base`, `IDF_TARGET=esp32`,
+defaults layers `sdkconfig.defaults;sdkconfig.defaults.esp32`, `sdkconfig`
+regenerated from those layers. App `.bin` 2,014,112 B, total image 2,014,008 B,
+static DRAM 66,328 B, static IRAM 102,927 B. The RAM switch set is present in it
+(`# CONFIG_ESP_WIFI_IRAM_OPT is not set`, `# CONFIG_ESP_WIFI_RX_IRAM_OPT is not
+set`, `# CONFIG_LIBC_LOCKS_PLACE_IN_IRAM is not set`,
+`CONFIG_FREERTOS_PLACE_FUNCTIONS_INTO_FLASH=y`), so the 2026-12-06 RAM work is
+in force in these numbers. It is 4,416 B larger than the 2,009,584 B image quoted
+in the A/B tables above: that build's `sdkconfig` had been edited by hand and the
+difference was not reproduced from the committed layers. The A/B deltas there are
+same-source, so they stand; the layers are the reference from here on.
+
+### What each block costs
+
+`esp_idf_size --archives`, 95 archives, grouped. "image" = bytes that end up in
+the app `.bin` (flash code, flash rodata, the flash copy of `.data` and of IRAM
+code); IRAM/DRAM = internal RAM held at runtime. The rows sum to 1,996,670 B; the
+other 17,338 B of the image is segment padding and linker glue.
+
+| block | image | IRAM | DRAM |
+|---|---:|---:|---:|
+| Wi-Fi radio (net80211, pp, phy, wpa, coex) | 350,152 | 15,056 | 19,386 |
+| compiled-in strings — one merged pool of every log/format/HTML literal | 183,114 | 1,251 | 56 |
+| application (`main/`: managers, web server, HomeKit glue) | 179,814 | 26 | 3,914 |
+| libstdc++ (locale + iostream) | 143,874 | 0 | 4,577 |
+| Bluetooth + NimBLE host | 134,429 | 24,733 | 8,556 |
+| TLS (mbedTLS, esp-tls, tcp/https transport) | 130,813 | 0 | 437 |
+| C library (libc, libm, libgcc, newlib) | 111,639 | 685 | 1,544 |
+| LwIP + esp_netif | 107,798 | 0 | 4,518 |
+| system / boot / NVS / partition / RTOS / soc glue | 106,486 | 40,303 | 5,839 |
+| libsodium (HomeKey crypto) | 74,271 | 0 | 67 |
+| Arduino layer (WString, wiring, WiFi/Udp shims) | 73,594 | 0 | 4,118 |
+| peripheral drivers (spi_flash, spi, gpio, i2c, uart, ledc, timer, rmt) | 62,835 | 13,884 | 2,073 |
+| HTTP server + parser + mdns + dns_server | 56,889 | 0 | 2,067 |
+| HomeSpan (HomeKit) | 55,769 | 106 | 3,771 |
+| NFC reader stack (pn7160, pn532, DigitalDoorKey) | 51,429 | 56 | 8 |
+| FreeRTOS + VFS + littlefs | 48,447 | 4,806 | 4,572 |
+| Ethernet (esp_eth + LAN867x, incl. W5500/DM9051/KSZ8851SNL) | 47,733 | 126 | 12 |
+| fmt | 28,392 | 0 | 0 |
+| MQTT + JSON + CBOR + msgpack | 22,449 | 0 | 20 |
+| eqiva BLE lock driver | 11,050 | 0 | 13 |
+| misc (keyboard_button, LAN86xx PHY, network_provisioning) | 7,936 | 94 | 9 |
+| loggable (log plumbing) | 5,954 | 0 | 70 |
+| Wi-Fi extras (ESP-NOW, smartconfig) | 1,803 | 0 | 275 |
+| **total** | **1,996,670** | **101,126** | **65,902** |
+
+### The one refactor that mattered: HapOut off `std::ostream`/`std::streambuf`
+
+HomeSpan's global output object `hapOut` is where every HomeKit reply is written:
+the accessory/characteristic JSON, the pairing TLV8 exchange, the event pushes.
+It buffered into a `std::streambuf` and presented itself as a `std::ostream`. The
+streambuf vtable references `std::locale`, and that one reference drags in every
+facet libstdc++ has. From `esp_idf_size --archive_details libstdc++.a`, allocated
+bytes by keyword in that archive: money 31,456, istream 24,931, num_get 18,235,
+facet 14,205, locale 7,988, num_put 6,185, ctype 4,658, numpunct 4,115, collate
+3,125, codecvt 3,055, timepunct 2,922, messages 1,086 — for a device that formats
+integers and JSON text.
+
+`HapOut` now owns its 1024-byte put buffer (`putBase`/`putPtr`/`putLast` are
+`pbase()`/`pptr()`/`epptr()`), keeps the existing `flushBuffer()` and `sync()`
+bodies unchanged, and gets `write()`/`put()`/`flush()` plus `operator<<` for
+`const char *`, `std::string`, integers, enums, `char` and `bool` (decimal by
+hand, no `num_put`). `TLV8::osprint` became a template so it takes whatever it is
+handed, as it always effectively was.
+
+| target | app `.bin` before | app `.bin` after | delta | static D/IRAM before | after |
+|---|---:|---:|---:|---:|---:|
+| `esp32` (PICO-D4 bench board) | 2,014,112 | **1,853,936** | **−160,176** | 66,328 DRAM | 61,736 (**−4,592**) |
+| `esp32s3` (ProS3 config) | 2,006,048 | **1,845,024** | **−161,024** | 143,543 D/IRAM | 138,943 (**−4,600**) |
+
+Measured, both from `esp_idf_size` on the two maps of the same tree.
+
+Those bytes become the *encrypted* HAP payload, so the equivalence claim is
+tested, not asserted: `test/host/src/hapbuf_equiv.cpp` (registered as a ctest)
+puts upstream's streambuf buffer and this one side by side and compares the
+chunks each hands to the hash on the same input — writes of 0, 1, 5, 1022, 1023,
+1024, 1025, 2047, 2048, 4096 and 9999 bytes with single characters interleaved at
+the 1023/1024 boundary: 73 chunks, **identical** — and compares integer formatting
+against `std::ostream` on 15 values including `INT_MIN` and `UINT32_MAX`:
+**identical**. It transcribes both designs rather than compiling the firmware's,
+which is the limit of what it proves. The real gate is a paired iPhone on the
+bench board, still to run.
+
+### Withdrawn and dead ends, with numbers
+
+- **Exception tables are not in the image.** The map carries `.xt.prop` 147,816 B
+  and `.xt.lit` 2,968 B, and an earlier note treated them as 7.4 % of the image.
+  Wrong: `xtensa-esp32-elf-readelf -S` shows both with no flags, address 0, at
+  file offset 0x23e5673 — past the end of the 2,014,112-byte `.bin`. 0 B of
+  flash, 0 B of RAM. Two probes agree: `-fno-unwind-tables
+  -fno-asynchronous-unwind-tables` reached 1,684 compile commands via
+  `idf_build_set_property` and left `.xt.prop` at 147,816 B and the `.bin` at the
+  same size; the same flags through `CMAKE_C_FLAGS` were ignored by the toolchain
+  and cost +4,416 B. The CMakeLists change was reverted.
+- **"90,094 B for the locale cut" was wrong.** Measured in three steps: keeping
+  the `ostream` base and only shadowing `operator<<` gave **+112 B** (nothing);
+  removing `ostream` alone gave **−4,480 B**; removing the `streambuf` base gave
+  the **−160,176 B** above.
+- **Logging is already minimal.** `CONFIG_LOG_MAXIMUM_EQUALS_DEFAULT=y` at INFO, so
+  debug/verbose call sites are compiled out. A probe with `LOG_DEFAULT_LEVEL=WARN`
+  plus `LOG_MAXIMUM_LEVEL=INFO` moved the image by +16 B. The 183,114 B string
+  pool is live INFO/WARN/ERROR text and the setup-portal HTML: it shrinks only by
+  deleting text.
+- **SPI Ethernet MAC drivers cannot be cut by config.** `ETH_USE_SPI_ETHERNET=n`
+  breaks the Arduino `Ethernet` library (`spi_host_t` undeclared in its `ETH.h`);
+  turning off only DM9051/W5500/KSZ8851SNL breaks our own
+  `main/include/eth_structs.hpp`, which lists W5500 boards in its preset table.
+  Both probe builds failed to compile; nothing measured.
+
+### Partition layout for 4 MB boards
+
+`with_ota.csv` pairs two 0x1E0000 app slots with a 0x20000 littlefs, and that
+filesystem cannot hold the web bundle: packing 165,901 B of `data/dist` fails with
+`LittleFSError -28: LFS_ERR_NOSPC` at the `littlefs_spiffs_bin` step, so the
+classic target could not produce a flashable image set at all. `with_ota_4mb.csv`
+(selected by `sdkconfig.defaults.esp32`, never globally) is nvs 0x10000 + otadata
+0x2000 + app0/app1 0x1D0000 (1,900,544) + spiffs 0x40000 (262,144) = 0x400000
+exactly. Verified: `spiffs.bin` now packs at 262,144 B, and the HapOut cut puts
+the app at 1,853,936 B in that slot — 46,608 B spare. This layout is not
+OTA-compatible with `with_ota.csv`: offsets differ, such boards are reflashed.
+
+### The classic ESP32 bench board, first boot
+
+`ESP32-PICO-D4` (dual-core 240 MHz, 4 MB embedded flash `c8/4016`, 40 MHz crystal,
+MAC `30:83:98:c6:18:64`, USB bridge enumerates as `/dev/cu.wchusbserial20320`),
+flashed with `with_ota_4mb.csv` after a full chip erase. Everything below is this
+board's own log or its own `/eqiva/status` answer, with the HapOut cut in the
+image.
+
+| state | `HTTP server started, free heap` | internal free | largest block | low water |
+|---|---:|---:|---:|---:|
+| setup AP up (AP+STA, captive portal) | 23,540 | 55,888 | 26,624 | 29,088 |
+| setup AP gone, STA only, after reboot | 39,064 | 59,888 | 31,744 | 54,600 |
+
+`internalTotal` 275,392 B, `psramFree` 0, `workerStackFreeBytes` 8,780. The setup
+access point therefore costs about 15.5 KB of the ~60 KB of internal heap this
+target has — which is the context for the one real fault this board found:
+
+The captive-portal run went all the way to the hand-off (`station: … join`,
+`connected with Skynet-Machines`, MISCDATA saved, `Finish requested: … handoff=1
+station=1`) and then the board did not leave the AP:
+
+```
+[Main] Ending the setup access point: the browser reached the Wi-Fi setup landing page
+[Main] Could not schedule the setup access point teardown
+```
+
+That line is `xTaskCreate(ap_off_task, "ap_off", 8192, ...)` returning
+`errCOULD_NOT_ALLOCATE_REQUIRED_MEMORY`: the teardown task could not get **8,192 B
+of contiguous internal RAM** at the moment the heap is at its smallest, so the AP
+stayed up and the portal sat on "restarting on your network". Re-requesting
+`POST /setup/finish` from the LAN address a minute later did succeed
+(`Captive-portal DNS server stopped`, `Setup access point is off (mode 3 -> 1)`,
+`task ap_off ends with 5196 B of its stack unused`, then `Restarting`), so the
+size — not the logic — is what failed; the heap at the failing moment was not
+logged, so that part is inferred and the failure line now prints
+`internal heap %lu B free, largest block %lu B` to make it a measurement.
+
+`ap_off` used 2,996 B of its 8,192 B, so its stack is now 6,144 B: over 3 KB of
+margin and 2 KB less asked of the heap exactly where it is tightest. For the same
+record on this target, `dns_server` reported 4,308 B unused of its 8,192 B, i.e.
+3,884 B used.
+
+### The hand-over that died without saying anything, same board, 2026-12-06 later
+
+With the 6,144 B teardown task in the image, a second portal run reached the hand-off
+and then the board went mute. Console over `/dev/cu.wchusbserial20320`; wall times from
+the capture host, millisecond figures from the board's own clock:
+
+```
+16:35:07 [120014] [esp_netif_handlers] sta ip: 10.9.30.90, mask: 255.255.255.0, gw: 10.9.30.1
+16:35:08 [120909] [ConfigManager] 'MISCDATA' successfully saved and updated.
+16:35:11 [123931] [WebServerManager] Finish requested: host='192.168.4.1' lan=10.9.30.90 ap=192.168.4.1 mode=3 apClients=1 handoff=1 station=1
+16:35:11 [123941] [Main] Ending the setup access point: the browser reached the Wi-Fi setup landing page
+16:35:13 [125939] [example_dns_redirect_server] dns_server stack: 4352 B of its stack still unused   <- last line ever
+```
+
+`Ending the setup access point` at 123,941 ms means the task **was** created — there is
+no `Could not schedule` line, so this is not the fault above — and it sleeps 2,000 ms to
+let the response flush, so it woke at 125,941 ms, **2 ms after that last line**. What
+followed was 4 min 28 s of nothing at all: not the `Captive-portal DNS server stopped`
+line the task prints as its first act, not `Setup access point is off`, not a panic, not
+a backtrace, not a boot banner. Meanwhile the access point went on beaconing — the phone
+stayed attached to `HK_98C61866` — and the web server answered with an empty body. From
+the phone that is indistinguishable from the fault above: the portal sits at "restarting
+on your network" and the self AP never goes away.
+
+The first call the task made was `stop_dns_server()`, which in this component is
+(`components/dns_server/dns_server.c:304`):
+
+```c
+handle->started = false;
+vTaskDelete(handle->task);
+free(handle);
+```
+
+That deletes a task which at that instant was blocked in `recvfrom` on the
+captive-portal socket, and frees the handle that task dereferences in its loop. **Which
+lock it wedged is inferred, not shown**: a hang that kills the log leaves no verdict
+behind. Measured is that the silence begins at that call, at a distance of 2 ms.
+
+A second, independent way for the same line of work to fail on this board, measured at
+16:47:13 of an otherwise idle board with the fix below already in the image:
+
+```
+16:47:13 [W][WebServerManager] task ipc0 has 312 B of stack left, under the 1024 B floor: the next deeper call path corrupts memory rather than failing
+```
+
+`ipc0` is the task `WiFi.softAPdisconnect()` and `WiFi.mode()` do their work on — the two
+calls the teardown made — and here it carries 312 B of margin.
+
+**The change.** `ap_off_task` now waits for the response to flush, prints one line
+saying where the board will be, prints its own stack mark, and calls `esp_restart()`. It
+stops no task, frees no socket and touches no Wi-Fi mode: the restart ends the access
+point, the redirect server, the socket and the task itself in one instruction, on a board
+that had 11-26 KB of internal heap free at the moment the old version wanted several KB
+of it. Its stack drops to 4,096 B, because what is left of the work is a log line and a
+restart; the mark the task now prints before restarting is what will say whether 4,096 is
+right. That the next boot stays station-only rests on two things that were true in the
+run above: the credentials are written before the restart (`'MISCDATA' successfully
+saved`, 16:35:08), and `start_setup_ap()` is reached only while the station is down.
+
+**Also recorded, same change, unrelated to this fault:** `NFC_READER_TYPE` now defaults
+to `3` (none) rather than `0` (PN532), because that is what every board of this fork
+that has been looked at ends up set to anyway. Measured cost of the old default on a
+board that has never been configured: 184 lines of `Error establishing PN532 connection
+(err=2)` x2, `Reader initialization failed.`, `Reconnect attempt failed. Retrying in 5
+seconds...` inside one 11-minute console capture — four lines every five seconds,
+forever, on every boot. That is what the console looks like when it is the instrument
+rather than the socket, and it buries the lines that matter.
+
+**Measured at the board, 2026-12-06 18:21, same board, after the change** — the hand-over completed, which is the whole point of the change:
+
+```
+18:21:29 [93501] Finish requested: host='192.168.4.1' lan=10.9.30.90 … handoff=1 station=1
+18:21:29 [93519] Ending the setup access point: the browser reached the Wi-Fi setup landing page
+18:21:31 [95527] Restarting; the board will be at 10.9.30.90              <- 2,008 ms later
+18:21:31 [95529] task ap_off ends with 1120 B of its stack unused         <- of its new 4,096 B
+18:21:39 [ 7162] connected with Skynet-Machines, aid = 22, channel 11     <- boot banner: it rebooted
+18:21:40 [ 8263] sta ip: 10.9.30.90
+18:21:40 [ 8319] LittleFS mounted: 184320/262144 bytes
+18:21:40 [ 8339] HTTP server started, free heap: 48,320
+```
+
+No `Setup access point HK_98C61866 at 192.168.4.1` line appears after the reboot, so the
+access point is gone and stays gone; and the two lines that used to be followed by 4½
+minutes of nothing (`Ending …` then the DNS task's own stack mark) are now followed 2 s
+later by the restart, exactly as designed. `ap_off` itself used **2,976 B of the 4,096 B
+it was created with** — 1,120 B of margin, which is 96 B above the fork's own 1,024 B
+warning floor, so the size is right but not generous.
+
+**A different fault, still open, seen in the same run.** Immediately after the reboot,
+requests from the phone fail server-side on the LAN interface too, not just on the
+access point: `httpd_sock_err: error in send : 11` at 18:22:01 and again at 18:22:07,
+then `error in send : 104` (reset) and `: 128` (host unreachable), and
+`httpd_uri: uri handler execution failed` — the page never arrives, which is the blank
+page reported from the phone. The same shape appeared earlier from the access point side
+at 18:20:25–18:20:36. The server is not short of memory (`free heap: 48,320`) and the same
+asset served to a desktop client over the LAN is fine: `GET /assets/vendor-B_jk2DRW.js`
+(Accept-Encoding: gzip) answered `200`, **83,472 B**, in 0.55 s / 0.40 s / 0.58 s on three
+tries. So the send path breaks with the phone as the client, mid-response, and
+`handleStaticFiles` turns any send error into `500 … "TLS send error"` and abandons the
+rest of the file (WebServerManager.cpp:772-786, a 4 KB chunk loop with
+`vTaskDelay(5 ms)` after every chunk on the one httpd task). What closed the client's
+window, and whether the errno 11 is a stalled phone or the hand-over killing a request in
+flight, is **not established**.
+
+**One confirmed robustness gap in the same handler:** the bundle in LittleFS is stored
+gzipped (`/assets/x.js.gz`), and the `.gz` variant is only chosen when the request
+advertises `gzip` in `Accept-Encoding`. A client that does not gets `200` for the 334-byte
+`index.html.gz` and `404` for all five assets — verified with `curl` without
+`Accept-Encoding` — i.e. a blank page. Browsers do advertise gzip, so this is a gap
+rather than the phone's fault, but it is what the page looks like when it is hit.
+
+**Correction to that correction, same evening, after the owner retested.** The blank page is not
+retired: on a fresh portal run, the **first** load after joining the access point failed the same
+way and the second attempt (cancel, rejoin) worked. Console, 19:27:
+
+```
+19:27:05 [64534][W][httpd_txrx] httpd_sock_err: error in send : 11
+19:27:05 [64542][W][httpd_resp_send_err] 500 Internal Server Error - TLS send error
+19:27:11 [70534][W][httpd_txrx] httpd_sock_err: error in send : 11
+19:27:11 [70536][W][httpd_uri] uri handler execution failed
+19:27:23 [82805][W][httpd_txrx] httpd_sock_err: error in recv : 104   (×2)
+```
+
+So the pattern is: **the first portal load after the join dies, a retry succeeds.** That is the
+reproducible form of the complaint, and it is what the owner has been reporting all day. It
+survives `max_open_sockets = 8` and `/ws` detached.
+
+### Experiment on the bench board, 2026-12-06 evening: two web-server knobs, changed to be tested
+
+Upstream at the fork point has the same streaming handler (`4 KB` chunk loop, `vTaskDelay(5 ms)`
+per chunk, `500 "TLS send error"` on any send error), the same `max_open_sockets = 4`, the same
+`lru_purge_enable = true`, the same `CONFIG_HTTPD_WS_SUPPORT=y` and the same UI code that opens
+`/ws` — verified with `git show 1bc425f:...` rather than by reading the current file. So the load
+failure is not a fork edit of the web path. What the fork changes around it is the machine:
+NimBLE central on, `CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y`, `CONFIG_LOG_DEFAULT_LEVEL` WARN → INFO
+(every log line becomes a WebSocket frame to every attached client), plus 19,859 B of flash for
+`eqiva` and `eqiva_ble`.
+
+Two knobs were changed on the bench board, to be settled by the retest and not by argument:
+
+1. `max_open_sockets` 4 → **8**. Rationale: the SPA connects `/ws` on every page load and keeps it
+   for the whole visit (`data/src/routes/layout.svelte` → `ws.connect()`), so one of the four
+   sockets is occupied by the log stream while a browser asks for five assets at once, and with
+   `lru_purge_enable = true` the fifth connection closes the least-recently-used session
+   mid-response. Cost: a slot is a permit, not an allocation; a live connection carries its lwIP
+   PCB and its 5,760 B send buffer, against 48,320 B free at `HTTP server started` on this target
+   (25,340 B measured with the setup access point up).
+2. `/ws` **not registered on either route table**, behind `kServeWsRoute = false` in
+   `WebServerManager.cpp`, so no browser holds a socket and no log frames are pushed on the one
+   httpd task that streams the page assets. The live log page, the OTA progress frames and the
+   pushed notifications stop working; the serial console carries the same log.
+
+**Outcome of the retest: neither knob changed the failure** — first portal load still produced the
+`error in send : 11` → `500` pair at 19:27:05, on a build where the log stream cannot be reached
+and eight sockets are permitted. Both are left as they are (they remove load and remove a socket
+hog), but neither is the cause.
+
+### The radio task stacks raised, and what the board says afterwards
+
+Owner's decision: take all three. Applied 2026-12-06, in `sdkconfig.defaults` (so every target
+inherits them), in the two generated per-target files that would otherwise have kept the old
+numbers (`sdkconfig.pico32` also carries the deprecated `CONFIG_IPC_TASK_STACK_SIZE` alias), and
+in `main/HardwareManager.cpp` for `hw_event_task`.
+
+| task | stack before → after | free before → free after |
+|---|---|---|
+| `ipc0` | 1,024 → 3,072 | **312 B → 2,360 B** |
+| `ipc1` | 1,024 → 3,072 | **464 B → 2,512 B** |
+| `nimble_host` | 4,096 → 5,120 | **692 B → 1,696 B** |
+| `hw_event_task` | 3,580 → 5,120 | **564 B → 2,100 B** |
+
+Measured on the same board, 46 s after boot, station-only, BLE idle, `/ws` detached. The *usage*
+is unchanged (`ipc0` still consumes 712 B, `nimble_host` 3,424 B, `hw_event_task` 3,020 B) — only
+the headroom moved, which is the point: the numbers that were 312 B from a stack overflow are now
+2.3 KB from one. Cost, measured: `internalFree` 68,156 → **61,688 B** (6,468 B, against the 6,660 B
+budgeted), `internalLargestBlock` unchanged at 30,720 B.
+
+What is left under this tree's 1,024 B floor afterwards, worst first:
+
+```
+IDLE1      912 B of CONFIG_FREERTOS_IDLE_TASK_STACKSIZE=1536   → 624 B used
+IDLE0      916 B of 1536                                       → 620 B used
+sys_evt    968 B of CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=3584 → 2,616 used
+```
+
+The floor check prints only the single worst task, so the console warning has not gone away — it
+now names `IDLE1`, which ESP-IDF deliberately sizes small. Either raise
+`CONFIG_FREERTOS_IDLE_TASK_STACKSIZE` to 2,048 (cost 1,024 B for both cores) or exempt the idle
+tasks from the floor check; which is correct has not been decided.
+
+
+What was ruled out before and during those changes, each by measurement rather than by reading:
+
+- **10 simultaneous requests** (all five assets, three status calls) against an idle board: every
+  one returned complete, `200`, and the console printed **nothing** — no purge, no send error. The
+  slowest took 2.92 s, which is the per-chunk 5 ms sleep serializing them
+  (83,472 B = 21 chunks = 105 ms of sleep per asset, on a single httpd task).
+- **Heap is not the fault** for the truncated asset: at the failure the board had
+  `free heap: 48,320`, and a desktop client pulled 83,472 B in 0.40–0.58 s, three times clean.
+- **BLE was not the trigger** in the captured failures: the window 18:21:40–18:22:12 contains no
+  BLE line at all.
+- **A stalled client is sufficient** to produce it: a client that sets a 2 KiB `SO_RCVBUF` and does
+  not read for 30 s (`/tmp/eqiva/stall_client.py`) got 40,135 B of 83,472 while the board logged
+  `error in send : 11` → `500 … "TLS send error"` → `uri handler execution failed`, the same three
+  lines the phone produces. That is the mechanism; it does not say why the phone stalls that long.
+
+### The worst thing in that console, found while reading it: the radio's own tasks are out of margin
+
+`GET /eqiva/status` on the bench board, 19:33 (STA only, BLE idle, `/ws` detached), every task's
+worst-ever free stack, worst first:
+
+| task | free | its configured stack |
+|---|---:|---|
+| `ipc0` | **312 B** | `CONFIG_ESP_IPC_TASK_STACK_SIZE=1024` |
+| `ipc1` | **464 B** | same, one per core |
+| `hw_event_task` | **564 B** | created with 3,580 B (`HardwareManager.cpp:349`) |
+| `nimble_host` | **692 B** | `CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=4096` |
+| `IDLE0` / `IDLE1` | 912 / 916 | `CONFIG_FREERTOS_IDLE_TASK_STACKSIZE=1536` |
+| `sys_evt` | 972 | `CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=3584` (already raised from IDF's 2304) |
+| `btController` | 1,028 | |
+| `log_ws` | 1,332 | the WS log sink's task, now with no route to serve |
+| `httpd` | 3,396 | 8,192 |
+| `eqiva_ble` | 8,748 | |
+
+Seven tasks sit under this tree's own warning floor (`memdiag::kStackWarnBytes` = 1,024 B), and the
+floor check only ever prints the worst one, which is why the console repeated one line 28 times:
+
+```
+19:24:44 [W][WebServerManager] task ipc0 has 312 B of stack left, under the 1024 B floor:
+         the next deeper call path corrupts memory rather than failing
+```
+
+Why this one matters and is not a number to shrug at: `ipc0`/`ipc1` are the tasks `esp_wifi` runs
+its work on, and this fork is what switched on `CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y` with a NimBLE
+central — coex arbitration makes that call path deeper than on a Wi-Fi-only HomeKey board, and
+1,024 B is still ESP-IDF's default there. The same tree already raises
+`CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE` to 3,584, so the class of problem is known here; this
+instance of it is untouched. Whether it caused any of the `error in send : 11` failures is **not
+established**; what is established is that the tasks carrying the radio are inside 312 B and 464 B
+of their stacks on a tree whose own comment says the next deeper path "corrupts memory rather than
+failing".
+
+Other things in the same 19:24–19:30 console, with counts:
+
+- `error in recv : 104` ×17 — portal browsers resetting their connections mid-load; expected.
+- `error in send : 11` ×2, `500 … "TLS send error"` ×1, `uri handler execution failed` ×1 — the
+  stalled-send path, unchanged by the two knobs.
+- `[E][wifi] sta is connecting, cannot set config` then `[E][ARDUINO] STA clear config failed!
+  0x3006` — the Wi-Fi test/save path clears the station config while the station is connecting
+  (`WebServerManager.cpp:1721` calls `WiFi.disconnect()`): `ESP_ERR_INVALID_STATE`, refused rather
+  than harmful, but it is a call made at the wrong moment.
+- `[W][NimBLE] Failed to persist local IRK (rc=8)` ×2 — the BLE identity is not stored; on a
+  central-only build with SM off it is hard to see what breaks, so it is recorded, not explained.
+- `[W][phy_comm] Clear the flag of Bluetooth before it's set` ×2 — ESP-IDF's PHY/coex ordering
+  complaint, where Wi-Fi and Bluetooth bring-up interleave.
+- `HTTP server started, free heap: 25,340` with the setup AP up, `47,536` station-only after the
+  hand-over reboot; `internalFree` 68,156 with `internalLargestBlock` 30,720.
+
+### `sys_evt` again, 2026-12-06 late evening: the same task, 804 bytes, and what it cost to fix it
+
+The bench board's console, 21:19–22:08 while the door was being worked at the door:
+
+```
+21:19:19 [W][WebServerManager] task sys_evt has 900 B of stack left, under the 1024 B floor
+22:07:26 [W][WebServerManager] task sys_evt has 804 B of stack left, under the 1024 B floor
+```
+
+76 of those lines before the flash — 48 at 900 B, 28 at 804 B, always the same task, one per
+`/eqiva/status` read because the floor check prints only the worst task. So the usage grew past
+the 3,584 B that the 2026-12-06 A/B had already raised (2,616 B used then, 2,780 B used now),
+which is the number this knob is set from. Raised to 4,608 in `sdkconfig.defaults` and in the
+board configs; measured on the board before and after one OTA:
+
+| task | before | after |
+|---|---:|---:|
+| `sys_evt` | **804 B** | **1,988 B** |
+| worst task the floor check names | `sys_evt:804B` | `IDLE1:912B` |
+| floor warnings in the console | 76, all `sys_evt` | 8, all `IDLE0`/`IDLE1` |
+| `internalFree` at the same moment | 61,348 B | 60,276 B |
+
+The cost is 1,072 B of internal heap, and the warning moved rather than disappeared: what it
+names now is `IDLE0`/`IDLE1` at 912 B of `CONFIG_FREERTOS_IDLE_TASK_STACKSIZE=1536`, which is
+ESP-IDF sizing the idle tasks deliberately. Raising them (1,024 B total, two cores) or exempting
+them from the floor check is still the open decision recorded above, not a new finding.
+
+That flash is also the first one where the version could not be the evidence: a day of work in
+this tree is uncommitted, so `git describe` still answered `eqiva-bolt-decide-2026-12-05-8-` for
+both the running image and the new one, and the push needed `--allow-same-version`. What
+identifies the image instead is its build time (`21:58:33`) and the two behaviour changes below.
 
 ## Lock battery
 

@@ -9,4 +9,16 @@ nvs,data,nvs,,0x10000,,
 otadata,data,ota,,0x2000,,
 app0,app,ota_0,,0x300000,,
 app1,app,ota_1,,0x300000,,
-spiffs,data,spiffs,,0x1C0000,,
+# 896 KB, not 1,835,008 B. littlefs_create_partition_image() builds a disk image
+# at the partition's geometry (--fs-size is read from this table), so every byte
+# below is a byte the web push sends: docs/eqiva/BENCH.md records 4.7 s for the
+# old 1,835,008-byte image, and the bundle inside it is 165,901 B in 6 files,
+# about 41 of these 4 KB blocks. 218 blocks is 5x the content, which is room to
+# add a page or two without a table change; the OTA margin is unchanged because
+# the partition is still 5x what ships.
+spiffs,data,spiffs,,0xE0000,,
+# The space the padding used to be. CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y (see
+# sdkconfig.defaults.tinys3) writes the panic image here, so the next crash at a
+# 1,068-byte internal low water (BENCH, checks 33/35/40) leaves a backtrace that
+# `idf.py coredump-info` can read instead of a register dump over a serial cable.
+coredump,data,coredump,,0x40000,,

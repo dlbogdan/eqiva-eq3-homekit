@@ -129,6 +129,8 @@ assert(apOrigin('192.168.4.1') === 'http://192.168.4.1', 'a bare address gains a
 assert(continueUrl(apOrigin('http://192.168.4.1')) === 'http://192.168.4.1/eqiva?continue=1',
   'the tap goes to the app, on the path the access point serves the app on');
 assert(continueUrl('') === '', 'no link when nobody served the page over an access point');
+const continueLink = portalSrc.match(/<a\b[^>]*href=\{continueUrl\}[^>]*>/)?.[0] ?? '';
+assert(continueLink.includes('target="_blank"'), 'Continue is a native browser tap even when the AP address is the current origin');
 
 // The save reload stays on its own origin and carries both addresses.
 const submitSrc = portalBody.match(/const result = await saveCaptivePortalConfig\(payload\);\s*if \(result\.success\) \{([\s\S]*?)\n\t\t\t\} else \{/)[1];

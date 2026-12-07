@@ -187,8 +187,13 @@ eq3_summary() {
       "wrote=\(if .lastJob.commandSent then "yes" else (if .lastJob.writeSkipped then "skipped" else "none" end) end)",
       "sends=\(.counters.commandsSent // "-")/skips=\(.counters.writesSkipped // "-")",
       "total=\(.lastJob.timingsMs.total)ms", "jobs=\(.counters.jobsRun)/\(.counters.jobsFailed)/\(.counters.jobsDropped)",
-      "heap=\(.memory.internalFree)/\(.memory.internalLargestBlock)",
+      # Internal RAM as a fraction of what the allocator was handed, the PSRAM that
+      # the radio/TCP/crypto moves are supposed to land in, and the task closest to
+      # overflowing its stack: the figures the stack sizes get argued from.
+      "heap=\(.memory.internalFree)/\(.memory.internalLargestBlock) of \(.memory.internalTotal // "-")",
       "low=\(.memory.internalLowWater)", "stack=\(.memory.workerStackFreeBytes)",
+      "psram=\(.memory.psramFree // "-")",
+      "worst=\(.memory.taskStacks // [] | if length > 0 then "\(.[0].name):\(.[0].freeBytes)B" else "-" end)",
       # The three that separate "the lock would not answer" from "this board cannot"
       # ask: the latched state of the NimBLE host, the depth of the worker queue, and
       # how long it is since any session ran at all. No apostrophes in this filter:
@@ -209,4 +214,46 @@ eq3_summary() {
       (if .inMotion then "moving" else empty end),
       (if .requestedTarget != null then "want=\(.requestedTarget|hk)" else empty end)
     ] | join(" ")' <<<"$1"
+}
+
+# Web-bundle digests, host side. The board hashes what it holds (`GET
+# /eqiva/webassets`); these compute the same value over data/dist, and the two being
+# equal is what "the board is current" means. Kept here because both ota-eq3.sh (to
+# decide what to push) and webassets-eq3.sh (to report it) need them.
+eq3_sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
+
+eq3_sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1
+  else shasum -a 256 | cut -d' ' -f1; fi
+}
+
+# The bundle as the board sees it: /index.html.gz plus /assets/<file>, one per line
+# as "<sha256>\t<path>", sorted by that path. This has to match
+# WebServerManager::handleWebAssets exactly, or the two digests can never be equal
+# and every run pushes everything - which is why the sort is byte-wise (`LC_ALL=C`),
+# the way std::sort orders the board's list. Assumes the caller's cwd is the repo.
+eq3_web_manifest() {
+  {
+    [ -f data/dist/index.html.gz ] &&
+      printf '%s\t/index.html.gz\n' "$(eq3_sha256_file data/dist/index.html.gz)"
+    for f in data/dist/assets/*; do
+      [ -f "$f" ] || continue
+      printf '%s\t/assets/%s\n' "$(eq3_sha256_file "$f")" "$(basename "$f")"
+    done
+  } | LC_ALL=C sort -t$'\t' -k2
+}
+
+eq3_web_digest() {
+  eq3_web_manifest |
+    while IFS=$'\t' read -r sum path; do printf '%s:%s\n' "$path" "$sum"; done |
+    eq3_sha256_stdin
+}
+
+# `GET /eqiva/webassets` as JSON, or nothing when the board does not answer.
+eq3_board_assets() {
+  local host=$1; shift
+  curl -sS --max-time 10 "http://$host/eqiva/webassets" ${AUTH[@]+"${AUTH[@]}"} 2>/dev/null || true
 }

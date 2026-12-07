@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 # The accepted-request invariants, against a live board: nothing that was accepted
-# may be lost, nothing that was never accepted may move the bolt, and a write may be
-# skipped on nothing but a fresh read the lock itself made.
+# may be lost, and nothing that was never accepted may move the bolt.
 #
 #   request-eq3.sh probe                no motion: does this build track requests at all
 #   request-eq3.sh poll                 no motion: a status read admits nothing, closes nothing
 #   request-eq3.sh retained [0|1]       no motion: a retained MQTT command is refused, not queued
-#   request-eq3.sh decide               no motion: asking for where the bolt already is
-#                                       must cost a read and send no COMMAND
+#   request-eq3.sh decide               MOVES THE BOLT since 2026-12-05: asking for where
+#                                       the bolt already is now costs one COMMAND
 #   request-eq3.sh one <s|l|u>          one request, matched to its own verdict
 #   request-eq3.sh storm <n> [l|u]      n concurrent: refusals, superseded verdicts, one movement
 #   request-eq3.sh opposite             two opposite requests: the newest is the one obeyed
@@ -32,10 +31,9 @@
 #
 # `probe`, `poll` and `retained` send nothing that can move the bolt, and each of
 # them fails if it sees a request admitted when none should have been. `decide` asks
-# for the position the lock itself reported seconds ago, so the worst it can do is put
-# the bolt where it already was; if a key was turned in those seconds, one motion does
-# happen. Everything from `one` down needs --bolt-ok plus a typed confirmation: door
-# open, key in hand.
+# for the position the lock itself reported seconds ago and, since the command stopped
+# being preceded by a read, now writes it: it needs --bolt-ok like the rest. Everything
+# from `one` down needs --bolt-ok plus a typed confirmation: door open, key in hand.
 #
 # Options: --host <addr>, --bolt-ok, --yes, --timeout <seconds>
 # Environment: EQ3_HOST, EQ3_TIMEOUT, EQ3_BOLT_OK, EQ3_LOG_DIR, and
@@ -315,16 +313,22 @@ retained() {
   pass "a retained MQTT command admitted no request (seq stayed $seq0) and said so: ${refusal##* }"
 }
 
-# The write decision itself, asked where a wrong answer costs almost nothing. `poll`
-# proves a read admits nothing; this proves the opposite half of 2U: that a request for
-# the position a fresh read confirms sends no COMMAND. The mirror case - a request for
-# the *other* position must write exactly once - moves the bolt, so it belongs to `one`
-# at the door with a witness, and its evidence is `sends=` moving by one.
+# The write decision itself. `poll` proves a read admits nothing; this proves what the
+# fast path promises in its place: a request for the position the lock last reported
+# costs exactly one COMMAND, and the position it produces is the one that settles the
+# request. The mirror case - a request for the *other* position must also write exactly
+# once - is `one`, at the door with a witness.
 #
-# It asks for the position the lock reported seconds ago, so the worst a wrong board can
-# do is put the bolt where it already was - the same stance `retained` takes, and stated
-# here because a key turned in those seconds means one motion does happen.
+# Since 2026-12-05 the command is written before anything is asked of the lock (see
+# `sendCommandAndWatch`), so nothing may skip a write: this request costs a COMMAND and
+# may move the bolt, which is why it stands behind the same gate as `one`. It fails the
+# old claim that a fresh read could spare the write, because that is no longer what the
+# firmware does.
+#
+# Physically: one motor cycle, or silence if the lock ignores a command for where its
+# bolt already sits. Only the witness at the door says which.
 decide() {
+  bolt_gate
   local before wire at cmds0 skips0 boot posted code body id after rc verdict cmds1 skips1 wire1
   before=$(snap) || fail "no status from $host"
   has_request_fields "$before" || fail "this build reports no request fields"
@@ -337,7 +341,7 @@ decide() {
     2) at=unlock ;;
     3) at=lock ;;
     4) fail "the last read says OPENED, which is not a bolt at rest, so an unlock must still be commanded. That half moves the bolt: run it at the door with 'request-eq3.sh one u'" ;;
-    *) fail "the last read named no resting position ($(eq3_lock_name "$wire")). Run 'act-eq3.sh s' and ask again: the skip can only be tested against a bolt the lock says is at rest" ;;
+    *) fail "the last read named no resting position ($(eq3_lock_name "$wire")). Run 'act-eq3.sh s' and ask again: this check needs a position the lock says is at rest, to compare the COMMAND it now sends against" ;;
   esac
   read -r boot _ _ _ _ _ <<<"$(fields "$before")"
   cmds0=$(jq -r '.counters.commandsSent' <<<"$before")
@@ -359,19 +363,16 @@ decide() {
   read -r _ verdict <<<"$(finished "$after")"
   cmds1=$(jq -r '.counters.commandsSent' <<<"$after")
   skips1=$(jq -r '.counters.writesSkipped' <<<"$after")
-  wire1=$(jq -r '.lastJob.lockStatus // -1' <<<"$after")
   echo "  after: $(eq3_summary "$after")"
-  if [ "$cmds1" != "$cmds0" ]; then
-    if [ "$wire1" != "$wire" ]; then
-      fail "a COMMAND was sent ($cmds0 -> $cmds1) and the position the lock reports changed ($wire -> $wire1): the bolt moved between the read and the request. Not a pass either way; ask again"
-    fi
-    fail "a COMMAND was sent ($cmds0 -> $cmds1) for the position the lock had just reported: the write was skipped on something other than a fresh read, or the read lied"
-  fi
-  [ "$skips1" -gt "$skips0" ] ||
-    fail "no COMMAND was sent, but nothing records that a fresh read justified skipping it (writesSkipped stayed $skips0): 'nothing happened' and 'nothing was needed' are different claims"
+  [ "$cmds1" -gt "$cmds0" ] ||
+    fail "no COMMAND was sent for the position the lock had just reported (commandsSent flat at $cmds0): this firmware writes before it asks, so one ask costs one write"
+  [ "$cmds1" -eq "$((cmds0 + 1))" ] ||
+    fail "commandsSent moved by more than one ($cmds0 -> $cmds1) for a single request: one ask, one COMMAND"
+  [ "$skips1" = "$skips0" ] ||
+    fail "writesSkipped moved ($skips0 -> $skips1): nothing in this firmware is allowed to skip a write, so a non-zero count means a skip decision came back"
   [ "$verdict" = verified ] ||
     fail "the request ended '$verdict' for a position the lock had just reported, not 'verified'"
-  pass "no COMMAND for a position a fresh read confirmed: commandsSent flat at $cmds0, writesSkipped $skips0 -> $skips1, verdict verified. Physically: no motor sound"
+  pass "exactly one COMMAND for a position the lock had just reported: commandsSent $cmds0 -> $cmds1, writesSkipped flat at $skips0, verdict verified. Physically: one motor cycle, or silence if the lock ignores a no-op command - the witness decides which"
 }
 
 # ---------------------------------------------------------------------------
@@ -593,7 +594,7 @@ door() {
   # per-step witness prompts below, not six identical warnings.
   assume_yes=1
   local steps=('probe' 'poll' 'decide' 'one u' 'one l' 'storm 10 u' 'opposite' 'during_poll u' 'queued_reboot u')
-  local expect=('' '' ''
+  local expect=('' '' 'ONE motor cycle (or silence, if the lock ignores a no-op command), ending where it already was'
                 'the bolt is UNSECURED, or it made no sound and cmd=false because it was already there'
                 'the bolt is SECURED'
                 'exactly ONE movement, ending UNSECURED'

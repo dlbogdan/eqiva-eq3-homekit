@@ -6,6 +6,7 @@
 #   ./scripts/ota-eq3.sh --no-build       # push what is already built (still cold-verified)
 #   ./scripts/ota-eq3.sh --app-only       # push the app image only
 #   ./scripts/ota-eq3.sh --web-only       # push the web image only
+#   ./scripts/ota-eq3.sh --full-web       # rewrite the whole web partition instead of the changed files
 #   ./scripts/ota-eq3.sh --host 10.9.30.x # name the board instead of finding it
 #   ./scripts/ota-eq3.sh --target pros3   # other bench board
 #   ./scripts/ota-eq3.sh --yes            # no confirmation prompt
@@ -42,8 +43,9 @@
 #      back. Tag what you push.
 #   5. Nothing is sent that the partition cannot hold. Sizes are read from the table
 #      the build resolved, and the margin is not symmetric: the app has 37 % of its
-#      slot free, the web image is 1,835,008 bytes in a partition of exactly
-#      1,835,008 bytes.
+#      slot free, the web image is 917,504 bytes in a partition of exactly
+#      917,504 bytes, and only 165,901 of those bytes are content - which is why the
+#      default web push is per-file (`/ota/file`) and not the whole image.
 #
 # Deliberately NOT done: nothing here touches the lock. No BLE command, no
 # actuation request. And a warning the first run has to answer - no over-the-air
@@ -61,6 +63,7 @@ BUILD_IT=1
 DRY=0
 ASSUME_YES=0
 ALLOW_SAME_VERSION=0
+FULL_WEB=0
 
 while [ $# -gt 0 ]; do
   case $1 in
@@ -72,6 +75,7 @@ while [ $# -gt 0 ]; do
     --dry)               DRY=1; shift ;;
     --yes)               ASSUME_YES=1; shift ;;
     --allow-same-version) ALLOW_SAME_VERSION=1; shift ;;
+    --full-web)          FULL_WEB=1; shift ;;
     -h|--help)           sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//; $d'; exit 0 ;;
     *)                   echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -205,12 +209,16 @@ if [ "$DRY" = 1 ]; then
 fi
 
 if [ "$ASSUME_YES" != 1 ]; then
-  if [ "$MODE" != app ]; then
-    echo "note: the web push erases its whole partition before the body is written" \
-      "(WebServerManager.cpp:2703), and that partition is exactly the size of the" \
-      "image. A push that dies partway leaves no web UI: GET / answers 404 while the" \
-      "JSON API keeps working. Confirmed on 2026-12-04, and confirmed recoverable -" \
-      "the next push wrote the image in 4.7 s and the UI came back." >&2
+  if [ "$MODE" != app ] && [ "$FULL_WEB" = 1 ]; then
+    echo "note: --full-web erases the whole web partition before the body is written" \
+      "(WebServerManager.cpp, the /ota/littlefs route), and that partition is exactly the" \
+      "size of the image. A push that dies partway leaves no web UI: GET / answers 404 while" \
+      "the JSON API keeps working. Confirmed on 2026-12-04, and confirmed recoverable - the" \
+      "next push wrote the image and the UI came back." >&2
+  elif [ "$MODE" != app ]; then
+    echo "note: the web half is compared by SHA-256 first (GET /eqiva/webassets); only the" \
+      "files that differ are sent, one at a time, each written to <path>.part and renamed." \
+      "The partition is never erased, so an interrupted push costs one file, not the UI." >&2
   fi
   printf 'Push to %s: %s%s, rebooting the board. The lock is not touched. Continue? [y/N] ' \
     "$host" "$(basename "$APP_BIN")" "$([ "$MODE" = app ] || printf ' + %s' "$(basename "$WEB_BIN")")"
@@ -289,12 +297,102 @@ push() {
 
 # Web first, app second: see the header. A half-done pair never leaves a new app
 # booting over an erased web partition.
+#
+# The web half has two routes now, and the per-file one is the default:
+#
+#   GET  /eqiva/webassets          every asset the board holds, with its size and
+#                                  SHA-256, plus one aggregate digest over
+#                                  "<path>:<sha256>\n" of all of them, sorted by
+#                                  path. The same computation over data/dist
+#                                  answers "is the board current" without moving
+#                                  176 KB to find out.
+#   POST /ota/file?path=/assets/x  one file, written to <path>.part and renamed
+#                                  into place. The served name is never
+#                                  half-written, so a push that dies mid-body
+#                                  costs the one file, not the UI.
+#
+# The whole-partition route (`/ota/littlefs`) is still there and still the fallback:
+# it is what a board with a corrupted or unmounted filesystem needs, and it is what
+# --full-web asks for. It is also the route whose failure mode is documented in
+# BENCH check 33 - the partition is erased before the body arrives, and an
+# interrupted push left GET / answering 404 until the next one landed.
+#
+# The digest helpers themselves live in _eq3.sh, because scripts/webassets-eq3.sh
+# asks the same question without pushing anything.
+push_file() {
+  local path=$1 file=$2 size out http
+  size=$(wc -c <"$file" | tr -d ' ')
+  out=$(curl -sS -H 'Expect:' --max-time "${EQ3_PUSH_TIMEOUT:-120}" -X POST \
+        -H 'Content-Type: application/octet-stream' --data-binary "@$file" \
+        ${AUTH[@]+"${AUTH[@]}"} -w $'\n%{http_code}' \
+        "http://$host/ota/file?path=$path" 2>&1)
+  http=${out##*$'\n'}
+  out=${out%$'\n'*}
+  if [ "${http:0:1}" = 2 ]; then
+    echo "   $path ($size B): $(jq -r '.sha256 // "written"' <<<"$out" 2>/dev/null || printf 'written')"
+    return 0
+  fi
+  echo "   $path: ${http:-no response} $(jq -r '.error // "no message"' <<<"$out" 2>/dev/null || printf '%s' "${out:-no body}")" >&2
+  return 1
+}
+
+web_pushed=all
 if [ "$MODE" != app ]; then
-  push littlefs "$WEB_BIN" || {
-    echo "STOPPED before rebooting: the web push failed. The board is still running the build it was running; nothing is scheduled to boot differently." >&2
-    eq3_record "ota host=$host result=failed stage=web"
-    exit 1
-  }
+  if [ "$FULL_WEB" = 1 ]; then
+    echo ">> --full-web: pushing the whole filesystem image"
+    push littlefs "$WEB_BIN" || {
+      echo "STOPPED before rebooting: the web push failed. The board is still running the build it was running; nothing is scheduled to boot differently." >&2
+      eq3_record "ota host=$host result=failed stage=web"
+      exit 1
+    }
+  else
+    board_json=$(curl -sS --max-time 10 "http://$host/eqiva/webassets" ${AUTH[@]+"${AUTH[@]}"} 2>/dev/null || true)
+    board_digest=$(jq -r '.digest // ""' <<<"$board_json" 2>/dev/null || printf '')
+    build_digest=$(eq3_web_digest)
+    if [ -n "$board_digest" ] && [ "$board_digest" = "$build_digest" ]; then
+      echo ">> web assets already current: digest ${board_digest:0:16}… over $(jq -r '.files' <<<"$board_json") files ($(jq -r '.bytes' <<<"$board_json") B); nothing pushed"
+      web_pushed=none
+    else
+      echo ">> web assets differ: board ${board_digest:-not readable} build ${build_digest}"
+      echo "   pushing the files that differ, one at a time"
+      changed=0
+      while IFS=$'\t' read -r sum path; do
+        board_sum=$(jq -r --arg p "$path" '.assets[]? | select(.path==$p) | .sha256' <<<"$board_json" 2>/dev/null || printf '')
+        if [ "$board_sum" = "$sum" ]; then
+          continue
+        fi
+        changed=$((changed + 1))
+        case $path in
+          /index.html.gz) local_file=data/dist/index.html.gz ;;
+          *) local_file="data/dist${path}" ;;
+        esac
+        if [ ! -f "$local_file" ]; then
+          echo "   no local file for $path" >&2
+          web_pushed=failed
+          break
+        fi
+        push_file "$path" "$local_file" || { web_pushed=failed; break; }
+      done <<<"$(eq3_web_manifest)"
+
+      if [ "$web_pushed" = failed ]; then
+        echo ">> per-file push did not finish; falling back to the whole-image push"
+        web_pushed=all
+        push littlefs "$WEB_BIN" || {
+          echo "STOPPED before rebooting: both web routes failed." >&2
+          eq3_record "ota host=$host result=failed stage=web-both"
+          exit 1
+        }
+      else
+        echo "   $changed file(s) sent; the board did not need the other $(( $(eq3_web_manifest | wc -l | tr -d ' ') - changed ))"
+        # Extra files the build no longer produces are reported, not deleted: the
+        # page names its chunks, so a stale chunk costs flash and nothing else.
+        stale=$(comm -23 <(jq -r '.assets[]?.path' <<<"$board_json" 2>/dev/null | LC_ALL=C sort) \
+                          <(eq3_web_manifest | cut -f2 | LC_ALL=C sort) | tr '\n' ' ')
+        [ -n "$stale" ] && echo "   on the board but not in this build (harmless, not removed): $stale"
+        web_pushed=files
+      fi
+    fi
+  fi
 fi
 if [ "$MODE" != web ]; then
   push firmware "$APP_BIN" || {
@@ -379,6 +477,24 @@ if [ "$MODE" != app ]; then
     ok=0
   else
     echo "  web:   serving this build's bundle ($(printf '%s\n' "$served" | wc -w | tr -d ' ') assets)"
+  fi
+
+  # Bytes, not just names. The board hashes what it holds (`GET /eqiva/webassets`),
+  # so this survives the two cases the name comparison cannot decide: a chunk that
+  # kept its name and changed its bytes, and a per-file push that answered 200 and
+  # did not land.
+  after_json=$(curl -sS --max-time 10 "http://$host/eqiva/webassets" ${AUTH[@]+"${AUTH[@]}"} 2>/dev/null || true)
+  after_digest=$(jq -r '.digest // ""' <<<"$after_json" 2>/dev/null || printf '')
+  build_digest=$(eq3_web_digest)
+  if [ -z "$after_digest" ]; then
+    echo "note: the board did not answer /eqiva/webassets; the web half is checked by names only" >&2
+  elif [ "$after_digest" = "$build_digest" ]; then
+    echo "  web:   digest $after_digest over $(jq -r '.files' <<<"$after_json") files matches this build"
+  else
+    echo "MISMATCH: the board holds $after_digest, this build produces $build_digest" >&2
+    jq -r '.assets[]? | "  board \(.path) \(.sha256)"' <<<"$after_json" 2>/dev/null | head -8 >&2
+    eq3_web_manifest | while IFS=$'\t' read -r sum path; do printf '  build %s %s\n' "$path" "$sum"; done | head -8 >&2
+    ok=0
   fi
 fi
 

@@ -9,6 +9,7 @@
 #include "config.hpp"
 #include <esp_event.h>
 #include <esp_wifi.h>
+#include <esp_heap_caps.h>
 #include "dns_server.h"
 #include "HomeKitLock.hpp"
 #include "LockManager.hpp"
@@ -17,6 +18,7 @@
 #include "ReaderDataManager.hpp"
 #include "HardwareManager.hpp"
 #include "MqttManager.hpp"
+#include "MemReport.hpp"
 #include "WebServerManager.hpp"
 #include <functional>
 #include <sodium/crypto_sign.h>
@@ -47,24 +49,6 @@ static dns_server_handle_t dns_server = NULL;
 
 bool pollHS = false;
 
-static void dhcp_set_captiveportal_url(void) {
-    esp_netif_ip_info_t ip_info;
-    esp_netif_get_ip_info(esp_netif_get_handle_from_ifkey("WIFI_AP_DEF"), &ip_info);
-
-    char ip_addr[16];
-    inet_ntoa_r(ip_info.ip.addr, ip_addr, 16);
-    ESP_LOGI("Main", "Setting up captive portal on IP: %s", ip_addr);
-
-    char captiveportal_uri[32];
-    snprintf(captiveportal_uri, sizeof(captiveportal_uri), "http://%s", ip_addr);
-
-    esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
-
-    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_netif_dhcps_stop(netif));
-    ESP_ERROR_CHECK(esp_netif_dhcps_option(netif, ESP_NETIF_OP_SET, ESP_NETIF_CAPTIVEPORTAL_URI, captiveportal_uri, strlen(captiveportal_uri)));
-    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_netif_dhcps_start(netif));
-}
-
 /**
  * Is the setup access point's teardown already running? Guards against two teardowns
  * racing each other; cleared by the teardown itself and by a fresh bring-up.
@@ -82,7 +66,8 @@ static void start_captive_portal(void)
 {
     // The access point is back, so a later teardown can be scheduled again.
     apTeardownRunning.store(false);
-    dhcp_set_captiveportal_url();
+    // DHCP option 114 advertises an HTTPS captive-portal API, not an HTML page.
+    // Use the existing DNS and HTTP probe redirect for this HTTP-only portal.
 
     dns_server_config_t dns_config = DNS_SERVER_CONFIG_SINGLE("*", "WIFI_AP_DEF");
     dns_server = start_dns_server(&dns_config);
@@ -154,7 +139,7 @@ static uint8_t pick_setup_ap_channel(void)
     for (int i = 0; i < found; i++) {
       // A 20 MHz BSS collides with anything whose centre is within four channels.
       if (abs(candidate - WiFi.channel(i)) <= 4) {
-        penalty -= WiFi.RSSI(i);          // a louder neighbour is a worse channel
+        penalty += std::max(1, 100 + static_cast<int>(WiFi.RSSI(i)));
       }
     }
     ESP_LOGI("Main", "Setup AP channel: channel %2d penalty %d", candidate, penalty);
@@ -219,6 +204,11 @@ static void ap_state_watchdog(void *)
     vTaskDelay(pdMS_TO_TICKS(waitMs));
     log_setup_ap_state("later");
   }
+  // 8,192 bytes for three delayed log lines. The mark is what justifies the next
+  // number: this task and `ap_off` are 16 KiB of internal RAM spent on logging
+  // and a teardown, and they are created while the setup AP is up - the one
+  // moment the board is also running a portal, a DNS server and a web server.
+  memdiag::reportOwnStackMark("ap_watch");
   vTaskDelete(nullptr);
 }
 
@@ -277,38 +267,76 @@ void end_setup_ap(const char *reason)
     return;   // already tearing down; several events ask, and the first one wins
   }
   ESP_LOGI("Main", "Ending the setup access point: %s", reason);
-  // 8 KB: this task stops the DNS server, drops the soft-AP and restarts the board,
-  // which is the kind of work that overflowed the 4 KB `hs_cmd` stack on 2026-12-02.
-  if (xTaskCreate(ap_off_task, "ap_off", 8192, nullptr, 2, nullptr) != pdPASS) {
+  // 4 KB: this task now only waits, prints one line and restarts the chip, so it asks
+  // the heap for half of what it used to at the moment the heap is smallest. It is not
+  // smaller than nothing: the work here once overflowed the 4 KB `hs_cmd` stack on
+  // 2026-12-02, and the size was 8 KB until 2026-12-06, when 8 KB turned out to be the
+  // failure rather than the fix - on the classic ESP32 bench board (PICO-D4, no PSRAM)
+  // `xTaskCreate` failed right after the AP/STA hand-off, the setup access point stayed
+  // up and the portal sat at "restarting on your network". The high-water mark of the
+  // version that did all the teardown work in place was 2,996 B used of 8,192; this one
+  // does strictly less, and `reportOwnStackMark` below says how much less. What was
+  // actually available is in the failure line.
+  if (xTaskCreate(ap_off_task, "ap_off", 4096, nullptr, 2, nullptr) != pdPASS) {
     apTeardownRunning.store(false);
-    ESP_LOGE("Main", "Could not schedule the setup access point teardown");
+    ESP_LOGE("Main", "Could not schedule the setup access point teardown: internal heap %lu B free, largest block %lu B",
+             static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned long>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
   }
 }
 
 /**
- * @brief Tear the setup access point down, then restart the board.
+ * @brief Restart the board: the setup access point ends with the chip.
  *
  * One pass, started only by end_setup_ap(). Nothing in here decides whether the access
  * point should still be up: that question was answered by the event that got here.
+ *
+ * It does one thing now, and it used to do three. Measured on the bench on 2026-12-06,
+ * classic ESP32 bench board (PICO-D4, no PSRAM), during a real portal onboarding:
+ *
+ *   16:35:11 [123941] Ending the setup access point: the browser reached the ... page
+ *   16:35:13 [125939] dns_server stack: 4400 B of its stack still unused   <- last line
+ *
+ * The task woke at 125,941 ms, one millisecond after that DNS line, and the board then
+ * printed nothing for the remaining 4 minutes 28 seconds of the capture: not the
+ * "Captive-portal DNS server stopped" line this function used to print first, not a
+ * panic, not a backtrace. The access point went on beaconing - the phone stayed
+ * attached to it - and the web server answered requests with an empty body, which is
+ * the shape of the report "it does not stop the self AP, I am stuck at restarting on
+ * your network".
+ *
+ * The first thing the task did was `stop_dns_server()`, which is `vTaskDelete(handle->task)`
+ * followed by `free(handle)` (components/dns_server/dns_server.c:304) on a task that at
+ * that instant was blocked in `recvfrom` on a captive-portal socket. Deleting a task that
+ * owns a blocked lwIP socket and freeing the handle it dereferences in its loop is how a
+ * board ends up alive, mute and unreachable without a word of blame in the log. Which
+ * exact lock it wedged is marked as inferred: a silent hang prints no evidence, and the
+ * capture shows only that the silence begins at that call.
+ *
+ * A second way the same line of work fails on this board, measured on 2026-12-06 at
+ * 16:47:13 of a quiet idle board: `task ipc0 has 312 B of stack left, under the 1024 B
+ * floor: the next deeper call path corrupts memory rather than failing` - the fork's own
+ * stack floor check (WebServerManager.cpp) reading the IPC task, which is where
+ * `WiFi.softAPdisconnect()` and `WiFi.mode()` do their work. So the mode change this task
+ * used to make runs on a task that is already 312 B from the end of its stack. Which of
+ * the two paths (the deleted socket task, or the deeper call on ipc0) produced the silence
+ * is inferred, not shown: a hang that kills the log prints no verdict. Both are gone.
+ *
+ * Stopping the redirect server and re-picking the Wi-Fi mode are therefore both out: the
+ * restart below takes the access point, the DNS server, the socket and this task with it,
+ * in one instruction, on a board that had 11-26 KB of internal heap free at the moment the
+ * old version needed several KB of it. What decides the next boot's network is the saved
+ * credentials, not this function: they were written at 16:35:08 (`MISCDATA successfully
+ * saved`) before this ran, and `start_setup_ap()` is only reached while the station is
+ * down (main.cpp, the Wi-Fi callback).
  */
 static void ap_off_task(void *)
 {
   vTaskDelay(pdMS_TO_TICKS(AP_TEARDOWN_FLUSH_MS));
 
-  if (dns_server != NULL) {
-    stop_dns_server(dns_server);
-    dns_server = NULL;
-    ESP_LOGI("Main", "Captive-portal DNS server stopped");
-  }
-  const int modeBefore = static_cast<int>(WiFi.getMode());
-  WiFi.softAPdisconnect(true);
-  WiFi.mode(WIFI_STA);
-  ESP_LOGI("Main", "Setup access point is off (mode %d -> %d); the board is reachable at %s",
-           modeBefore, static_cast<int>(WiFi.getMode()),
-           WiFi.localIP().toString().c_str());
-  apTeardownRunning.store(false);
-
   ESP_LOGI("Main", "Restarting; the board will be at %s", WiFi.localIP().toString().c_str());
+  memdiag::reportOwnStackMark("ap_off");
+  apTeardownRunning.store(false);
   esp_restart();
 }
 
@@ -332,25 +360,27 @@ static void start_setup_ap(void *)
   mqttManager->end();
   mqttUp.store(false);   // brought back by the Wi-Fi callback when the station is up
   webServerManager.end();
-  WiFi.mode(WIFI_AP_STA);
   uint8_t mac[6];
   esp_read_mac(mac, ESP_MAC_BT);
   const std::string macStr = fmt::format("HK_{:02X}{:02X}{:02X}{:02X}", mac[2], mac[3], mac[4], mac[5]);
   auto misc = configManager.getConfig<espConfig::misc_config_t>();
   // Channel chosen by listening, WPA2, HT20: see pick_setup_ap_channel().
   const uint8_t apChannel = pick_setup_ap_channel();
+  // scanNetworks enables STA. Keep an existing LAN connection, otherwise let
+  // WiFi.begin() enable STA when the user actually submits credentials.
+  if (!WiFi.isConnected()) {
+    WiFi.mode(WIFI_AP);
+  }
   if (!WiFi.softAP(macStr.c_str(), misc.accessPointPassword.c_str(), apChannel, false, 4)) {
     ESP_LOGE("Main", "Could not start setup access point %s", macStr.c_str());
     apStartInProgress.store(false);
     vTaskDelete(nullptr);
     return;
   }
-  // 802.11b/g keeps the BSS at 20 MHz. Allowing 11n here made the driver pick
-  // a 40 MHz BSS (channel 11 with the secondary above), which only widens the
-  // part of the band we are fighting over.
-  const esp_err_t proto = esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G);
-  if (proto != ESP_OK) {
-    ESP_LOGW("Main", "Could not set setup AP protocol: %s", esp_err_to_name(proto));
+  // Limit channel width without disabling 802.11n for portal clients.
+  const esp_err_t bandwidth = esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
+  if (bandwidth != ESP_OK) {
+    ESP_LOGW("Main", "Could not set setup AP bandwidth: %s", esp_err_to_name(bandwidth));
   }
   apply_wifi_tx_power_limit();
   start_captive_portal();
@@ -361,6 +391,10 @@ static void start_setup_ap(void *)
   }
   webServerManager.begin();
   apStartInProgress.store(false);
+  // This stack has a history: main.cpp's comment above records the hs_cmd overflow
+  // that happened when this work ran on 4 KiB. 8,192 is the answer to that, and the
+  // mark says whether 8,192 is also too much.
+  memdiag::reportOwnStackMark("ap_start");
   vTaskDelete(nullptr);
 }
 

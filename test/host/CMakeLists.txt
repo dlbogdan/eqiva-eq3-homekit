@@ -50,3 +50,10 @@ target_compile_options(eqiva_host_tests PRIVATE -Wall -Wextra)
 
 enable_testing()
 add_test(NAME eqiva_host_tests COMMAND eqiva_host_tests)
+
+# HapOut byte-equivalence, standalone (no mbedTLS, no firmware sources): guards the
+# size cut that removed std::ostream/std::streambuf from HomeSpan's output object.
+# See the header of the file for what it does and does not prove.
+add_executable(hapbuf_equiv ${CMAKE_CURRENT_SOURCE_DIR}/src/hapbuf_equiv.cpp)
+target_compile_options(hapbuf_equiv PRIVATE -Wall -Wextra)
+add_test(NAME hapbuf_equiv COMMAND hapbuf_equiv)

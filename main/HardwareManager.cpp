@@ -346,7 +346,15 @@ void HardwareManager::begin() {
     create_timer(altActionInit_timer_args, m_altActionInitTimer, "altActionInitTimer");
 
     m_hwEventQueue = xQueueCreate(10, sizeof(HwEvent));
-    xTaskCreateUniversal(hwEventTaskEntry, "hw_event_task", 3580, this, 3, &m_hwEventTaskHandle, 1);
+    // 5,120 B, up from 3,580. The board named the number itself: `GET /eqiva/status` on
+    // the classic ESP32 bench board, 2026-12-06, reports worst-ever free stack per task
+    // and this one had **564 B of 3,580 left** — third tightest on the board, behind only
+    // the two `ipc` tasks, and inside the 1,024 B floor this tree warns at. The task takes
+    // events off `m_hwEventQueue` and calls into HomeSpan, MQTT and the lock layer from
+    // them, so the depth depends on the deepest thing a tag or a GPIO event can trigger,
+    // which is not something the 3,580 was ever measured against. Cost 1,540 B of
+    // internal RAM against 68,156 B free on that board.
+    xTaskCreateUniversal(hwEventTaskEntry, "hw_event_task", 5120, this, 3, &m_hwEventTaskHandle, 1);
     ESP_LOGI(TAG, "Hardware initialization complete.");
 }
 

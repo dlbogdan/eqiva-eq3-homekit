@@ -19,6 +19,7 @@
 #include "SetupFinish.hpp"
 #include "eqiva/crypto.hpp"
 #include "eqiva/framing.hpp"
+#include "eqiva/gap.hpp"
 #include "eqiva/key_card.hpp"
 #include "eqiva/message.hpp"
 #include "eqiva/motion.hpp"
@@ -862,6 +863,55 @@ void testEqivaCalibration() {
   CHECK(std::string(calibrationReasonName(CalibrationReason::None)) == "none");
 }
 
+/**
+ * @brief What to do when GAP refuses to start a radio procedure, and what to call it.
+ *
+ * The measured case this guards, bench board 2026-12-06 21:42:45:
+ *
+ *   [E][NimBLE] ble_gap_disc_ext_validate rc=15
+ *   [E][EqivaBle] scan could not start
+ *   [W][EqivaBle] 00:1a:22:18:44:56 not seen within 10000 ms over 0 scan passes
+ *   [I][EqivaBle] status ... -> scan/peer-not-found total=1517ms scan=13ms
+ *
+ * rc 15 is BLE_HS_EBUSY: the connect cancelled one millisecond earlier was still
+ * unwinding, so the radio never listened. The session blamed the lock. Two decisions
+ * were wrong and both are decided in eqiva/gap.hpp: retry a refusal whose cause clears
+ * by itself, and never report an unlistened scan as the peer being absent.
+ */
+void testGapRefusalPolicy() {
+  // Retryable: state that clears on its own. The first of these is the measured one.
+  CHECK(retryable(GapRefusal::Busy));
+  CHECK(retryable(GapRefusal::Already));
+  CHECK(retryable(GapRefusal::Preempted));
+  CHECK(retryable(GapRefusal::TryAgain));
+
+  // Not retryable: our own broken setup. Spending the scan budget on these would buy
+  // nothing, and the caller needs to hear about the setup rather than about the lock.
+  CHECK(!retryable(GapRefusal::InvalidParams));
+  CHECK(!retryable(GapRefusal::Disabled));
+  CHECK(!retryable(GapRefusal::Other));
+  CHECK(!retryable(GapRefusal::None));
+
+  // The sentence the owner is given. `peer-not-found` is a claim about the lock and is
+  // only allowed when the radio actually listened for the budget.
+  CHECK(scanError(ScanOutcome::Found) == ErrorCode::None);
+  CHECK(scanError(ScanOutcome::NotSeen) == ErrorCode::PeerNotFound);
+  CHECK(scanError(ScanOutcome::Refused) == ErrorCode::RadioUnavailable);
+  CHECK(scanError(ScanOutcome::Refused) != ErrorCode::PeerNotFound);
+
+  // Both tokens are read by other layers - the page maps them, a script greps for them -
+  // so the mapping is pinned to the words, not just to the enum.
+  CHECK(std::string(errorName(scanError(ScanOutcome::Refused))) == "radio-unavailable");
+  CHECK(std::string(errorName(scanError(ScanOutcome::NotSeen))) == "peer-not-found");
+
+  // Log tokens for the refusal itself, so a bench log can be searched by cause.
+  CHECK(std::string(gapRefusalName(GapRefusal::Busy)) == "gap-busy");
+  CHECK(std::string(gapRefusalName(GapRefusal::Already)) == "gap-already");
+  CHECK(std::string(gapRefusalName(GapRefusal::Preempted)) == "preempted");
+  CHECK(std::string(gapRefusalName(GapRefusal::Disabled)) == "host-disabled");
+  CHECK(std::string(gapRefusalName(GapRefusal::Other)) == "refused");
+}
+
 int main() {
   testRequestAdmission();
   testAesKnownAnswer();
@@ -881,6 +931,7 @@ int main() {
   testBoltMotionPolicy();
   testBoltFollowUpPolicy();
   testEqivaCalibration();
+  testGapRefusalPolicy();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

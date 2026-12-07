@@ -27,3 +27,4 @@ idf_build_set_property(COMPILE_OPTIONS "-DARDUINO_USB_CDC_ON_BOOT" APPEND)
 idf_build_set_property(COMPILE_OPTIONS "-DARDUINO_USB_MODE" APPEND)
 endif()
 idf_build_set_property(COMPILE_OPTIONS "-DUSE_ESP_IDF_LOG" APPEND)
+

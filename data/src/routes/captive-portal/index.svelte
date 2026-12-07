@@ -286,7 +286,8 @@
 				The board is on your network at <span class="font-mono select-all">http://{acquiredIP}/</span>.
 				{saveMessage}
 			</p>
-			<a class="link link-primary" href={continueUrl}>Continue to main setup</a>
+			<!-- An explicit target also bypasses sv-router when the portal was opened by IP. -->
+			<a class="link link-primary" href={continueUrl} target="_blank" rel="noopener">Continue in Safari</a>
 			<p class="text-sm text-base-content/60">
 				Open it in <span class="font-semibold">Safari</span>. Registering a lock needs
 				the phone camera, which this window cannot open.

@@ -248,12 +248,12 @@ void LockManager::setTargetState(uint8_t state, Source source) {
         return;
     }
     // "The cache already says that" is a fact about this board's memory, not about the
-    // bolt, and for a lock that can be read the only thing that may suppress a write is
-    // a fresh authenticated read inside the BLE session (`motion::alreadyAtTarget`,
-    // decided in the worker). So an explicit request is recorded whatever the cached
-    // states say: the key can have been turned since the last read, and the request
-    // still has to be carried out. For a GPIO-only lock, where nothing measures the
-    // bolt, this shortcut is the whole behaviour and stays exactly as it was.
+    // bolt. An explicit request is therefore recorded whatever the cached states say:
+    // the key can have been turned since the last read, and the request still has to be
+    // carried out. Nothing in the session skips a write any more either - the command
+    // goes out before anything is asked of the lock, so a redundant motion is possible
+    // and an unwanted one never. For a GPIO-only lock, where nothing measures the bolt,
+    // the cache shortcut is the whole behaviour and stays exactly as it was.
     const bool measured = m_eqiva && m_eqiva->registered();
     const bool explicit_request = source == HOMEKIT || source == MQTT || source == NFC;
     const bool agrees_with_cache = state == m_targetState && m_currentState == m_targetState;
@@ -262,8 +262,9 @@ void LockManager::setTargetState(uint8_t state, Source source) {
         return;
     }
     if (agrees_with_cache) {
-        ESP_LOGI(TAG, "Cache already says %d and an explicit request asks for it anyway: recorded, because only a "
-                      "fresh read inside the BLE session may skip the write", state);
+        ESP_LOGI(TAG, "Cache already says %d and an explicit request asks for it anyway: recorded, and the command "
+                      "goes to the lock whatever the cache holds",
+                 state);
     }
 
     ESP_LOGI(TAG, "Setting target state to %d (c:%d,t:%d), from source %d", state, m_currentState, m_targetState, static_cast<int>(source));

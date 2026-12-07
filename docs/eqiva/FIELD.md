@@ -54,6 +54,19 @@ on the bolt card with the sequence above on it. `scripts/status-eq3.sh -w` shows
 `calib=YES(reason)`. The badge deliberately does not disable Lock/Unlock: running that
 pair is what clears it.
 
+## "Not found" has two shapes, and only one of them is the lock
+
+`scan/peer-not-found` now means the board **listened for the whole scan budget** and the lock did
+not answer — which is normal for a few seconds after every session, because the lock stops
+advertising after a connection. Wait, then retry once. The honest version of that line reads
+`not seen within 10000 ms over 9 scan passes`.
+
+`scan/radio-unavailable` means the board's own Bluetooth layer refused to start the scan, so the
+lock was never asked anything. That is our fault, not the lock's, and since 2026-12-06 the board
+waits for its radio to settle and tries up to four times inside one session before reporting it
+(BENCH 41). If it does repeat, the line to copy is `scan pass N refused: gap-busy (15), gap
+settled`, plus `positions this session:`.
+
 ## Check both directions
 
 Start with the bolt extended. Run each command separately and watch the bolt before continuing:

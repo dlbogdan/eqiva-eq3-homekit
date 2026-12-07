@@ -1,0 +1,24 @@
+# Name, Type, SubType, Offset, Size, Flags
+# 4 MB flash boards (the classic ESP32 target).
+#
+# Why a separate table: `with_ota.csv` pairs two 0x1E0000 app slots with a
+# 0x20000 littlefs, and that filesystem cannot hold the web bundle. Measured
+# 2026-12-06: packing the 165,901-byte `data/dist` into 131,072 bytes fails with
+# `LittleFSError -28: LFS_ERR_NOSPC`, i.e. the classic target cannot build a
+# flashable image set at all with the current UI.
+#
+# Geometry is forced by the chip: 0x20000 (nvs+otadata+table) + 2*app + spiffs
+# <= 0x400000, so a bigger filesystem can only come from smaller app slots.
+# With 0x1D0000 slots the littlefs gets 0x40000 = 262,144 bytes, which holds the
+# 165,901-byte bundle with 96,243 bytes to spare. The app image must therefore
+# stay at or under 0x1D0000 = 1,900,544 bytes (see docs/eqiva/BENCH.md,
+# "Sizes for the classic ESP32 target").
+#
+# Not OTA-compatible with `with_ota.csv`: offsets differ, so a board running the
+# old layout must be reflashed rather than OTA-updated. Selected per target,
+# never globally.
+nvs,data,nvs,,0x10000,,
+otadata,data,ota,,0x2000,,
+app0,app,ota_0,,0x1D0000,,
+app1,app,ota_1,,0x1D0000,,
+spiffs,data,spiffs,,0x40000,,

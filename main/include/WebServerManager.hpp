@@ -141,6 +141,22 @@ private:
   static esp_err_t handleStaticFiles(httpd_req_t *req);
   static esp_err_t handleWebSocket(httpd_req_t *req);
   static esp_err_t handleOTAUpload(httpd_req_t *req);
+  /**
+   * `POST /ota/file?path=/assets/<name>`: one web asset written into the mounted
+   * filesystem under a temporary name and renamed into place. Exists because the
+   * whole-partition route (`/ota/littlefs`) erases the filesystem before the body
+   * arrives, so an interrupted push 404s the entire UI - BENCH, check 33.
+   */
+  static esp_err_t handleAssetUpload(httpd_req_t *req);
+  /** `GET /eqiva/webassets`: per-file size and SHA-256 of what is on the board. */
+  static esp_err_t handleWebAssets(httpd_req_t *req);
+  /**
+   * Accepts only the two shapes the web partition actually serves -
+   * `/index.html.gz` and `/assets/<file>` - and rejects traversal. A write
+   * endpoint that takes an arbitrary path is a way to overwrite NVS-adjacent
+   * state through the mounted filesystem.
+   */
+  static bool assetPathAllowed(const char *raw, std::string &out);
   static esp_err_t handleCertificateUpload(httpd_req_t *req);
   static esp_err_t handleCertificateStatus(httpd_req_t *req);
   static esp_err_t handleCertificateDelete(httpd_req_t *req);

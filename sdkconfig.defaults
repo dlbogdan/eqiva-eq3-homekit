@@ -50,7 +50,13 @@ CONFIG_ESP_HTTPS_SERVER_ENABLE=y
 CONFIG_ESP_NETIF_RECEIVE_REPORT_ERRORS=y
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
-CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=3584
+# 3,584 was already a raise from ESP-IDF's 2,304, and this board's own floor check still
+# reported the task at 900 B and then 804 B of free stack, several times a minute, on the
+# bench console of 2026-12-06 - the same shape as the door board's reboots that left no
+# warning line behind. sys_evt is where esp_wifi, the captive portal and the HomeKit Wi-Fi
+# handlers run, and this tree turns on software coexistence with a NimBLE central, which
+# makes that call path deeper than on a Wi-Fi-only board.
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4608
 CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
 CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
 CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
@@ -108,6 +114,32 @@ CONFIG_ESP_PANIC_HANDLER_IRAM=y
 CONFIG_ESP_TIMER_IN_IRAM=y
 CONFIG_ESP_SYSTEM_IN_IRAM=y
 
+# --- internal RAM: code that does not have to sit in it ---------------------
+# On ESP32-S3 the D/IRAM region is the heap: every byte of driver code placed
+# there is a byte the allocator never sees. These four moved 29,448 bytes back
+# to the internal heap on the bench board (static D/IRAM 173,659 -> 144,211,
+# docs/eqiva/BENCH.md "Memory"); the price is latency in the Wi-Fi ISR and the
+# scheduler, measured against a lock that pushes JSON, not bulk data.
+# The Wi-Fi ISR variant matters most: ESP_WIFI_IRAM_OPT/RX_IRAM_OPT select how
+# much of libpp/libnet80211 is linked into RAM (-18 KB of the total).
+CONFIG_ESP_WIFI_IRAM_OPT=n
+CONFIG_ESP_WIFI_RX_IRAM_OPT=n
+CONFIG_FREERTOS_PLACE_FUNCTIONS_INTO_FLASH=y
+CONFIG_LIBC_LOCKS_PLACE_IN_IRAM=n
+# Left alone deliberately: measured gain is 295 bytes, and the SPI master driver
+# is the one the W5500/DM9051/KSZ8851SNL paths in this build sit on, whose ISRs
+# can fire while an NVS write has the cache disabled.
+CONFIG_SPI_MASTER_IN_IRAM=y
+
+# Per-task stack high-water marks, reported by /eqiva/status as taskStacks and
+# read out of the map by the same name. Every stack size in this tree is a
+# guess until this reports it; the 2026-12-05 panic at 1,068 bytes of internal
+# free is the failure it exists to catch before it takes a bolt down.
+# Costs about 2 KB of flash (TaskStatus_t support) and ~20 bytes per TCB: on the
+# 4 MB esp32 target, whose app slot has 2,032 bytes free, that has to be paid
+# for in the same change that shrinks something.
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+
 # Bluetooth: NimBLE central, used only by the EQIVA lock client.
 # EQIVA authenticates at the application layer, so the BLE stack's pairing and
 # bonding are off: no SM code, nothing stored. The peripheral and broadcaster
@@ -126,3 +158,16 @@ CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
 # Required: Wi-Fi stays associated while BLE sessions run. Asserted here rather
 # than trusted from its default so a future IDF change cannot quietly drop it.
 CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
+# Task stacks on the radio path, sized for what coexistence actually costs rather
+# than for a board that never runs Wi-Fi and BLE together. Measured on the classic
+# ESP32 bench board on 2026-12-06 (`GET /eqiva/status`, worst-ever free stack):
+# ipc0 312 B and ipc1 464 B left of the 1,024 B the ipc task gets, and
+# nimble_host 692 B left of 4,096 — seven tasks below this tree's own 1,024 B
+# warning floor. `ipc0`/`ipc1` are the tasks esp_wifi runs its work on, and the
+# coex line above is what deepens that path: it is this fork that turns it on.
+# Cost 4 KB + 1 KB of internal RAM, against 68,156 B internal free and a 30,720 B
+# largest block on that same board. The warning these came from says what happens
+# if they are wrong the other way: "the next deeper call path corrupts memory
+# rather than failing".
+CONFIG_ESP_IPC_TASK_STACK_SIZE=3072
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=5120

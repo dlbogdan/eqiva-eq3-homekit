@@ -60,7 +60,18 @@
 #define HK_AUTH_PRECOMPUTE_ENABLED true // Enable HomeKey auth precompute cache
 #endif
 #define NFC_FAST_POLLING_ENABLED false // Poll the PN532 more aggressively for faster tag detection
-#define NFC_READER_TYPE 0 // 0 = PN532, 1 = PN7160, 2 = ST25R3916, 3 = none (HomeKit only)
+// 3 = none. The compiled default is what a board that has never been configured
+// gets, and this fork's boards sit next to a door, not in a hand: an EQIVA bridge
+// with no reader on the bus. With 0 (PN532) such a board spends its life retrying a
+// bus that is not there - `Error establishing PN532 connection` (err=2) twice, then
+// `Reader initialization failed.` and `Reconnect attempt failed. Retrying in 5
+// seconds...`, four lines every five seconds, forever, on every boot. Measured on the
+// bench on 2026-12-06: 184 of those lines inside an eleven-minute console capture,
+// which is what the console looks like when it is the instrument instead of the socket.
+// A board that does have a reader says so in the setup, which is the honest direction
+// of a default. Owner-set on the bench board since 2026-12-02 (BENCH.md row 13); this
+// only makes a fresh board start where that one ended.
+#define NFC_READER_TYPE 3 // 0 = PN532, 1 = PN7160, 2 = ST25R3916, 3 = none (HomeKit only)
 #define NFC_IRQ_PIN 255 // PN7160 IRQ pin (255 = unset)
 #define NFC_VEN_PIN 255 // PN7160 VEN pin (255 = unset)
 #define HS_STATUS_LED 255 // HomeSpan Status LED GPIO pin

@@ -37,7 +37,17 @@ def main() -> int:
     opened = 0
     while time.time() < end:
         try:
-            ports = sorted(glob.glob("/dev/cu.usbmodem*"))
+            # Both console paths this board family uses: the S3's native
+            # USB-Serial-JTAG (`usbmodem*`, where the modem lines are the boot
+            # strapping) and an external UART bridge (`wchusbserial*` /
+            # `usbserial*`), which is how the bench board reaches this Mac when
+            # the USB-C port is being used for power. Missing the second pattern
+            # is how a connected board looks like a silent one.
+            ports = sorted(
+                glob.glob("/dev/cu.usbmodem*")
+                + glob.glob("/dev/cu.wchusbserial*")
+                + glob.glob("/dev/cu.usbserial*")
+            )
             if not ports:
                 time.sleep(0.3)
                 continue

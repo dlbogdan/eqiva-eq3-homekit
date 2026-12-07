@@ -40,13 +40,15 @@ export async function resetPairings() {
 export async function resetWifi() {
   try {
     const response = await fetch("/reset_wifi_cred", {
-      method: 'GET'
+      method: 'POST',
+      cache: 'no-store'
     });
 
-    if (!response.ok) {
-      notifications.addError(`Request Failed`);
+    const result: ApiResponse = await response.json();
+    if (!response.ok || !result.success) {
+      notifications.addError('error' in result ? result.error : 'Wi-Fi reset failed');
+      return;
     }
-    const result : ApiSuccess = await response.json();
     notifications.addSuccess(result.message);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Unknown error occurred';

@@ -345,7 +345,20 @@ private:
   /** Bound on those follow-ups, so a lock stuck moving cannot drive constant polling. */
   static constexpr uint8_t kFollowUpMaxTries = 6;
   static constexpr UBaseType_t kWorkerPriority = 4;
-  static constexpr uint32_t kWorkerStackWords = 4096;
+  /**
+   * Worker stack, in words: 3,072 words = 12,288 bytes.
+   *
+   * Was 4,096 words (16,384 B). docs/eqiva/BENCH.md "Memory" measured the
+   * high-water mark at 11,476-12,796 B free across 43 samples spanning
+   * registration, status reads, both actuations and a 62 s commanded-bolt watch:
+   * the deepest path used 4,908 B, so 12,288 B leaves 7.4 KiB of never-touched
+   * stack - 2.5x the measured peak. Task stacks are always internal RAM
+   * (`portFREERTOS_HEAP_CAPS` in components/freertos/heap_idf.c), so the 4 KiB
+   * this returns is heap the BLE session can use instead of failing to allocate.
+   * The mark for every task, this one included, is now reported as
+   * `taskStacks` on /eqiva/status; a further cut needs that number, not this one.
+   */
+  static constexpr uint32_t kWorkerStackWords = 3072;
 
   EqivaStore &m_store;
   const uint32_t m_bootId;

@@ -14,7 +14,54 @@ CONFIG_SPIRAM_MODE_QUAD=y
 CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
 CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
-CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=n
+# 8 MB of PSRAM exists and the internal 341 KB does not: stop insisting that the
+# radio and the TCP/IP stack live there. `wifi_malloc`/`wifi_calloc`
+# (components/esp_wifi/esp32s3/esp_adapter.c) and LwIP's mem_clib_malloc
+# (components/lwip/port/include/lwipopts.h) both switch to
+# heap_caps_malloc_prefer(SPIRAM first, INTERNAL second) under this one option,
+# and it also moves the Wi-Fi TX buffers from dynamic to static allocation
+# (esp_wifi/Kconfig: dynamic depends on NOT having this option set), which is
+# 16 x ~1.6 KB allocated once at esp_wifi_init() instead of per frame.
+# The 32768-byte internal reserve above is what keeps the genuinely DMA-bound
+# buffers internal: esp_psram_extram_reserve_dma_pool() carves it out of the
+# internal heap and re-registers it as MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL
+# (components/esp_psram/system_layer/esp_psram.c).
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+# Same argument for the two crypto stacks. mbedTLS session memory (the in/out
+# record buffers are 16 KB + 4 KB with MBEDTLS_DYNAMIC_BUFFER already on) and the
+# NimBLE host pools (MSYS: 12x256 + 24x320 = 10,752 bytes) both leave internal
+# RAM. NimBLE's EXTERNAL mode is "SPIRAM only", not "SPIRAM first": it needs the
+# PSRAM to be there, which it is on this board, and the BLE controller itself
+# stays internal either way because its buffers are DMA-bound.
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+# Data cache: left at IDF's default 32 KB. Halving it to 16 KB was measured on a
+# real board on 2026-12-06 and bought nothing: heap_init regions identical at both
+# sizes, the 0x3c000000 region memory_layout.c adds under the option never
+# appears, D/IRAM unchanged. See docs/eqiva/BENCH.md "Measured on the ProS3,
+# 2026-12-06". Do not re-add it without a measurement.
 
 # Unexpected Maker S3 Wi-Fi stability workaround.
 CONFIG_EQIVA_WIFI_TX_POWER_15_DBM=y
+
+# The `coredump` partition in with_ota_8mb.csv, which used to be filesystem
+# padding. IDF's own espcoredump component (in-tree in v5.5, not a managed
+# component): on a panic the ELF image goes to flash, and the host reads it with
+# `idf.py coredump-info` (or `espcoredump.py`). Decoding on the device is left
+# off - it is the default, and booting far enough to decode a dump is not what a
+# board in that state is for. What this buys is the 2026-12-05 failure mode
+# (BENCH checks 33/35/40: reboot with no warning line, internal low water
+# 1,068 B) leaving something readable behind.
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+
+# Paired with the line above, and not optional: measured in docs/eqiva/BENCH.md,
+# coredump with the panic handler in IRAM (sdkconfig.defaults sets
+# ESP_PANIC_HANDLER_IRAM=y, against IDF's default n) costs 17,052 B of internal
+# heap, because components/espcoredump/linker.lf marks every core_dump_* object
+# `noflash` in that case and also pulls esp_flash_api/esp_flash_spi_init out of
+# flash text. With the handler in flash the same feature is free and the total
+# D/IRAM is 143,591 B - 1,196 B below the coredump-off figure - for 19,544 B more
+# flash. Caveat, from IDF's own help for the option: if flash cache is disabled at
+# crash time the handler runs from flash after re-enabling it, which is a small
+# added risk if cache state itself is corrupted.
+CONFIG_ESP_PANIC_HANDLER_IRAM=n

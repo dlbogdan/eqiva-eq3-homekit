@@ -15,6 +15,7 @@
 #include "EqivaController.hpp"
 #include "eqiva/key_card.hpp"
 #include "HomeSpan.h"
+#include "MemReport.hpp"
 #include "MqttManager.hpp"
 #include "NfcManager.hpp"
 #include "ReaderDataManager.hpp"
@@ -34,6 +35,8 @@
 #include "eventStructs.hpp"
 #include "freertos/idf_additions.h"
 #include "loggable.hpp"
+#include "mbedtls/sha256.h"
+#include "nvs.h"
 #include "portmacro.h"
 #include "sodium/randombytes.h"
 #include <LittleFS.h>
@@ -284,7 +287,22 @@ void WebServerManager::begin() {
   // 17 upstream routes + the 5 EQIVA endpoints, with headroom: a full route
   // table makes httpd_register_uri_handler fail silently in the log only.
   ssl_config.httpd.max_uri_handlers = 32;
-  ssl_config.httpd.max_open_sockets = 4;
+  // 8, up from upstream's 4. Why: the UI opens its log socket by itself on every page
+  // load (data/src/routes/layout.svelte calls ws.connect()), so a browser holds one of
+  // the httpd sockets for the whole visit while a browser loading the SPA asks for five
+  // assets at once. Measured on the bench 2026-12-06: `WebSocket connection established:
+  // fd=54` eight seconds after boot with nobody touching a page, then
+  // `httpd_ws_send_frame_async: Failed to send WS payload` during the failing load. With
+  // 4 slots and `lru_purge_enable = true` below, the fifth connection closes the
+  // least-recently-used one in mid-response, which is the shape of a truncated asset.
+  // What it costs: nothing while idle - a slot is only a permit - and a live connection
+  // costs its lwIP PCB plus its send buffer, 5,760 B here
+  // (CONFIG_LWIP_TCP_SND_BUF_DEFAULT), against 48,320 B of free heap measured at
+  // `HTTP server started` on this target and 23,540 B with the setup access point up.
+  // Not proven to be the fault: a 10-way burst of simultaneous requests against an idle
+  // board completed with every byte and no purge and no send error (docs/eqiva/BENCH.md,
+  // 2026-12-06). This is the experiment, not the verdict.
+  ssl_config.httpd.max_open_sockets = 8;
   ssl_config.httpd.stack_size = 8192;
   ssl_config.httpd.uri_match_fn = httpd_uri_match_wildcard;
   ssl_config.httpd.lru_purge_enable = true;
@@ -508,6 +526,16 @@ esp_err_t WebServerManager::ws_post_handshake_cb(httpd_req_t *req) {
   return ESP_OK;
 }
 
+// The log/OTA WebSocket route (`/ws`) is not served while the portal and UI load failure
+// is being chased, for one reason and no other: the SPA opens that socket on every page
+// load and keeps it for the whole visit, so it occupies one of the httpd sockets and its
+// frames - every log line, since this fork set CONFIG_LOG_DEFAULT_LEVEL to INFO - are
+// pushed on the same single httpd task that streams the page's assets. Set to true to
+// bring back the live log page, the OTA progress frames and the pushed notifications;
+// with it off the same log is on the serial console (scripts/eqiva_console.py), which is
+// where the bench reads it from now anyway.
+static constexpr bool kServeWsRoute = false;
+
 void WebServerManager::setupRoutes() {
   ESP_LOGI(TAG, "Setting up routes...");
 
@@ -534,6 +562,7 @@ void WebServerManager::setupRoutes() {
       // Action endpoints
       {"/reboot_device", HTTP_POST, handleReboot, this},
       {"/reset_hk_pair", HTTP_GET, handleHKReset, this},
+      {"/reset_wifi_cred", HTTP_POST, handleWifiReset, this},
       {"/reset_wifi_cred", HTTP_GET, handleWifiReset, this},
       {"/start_config_ap", HTTP_GET, handleStartConfigAP, this},
 
@@ -554,6 +583,10 @@ void WebServerManager::setupRoutes() {
       {"/eqiva/pair", HTTP_POST, handleEqivaPair, this},
       {"/eqiva/settings", HTTP_POST, handleEqivaSettings, this},
       {"/eqiva/forget", HTTP_POST, handleEqivaForget, this},
+      // What the web partition actually holds, hashed: the push script compares it
+      // against what the build produced and sends only the files that differ.
+      // Registered before the `/*` catch-all, which would serve it as a file.
+      {"/eqiva/webassets", HTTP_GET, handleWebAssets, this},
 
       {"/setup/ready", HTTP_GET, handleSetupReady, this},
 
@@ -561,6 +594,9 @@ void WebServerManager::setupRoutes() {
       {"/*", HTTP_GET, handleRootOrHash, this}};
 
   for (auto &r : routes) {
+    if (!kServeWsRoute && strcmp(r.uri, "/ws") == 0) {
+      continue;   // see kServeWsRoute
+    }
     httpd_uri_t uri = {.uri = r.uri,
                        .method = r.method,
                        .handler = r.handler,
@@ -659,6 +695,9 @@ void WebServerManager::setupCaptivePortalRoutes() {
       {"/*", HTTP_GET, handleCaptivePortal, this}};
 
   for (auto &r : routes) {
+    if (!kServeWsRoute && strcmp(r.uri, "/ws") == 0) {
+      continue;   // see kServeWsRoute
+    }
     httpd_uri_t uri = {.uri = r.uri,
                        .method = r.method,
                        .handler = r.handler,
@@ -769,13 +808,14 @@ esp_err_t WebServerManager::handleStaticFiles(httpd_req_t *req) {
   esp_err_t err = ESP_OK;
   while ((bytes_read = file.read((uint8_t*)buffer, sizeof(buffer))) > 0) {
       err = httpd_resp_send_chunk(req, buffer, bytes_read);
-      vTaskDelay(pdMS_TO_TICKS(5));
       if (err != ESP_OK) break;
   }
 
   file.close();
   if (err != ESP_OK) {
-      httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "TLS send error");
+      // Headers (and possibly part of this chunk) are already on the wire.
+      // Return the error so httpd closes the incomplete response immediately.
+      ESP_LOGW(TAG, "Asset transfer interrupted: %s", req->uri);
       return err;
   }
   return httpd_resp_send_chunk(req, NULL, 0); // End chunked stream cleanly
@@ -819,14 +859,11 @@ esp_err_t WebServerManager::handleRootOrHash(httpd_req_t *req) {
   while ((bytes_read = file.read((uint8_t *)buffer, sizeof(buffer))) > 0) {
     if (httpd_resp_send_chunk(req, buffer, bytes_read) != ESP_OK) {
       file.close();
-      httpd_resp_send_chunk(req, NULL, 0);
       return ESP_FAIL;
     }
-    vTaskDelay(pdMS_TO_TICKS(10));
   }
   file.close();
-  httpd_resp_send_chunk(req, NULL, 0);
-  return ESP_OK;
+  return httpd_resp_send_chunk(req, NULL, 0);
 }
 
 // ============================================================================
@@ -1456,13 +1493,31 @@ esp_err_t WebServerManager::handleWifiReset(httpd_req_t *req) {
   if(!instance->basicAuth(req)){
     return sendAuthFailure(req);
   }
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  // HomeSpan reads WIFI/WIFIDATA at boot to choose between STA and the setup AP.
+  // Commit its removal while the HTTP client is still connected.
+  nvs_handle_t wifi;
+  esp_err_t err = nvs_open("WIFI", NVS_READWRITE, &wifi);
+  if (err == ESP_OK) {
+    err = nvs_erase_key(wifi, "WIFIDATA");
+    if (err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND) {
+      err = nvs_commit(wifi);
+    }
+    nvs_close(wifi);
+  }
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "Wi-Fi reset failed: %s", esp_err_to_name(err));
+    return sendJsonError(req, "Could not erase saved Wi-Fi credentials", "500 Internal Server Error");
+  }
+  ESP_LOGI(TAG, "Wi-Fi credentials cleared; rebooting");
   httpd_resp_set_type(req, "application/json");
   std::string response = JsonBuilder::object()
       .addBool("success", true)
-      .addString("message", "Erasing WiFi credentials, device will reboot")
+      .addString("message", "Wi-Fi credentials cleared. Restarting.")
       .toStringUnformatted();
   httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
-  homeSpan.processSerialCommand("X");
+  vTaskDelay(pdMS_TO_TICKS(1000));
+  esp_restart();
   return ESP_OK;
 }
 
@@ -1478,7 +1533,12 @@ esp_err_t WebServerManager::handleStartConfigAP(httpd_req_t *req) {
       .toStringUnformatted();
   httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
   vTaskDelay(pdMS_TO_TICKS(1000));
-  auto run = [](void* p){ homeSpan.processSerialCommand("A"); vTaskDelete(nullptr); };
+  // 4 KiB is what this task has, and it has already overflowed once: BENCH
+  // records `A stack overflow in task hs_cmd` on 2026-12-02 when the access-point
+  // bring-up was run on this stack instead of its own task. The mark is now
+  // reported when it finishes, which is the only way that 4 KiB gets argued down
+  // or up with a number behind it.
+  auto run = [](void* p){ homeSpan.processSerialCommand("A"); memdiag::reportOwnStackMark("hs_cmd"); vTaskDelete(nullptr); };
   xTaskCreate(run, "hs_cmd", 4096, NULL, 5, nullptr);
   return ESP_OK;
 }
@@ -1625,9 +1685,13 @@ esp_err_t WebServerManager::handleCaptivePortal(httpd_req_t *req) {
   }
 
   httpd_resp_set_status(req, "302 Found");
-  httpd_resp_set_hdr(req, "Location", "/captive-portal");
-  httpd_resp_send(req, NULL, 0);
-  return ESP_OK;
+  // Keep the Apple login sheet on its probe origin. After a successful save
+  // its Continue link to the AP's IP must be a native, cross-origin tap.
+  // Other clients can go directly to the numeric address.
+  const std::string location = fmt::format("http://{}/captive-portal", WiFi.softAPIP().toString().c_str());
+  httpd_resp_set_hdr(req, "Location", isConnectivityProbe(req->uri) ? "/captive-portal" : location.c_str());
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_send(req, NULL, 0);
 }
 
 esp_err_t WebServerManager::handleGetCaptivePortalConfig(httpd_req_t *req) {
@@ -1809,6 +1873,9 @@ void WebServerManager::captivePortalEthSaveTask(void *pvParameters) {
   httpd_resp_send(params->req, response.c_str(), HTTPD_RESP_USE_STRLEN);
   httpd_req_async_handler_complete(params->req);
   delete params;
+  // Same argument as `wifi_save_task`: 8,192 bytes, transient, and it starts an
+  // Ethernet driver plus a 3 s IP wait on the way out.
+  memdiag::reportOwnStackMark("eth_save_task");
   vTaskDelete(NULL);
 }
 
@@ -1891,6 +1958,9 @@ void WebServerManager::captivePortalSaveTask(void *pvParameters) {
 
     delete params;
   }
+  // 8,192 bytes on a stack that does a Wi-Fi connect, an NVS write and a JSON
+  // reply, and it is gone before /eqiva/status can ask.
+  memdiag::reportOwnStackMark("wifi_save_task");
   vTaskDelete(NULL);
 }
 
@@ -2564,12 +2634,294 @@ void WebServerManager::statusTimerCallback(void *arg) {
 // OTA Implementation
 // ============================================================================
 
+namespace {
+
+/**
+ * Ceiling for one web asset pushed through /ota/file. The largest file in the
+ * bundle is 83,472 B (vendor-B_jk2DRW.js.gz, measured 2026-12-06) and the whole
+ * partition is 917,504 B, so 256 KB is room to grow without letting a client
+ * fill the web partition one file at a time.
+ */
+constexpr size_t kMaxAssetBytes = 256 * 1024;
+
+/** Read/write granularity for the two asset routes. Heap, not stack. */
+constexpr size_t kAssetChunkBytes = 2048;
+
+/**
+ * Where the web partition appears in the ESP-IDF VFS. `LittleFS.begin()` is called
+ * with its default basePath (WebServerManager.cpp:274), and LittleFSFS::begin()
+ * passes that to esp_vfs_littlefs_register() as base_path and to the FS layer as
+ * its mountpoint, so `LittleFS.open("/assets/x")` is `fopen("/littlefs/assets/x")`.
+ * Listing a directory has to use the absolute VFS path, because this core has no
+ * openDir()/Dir API in the FS layer.
+ */
+constexpr const char *kFsMount = "/littlefs";
+
+void digestToHex(const unsigned char *digest, size_t len, char *out) {
+  static const char *digits = "0123456789abcdef";
+  for (size_t i = 0; i < len; ++i) {
+    out[i * 2] = digits[digest[i] >> 4];
+    out[i * 2 + 1] = digits[digest[i] & 0x0F];
+  }
+  out[len * 2] = '\0';
+}
+
+/**
+ * SHA-256 of a file on the board's LittleFS, as hex.
+ *
+ * @return false when the file cannot be opened or read, which the caller treats
+ *         as "not on the board" - the answer the push script needs.
+ */
+bool fileSha256(const std::string &path, char *hexOut, size_t &bytesOut) {
+  hexOut[0] = '\0';
+  bytesOut = 0;
+  File file = LittleFS.open(path.c_str(), "r");
+  if (!file) {
+    return false;
+  }
+  mbedtls_sha256_context ctx;
+  mbedtls_sha256_starts(&ctx, 0);
+  std::vector<uint8_t> chunk(kAssetChunkBytes);
+  size_t total = 0;
+  while (true) {
+    const size_t got = file.read(chunk.data(), chunk.size());
+    if (got == 0) {
+      break;
+    }
+    if (mbedtls_sha256_update(&ctx, chunk.data(), got) != 0) {
+      file.close();
+      return false;
+    }
+    total += got;
+  }
+  file.close();
+  unsigned char digest[32];
+  if (mbedtls_sha256_finish(&ctx, digest) != 0) {
+    return false;
+  }
+  digestToHex(digest, sizeof(digest), hexOut);
+  bytesOut = total;
+  return true;
+}
+
+esp_err_t sendAssetError(httpd_req_t *req, const char *status, const char *error) {
+  httpd_resp_set_status(req, status);
+  httpd_resp_set_type(req, "application/json");
+  const std::string body = JsonBuilder::object().addBool("success", false)
+                               .addString("error", error)
+                               .toStringUnformatted();
+  return httpd_resp_sendstr(req, body.c_str());
+}
+
+}  // namespace
+
+bool WebServerManager::assetPathAllowed(const char *raw, std::string &out) {
+  if (raw == nullptr) {
+    return false;
+  }
+  const std::string path(raw);
+  if (path == "/index.html.gz") {
+    out = path;
+    return true;
+  }
+  if (path.compare(0, 8, "/assets/") != 0) {
+    return false;
+  }
+  const std::string leaf = path.substr(8);
+  if (leaf.empty() || leaf.find('/') != std::string::npos || path.find("..") != std::string::npos) {
+    return false;
+  }
+  out = path;
+  return true;
+}
+
+esp_err_t WebServerManager::handleWebAssets(httpd_req_t *req) {
+  WebServerManager *instance = getInstance(req);
+  if (!instance->basicAuth(req)) {
+    return sendAuthFailure(req);
+  }
+
+  // The names are collected first and sorted so the aggregate digest is the same
+  // value on every board and every boot, independent of the order littlefs hands
+  // the directory out in. index.html.gz is not inside /assets but is served, so it
+  // is named explicitly.
+  // Listing has to use the absolute VFS path (kFsMount), while every other access
+  // in this file goes through the FS layer, which adds the mountpoint itself.
+  // A leftover `.part` from an interrupted push is not an asset.
+  std::vector<std::string> names{"/index.html.gz"};
+  const std::string assetsDir = std::string(kFsMount) + "/assets";
+  if (DIR *dir = opendir(assetsDir.c_str()); dir != nullptr) {
+    while (const dirent *entry = readdir(dir)) {
+      const std::string leaf(entry->d_name);
+      if (leaf == "." || leaf == "..") {
+        continue;
+      }
+      if (leaf.size() >= 5 && leaf.compare(leaf.size() - 5, 5, ".part") == 0) {
+        continue;
+      }
+      names.push_back("/assets/" + leaf);
+    }
+    closedir(dir);
+  } else {
+    ESP_LOGW(TAG, "webassets: opendir(%s) failed", assetsDir.c_str());
+  }
+  std::sort(names.begin(), names.end());
+
+  // One digest over "path:sha256\n" for every file present. A script comparing that
+  // single value against the same computation over data/dist answers "is the board
+  // current" without transferring 176 KB to find out.
+  mbedtls_sha256_context aggregate;
+  mbedtls_sha256_starts(&aggregate, 0);
+  JsonBuilder rows = JsonBuilder::array();
+  size_t reported = 0;
+  size_t totalBytes = 0;
+  for (const std::string &path : names) {
+    char hex[65];
+    size_t bytes = 0;
+    if (!fileSha256(path, hex, bytes)) {
+      continue;  // absent: the push script sees the gap and sends that file
+    }
+    auto row = JsonBuilder::object();
+    if (row) {
+      row.addString("path", path);
+      row.addNumber("bytes", bytes);
+      row.addString("sha256", hex);
+      rows.addItemToArray(row.extractGuard());
+    }
+    const std::string line = path + ":" + hex + "\n";
+    if (mbedtls_sha256_update(&aggregate, reinterpret_cast<const unsigned char *>(line.data()), line.size()) != 0) {
+      break;
+    }
+    ++reported;
+    totalBytes += bytes;
+  }
+
+  unsigned char digest[32];
+  char aggregateHex[65];
+  if (mbedtls_sha256_finish(&aggregate, digest) != 0) {
+    return sendAssetError(req, "500 Internal Server Error", "digest failed");
+  }
+  digestToHex(digest, sizeof(digest), aggregateHex);
+
+  JsonBuilder body = JsonBuilder::object();
+  body.addBool("success", true);
+  body.addString("digest", aggregateHex);
+  body.addNumber("files", reported);
+  body.addNumber("bytes", totalBytes);
+  body.addItem("assets", rows.extractGuard());
+  httpd_resp_set_type(req, "application/json");
+  const std::string rendered = body.toStringUnformatted();
+  return httpd_resp_send(req, rendered.c_str(), rendered.length());
+}
+
+esp_err_t WebServerManager::handleAssetUpload(httpd_req_t *req) {
+  WebServerManager *instance = getInstance(req);
+
+  // Same lock as the whole-partition routes: a filesystem write and a partition
+  // erase must not run at the same time, and the erase is the one that wins badly.
+  bool expected = false;
+  if (!instance->m_otaInProgress.compare_exchange_strong(expected, true)) {
+    return sendAssetError(req, "409 Conflict", "OTA in progress");
+  }
+  struct LockGuard {
+    std::atomic<bool> &flag;
+    ~LockGuard() { flag.store(false); }
+  } lock{instance->m_otaInProgress};
+
+  char pathParam[192] = {0};
+  char query[256];
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+      httpd_query_key_value(query, "path", pathParam, sizeof(pathParam)) != ESP_OK) {
+    return sendAssetError(req, "400 Bad Request", "path query parameter is required");
+  }
+  std::string target;
+  if (!assetPathAllowed(pathParam, target)) {
+    return sendAssetError(req, "400 Bad Request", "path must be /index.html.gz or /assets/<file>");
+  }
+  if (req->content_len == 0 || req->content_len > kMaxAssetBytes) {
+    return sendAssetError(req, "413 Payload Too Large", "empty body or over 256 KB");
+  }
+
+  // Written to a second name, then renamed. Nothing at the served name is ever
+  // half-written, which is the difference between a failed push that costs nothing
+  // and the one recorded in BENCH check 33: an interrupted /ota/littlefs push left
+  // the whole UI answering 404 until it was pushed again.
+  const std::string temp = target + ".part";
+  LittleFS.remove(temp.c_str());
+  File out = LittleFS.open(temp.c_str(), "w");
+  if (!out) {
+    return sendAssetError(req, "500 Internal Server Error", "cannot open the temporary file");
+  }
+
+  mbedtls_sha256_context ctx;
+  mbedtls_sha256_starts(&ctx, 0);
+  std::vector<uint8_t> chunk(kAssetChunkBytes);
+  size_t received = 0;
+  while (received < req->content_len) {
+    const int got = httpd_req_recv(req, reinterpret_cast<char *>(chunk.data()),
+                                   std::min(chunk.size(), req->content_len - received));
+    if (got <= 0) {
+      out.close();
+      LittleFS.remove(temp.c_str());
+      return sendAssetError(req, "400 Bad Request",
+                            got == HTTPD_SOCK_ERR_TIMEOUT ? "receive timed out" : "receive failed");
+    }
+    if (out.write(chunk.data(), static_cast<size_t>(got)) != static_cast<size_t>(got)) {
+      out.close();
+      LittleFS.remove(temp.c_str());
+      return sendAssetError(req, "500 Internal Server Error", "filesystem write failed");
+    }
+    if (mbedtls_sha256_update(&ctx, chunk.data(), static_cast<size_t>(got)) != 0) {
+      out.close();
+      LittleFS.remove(temp.c_str());
+      return sendAssetError(req, "500 Internal Server Error", "digest failed");
+    }
+    received += static_cast<size_t>(got);
+  }
+  out.close();
+
+  if (LittleFS.exists(target.c_str()) && !LittleFS.remove(target.c_str())) {
+    LittleFS.remove(temp.c_str());
+    return sendAssetError(req, "500 Internal Server Error", "could not replace the existing file");
+  }
+  if (!LittleFS.rename(temp.c_str(), target.c_str())) {
+    LittleFS.remove(temp.c_str());
+    return sendAssetError(req, "500 Internal Server Error", "rename failed");
+  }
+
+  unsigned char digest[32];
+  char hex[65];
+  mbedtls_sha256_finish(&ctx, digest);
+  digestToHex(digest, sizeof(digest), hex);
+  ESP_LOGI(TAG, "web asset %s written: %lu B, sha256 %s", target.c_str(),
+           static_cast<unsigned long>(received), hex);
+
+  JsonBuilder body = JsonBuilder::object();
+  body.addBool("success", true);
+  body.addString("path", target);
+  body.addNumber("bytes", received);
+  body.addString("sha256", hex);
+  httpd_resp_set_type(req, "application/json");
+  const std::string rendered = body.toStringUnformatted();
+  return httpd_resp_send(req, rendered.c_str(), rendered.length());
+}
+
 esp_err_t WebServerManager::handleOTAUpload(httpd_req_t *req) {
   WebServerManager *instance = getInstance(req);
   if (!instance->basicAuth(req)) {
     return sendAuthFailure(req);
   }
-  
+
+  // /ota/file?path=... is the per-file route: one asset into the mounted
+  // filesystem, no partition erase. It has to be taken out of the suffix dispatch
+  // below, which reads anything that is not "littlefs" as firmware. Prefix match,
+  // not last-slash: esp_http_server keeps the query string in req->uri (that is how
+  // the existing ?skipReboot=true works), so a suffix test would see "x" for
+  // `/ota/file?path=/assets/x` and fall through to the firmware branch.
+  if (strncmp(req->uri, "/ota/file", 9) == 0) {
+    return handleAssetUpload(req);
+  }
+
   if (req->content_len == 0) {
     httpd_resp_set_status(req, "400 Bad Request");
     httpd_resp_set_type(req, "application/json");
@@ -2772,6 +3124,11 @@ void WebServerManager::otaTask(void *pvParameters) {
     httpd_req_async_handler_complete(req);
     instance->m_otaInProgress = false;
 
+    // Reported here, before the reboot branch: this task runs an HTTPS client, an
+    // mbedTLS session and esp_ota_write on 8,192 bytes, and it is the one transient
+    // task whose failure mode is a board that no longer boots.
+    memdiag::reportOwnStackMark("ota_task");
+
     if (buffer) free(buffer);
     delete params->state;
     delete params;
@@ -2800,6 +3157,7 @@ error:
   httpd_resp_sendstr(req, errJson.c_str());
   httpd_req_async_handler_complete(req);
   instance->m_otaInProgress = false;
+  memdiag::reportOwnStackMark("ota_task");
   delete params->state;
   delete params;
   vTaskDelete(NULL);
@@ -3206,6 +3564,44 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
     memory.addNumber("internalLargestBlock", snap.heapInternalLargest);
     memory.addNumber("internalLowWater", snap.heapInternalLowWater);
     memory.addNumber("workerStackFreeBytes", snap.workerStackFreeBytes);
+    // Free means nothing until it is a fraction of what the allocator was
+    // handed at boot, which is not the linker segment: the D/IRAM segment ends
+    // where the static data stops, and components/heap/port/esp32s3/
+    // memory_layout.c hands the allocator more regions on top of it (the
+    // startup area above it, the 32 KB at 0x3fcf0000, and a 16 KB one only for a
+    // 16 KB data cache). psramFree is the field that shows whether the Wi-Fi,
+    // LwIP, mbedTLS and NimBLE allocations actually moved out to PSRAM.
+    const memdiag::Heap heap = memdiag::heap();
+    memory.addNumber("internalTotal", heap.internalTotal);
+    memory.addNumber("psramFree", heap.psramFree);
+    memory.addNumber("psramLargestBlock", heap.psramLargest);
+    // Every task's minimum free stack, worst headroom first. Task stacks are
+    // always internal RAM (components/freertos/heap_idf.c:
+    // portFREERTOS_HEAP_CAPS = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT), so this
+    // is the one pile of internal RAM the application itself controls - and each
+    // figure here is the evidence a stack size in this tree is set from.
+    memdiag::TaskStack marks[memdiag::kMaxTasks];
+    const size_t marksCount = memdiag::stacks(marks, memdiag::kMaxTasks);
+    memory.addNumber("taskStacksReported", marksCount);
+    memory.withArray("taskStacks", [&](JsonBuilder &rows) {
+      for (size_t i = 0; i < marksCount; ++i) {
+        auto row = JsonBuilder::object();
+        if (!row) {
+          break;
+        }
+        row.addString("name", marks[i].name);
+        row.addNumber("freeBytes", marks[i].freeBytes);
+        rows.addItemToArray(row.extractGuard());
+      }
+    });
+    // Not a statistic: a task under 1 KiB of stack is the state that preceded the
+    // 2026-12-05 panic, and it is worth one log line when it is true.
+    if (marksCount > 0 && marks[0].freeBytes < memdiag::kStackWarnBytes) {
+      ESP_LOGW(TAG, "task %s has %lu B of stack left, under the %lu B floor: the next deeper call "
+                    "path corrupts memory rather than failing",
+               marks[0].name, static_cast<unsigned long>(marks[0].freeBytes),
+               static_cast<unsigned long>(memdiag::kStackWarnBytes));
+    }
   });
 
   response.addBool("success", true);

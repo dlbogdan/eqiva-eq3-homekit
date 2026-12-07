@@ -19,6 +19,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#include "eqiva/gap.hpp"
 #include "eqiva/key_card.hpp"
 #include "eqiva/motion.hpp"
 #include "esp_heap_caps.h"
@@ -71,6 +72,25 @@ constexpr uint16_t kScanIntervalUnits = 0x0030;
 constexpr uint16_t kScanWindowUnits = 0x0030;
 /** Settle time between one scan pass ending and the next starting. */
 constexpr uint16_t kScanRetryGapMs = 150;
+
+/**
+ * How long a cancelled GAP procedure is given to unwind before the next one is
+ * asked for. `ble_gap_conn_cancel()` and `ble_gap_disc_cancel()` are requests: the
+ * host clears its "procedure in flight" flag when the controller answers, which is
+ * milliseconds later. Measured 2026-12-06 21:42:45: the scan called 1 ms after a
+ * cancelled connect was refused with `ble_gap_disc_ext_validate rc=15`
+ * (BLE_HS_EBUSY) and the session reported scan/peer-not-found for a lock we never
+ * listened for.
+ */
+constexpr uint16_t kGapSettleMs = 1000;
+/** Poll interval while waiting for GAP to report nothing in flight. */
+constexpr uint16_t kGapSettlePollMs = 20;
+/**
+ * Refusals to start a scan that are tolerated inside one scan stage. The budget,
+ * not this count, bounds the stage: a refusal costs at most kGapSettleMs of it, so
+ * four of them cannot eat the 10 s the stage is meant to spend listening.
+ */
+constexpr unsigned kScanRefusalMax = 4;
 
 /** A lock fragment is one status byte plus at most 15 payload bytes. */
 constexpr size_t kMaxFragment = 32;
@@ -145,6 +165,37 @@ const char *hsErrName(int rc) {
       return "controller";
     default:
       return "host-error";
+  }
+}
+
+/**
+ * @brief Classify a GAP start refusal as retryable or not, in the terms eqiva/gap.hpp
+ *        decides over.
+ *
+ * The classification itself lives in that header and is checked on the host; this is
+ * only the mapping from NimBLE's numbers to it, kept here because it needs the host
+ * header. Naming each code, rather than testing `rc != 0`, is the point: BLE_HS_EBUSY
+ * (a procedure still unwinding) and BLE_HS_EINVAL (we passed nonsense) need different
+ * answers, and the one measured failure was the first of those.
+ */
+GapRefusal gapRefusalFromHs(int rc) {
+  switch (rc) {
+    case 0:
+      return GapRefusal::None;
+    case BLE_HS_EBUSY:
+      return GapRefusal::Busy;
+    case BLE_HS_EALREADY:
+      return GapRefusal::Already;
+    case BLE_HS_EPREEMPTED:
+      return GapRefusal::Preempted;
+    case BLE_HS_EAGAIN:
+      return GapRefusal::TryAgain;
+    case BLE_HS_EINVAL:
+      return GapRefusal::InvalidParams;
+    case BLE_HS_EDISABLED:
+      return GapRefusal::Disabled;
+    default:
+      return GapRefusal::Other;
   }
 }
 
@@ -371,14 +422,18 @@ public:
           ESP_LOGI(TAG, "connected without scanning (%" PRIu32 " ms)", result.timings.connectMs);
         } else {
           stageStart = nowUs();
-          const bool found = scanPeer(address, budget);
+          const ScanOutcome found = scanPeer(address, budget);
           // Recorded whether or not it worked: a scan/peer-not-found row with
           // scan=0 is useless in the timing tables, and the scan is exactly the
           // stage that explains a long failed session.
           result.timings.scanMs = elapsedMs(stageStart);
-          if (!found) {
+          if (found != ScanOutcome::Found) {
             failure = Stage::Scan;
-            result.error = ErrorCode::PeerNotFound;
+            // Three outcomes, two sentences. `scan/peer-not-found` now always
+            // means the radio listened for the budget and the lock said nothing;
+            // a scan GAP refused is `scan/radio-unavailable`, which is our
+            // problem, not the lock's absence.
+            result.error = scanError(found);
             break;
           }
 
@@ -690,7 +745,26 @@ private:
     return m_ownAddrType;
   }
 
-  bool scanPeer(const Address &address, const Budget &budget) {
+  /**
+   * @brief Wait until GAP reports no procedure in flight.
+   *
+   * Both `ble_gap_conn_active()` and `ble_gap_disc_active()` are plain reads of the
+   * host's single "master operation" field (ble_gap.c), so polling them from this
+   * task is safe; it is what NimBLE's own refusal checks look at, which makes it the
+   * only honest thing to wait on.
+   */
+  bool gapIdle(uint32_t waitMs) const {
+    const int64_t start = nowUs();
+    while (ble_gap_conn_active() || ble_gap_disc_active()) {
+      if (elapsedMs(start) >= waitMs) {
+        return false;
+      }
+      vTaskDelay(pdMS_TO_TICKS(kGapSettlePollMs));
+    }
+    return true;
+  }
+
+  ScanOutcome scanPeer(const Address &address, const Budget &budget) {
     m_peer = toBleAddr(address);
     m_scanning = true;
     m_scanMatched = false;
@@ -713,13 +787,32 @@ private:
     // end of a pre-committed window.
     const int64_t start = nowUs();
     unsigned passes = 0;
+    unsigned refusals = 0;
     while (elapsedMs(start) < budget.scanMs) {
-      const uint32_t left = budget.scanMs - static_cast<uint32_t>(elapsedMs(start));
+      const uint32_t spent = elapsedMs(start);
+      const uint32_t left = budget.scanMs > spent ? budget.scanMs - spent : 0;
       const uint32_t passMs = left < budget.scanPassMs ? left : budget.scanPassMs;
       m_scanComplete = false;
-      if (ble_gap_disc(ownAddrType(), static_cast<int32_t>(passMs), &params, handleGap, this) != 0) {
-        ESP_LOGE(TAG, "scan could not start");
-        break;
+      const int rc = ble_gap_disc(ownAddrType(), static_cast<int32_t>(passMs), &params, handleGap, this);
+      if (rc != 0) {
+        // Our radio refusing to listen. Retrying is worth it exactly when the
+        // reason is state that clears by itself - usually the connect the stage
+        // before this one just cancelled.
+        const GapRefusal refusal = gapRefusalFromHs(rc);
+        ++refusals;
+        const bool settled = gapIdle(kGapSettleMs);
+        ESP_LOGW(TAG, "scan pass %u refused: %s (%d), gap %s", passes + 1, gapRefusalName(refusal), rc,
+                 settled ? "settled" : "still busy");
+        if (!retryable(refusal) || refusals >= kScanRefusalMax) {
+          m_scanning = false;
+          // This line is the difference between the two sentences "the lock did
+          // not answer" and "we did not ask it", which the summary below cannot
+          // make on its own.
+          ESP_LOGE(TAG, "%s: discovery never ran (%u pass(es) started, %u refused): our radio, not the lock",
+                   formatAddress(address.bytes).c_str(), passes, refusals);
+          return ScanOutcome::Refused;
+        }
+        continue;
       }
       ++passes;
       while (!m_scanMatched && !m_scanComplete) {
@@ -730,17 +823,21 @@ private:
       ble_gap_disc_cancel();
       if (m_scanMatched) {
         m_scanning = false;
-        return true;
+        return ScanOutcome::Found;
       }
+      // Clamped, not subtracted: elapsed can pass the budget between the loop test
+      // and here, and an unsigned subtraction printed 4294967295 ms of "budget
+      // left" in every such line of the 2026-12-06 bench log.
+      const uint32_t spentAfter = elapsedMs(start);
       ESP_LOGD(TAG, "scan pass %u heard nothing (%" PRIu32 " ms of budget left)", passes,
-               budget.scanMs - static_cast<uint32_t>(elapsedMs(start)));
+               budget.scanMs > spentAfter ? budget.scanMs - spentAfter : 0);
       vTaskDelay(pdMS_TO_TICKS(kScanRetryGapMs));
     }
 
     m_scanning = false;
     ESP_LOGW(TAG, "%s not seen within %" PRIu32 " ms over %u scan passes", formatAddress(address.bytes).c_str(),
              budget.scanMs, passes);
-    return false;
+    return ScanOutcome::NotSeen;
   }
 
   bool connectPeer(const Address &address, const Budget &budget, uint32_t timeoutMs) {
@@ -752,7 +849,7 @@ private:
     m_connectStatus = 0;
     const int rc = ble_gap_connect(ownAddrType(), &m_peer, static_cast<uint32_t>(timeoutMs), nullptr, handleGap, this);
     if (rc != 0) {
-      ESP_LOGW(TAG, "connect could not start: %s", hsErrName(rc));
+      ESP_LOGW(TAG, "connect could not start: %s (%d)", hsErrName(rc), rc);
       return false;
     }
     const int64_t start = nowUs();
@@ -764,8 +861,17 @@ private:
     }
     if (m_connHandle == BLE_HS_CONN_HANDLE_NONE) {
       ble_gap_conn_cancel();
-      ESP_LOGD(TAG, "connect to %s within %" PRIu32 " ms failed: %s", formatAddress(address.bytes).c_str(), timeoutMs,
+      // INFO, not debug: at the board's log level 3 a debug line is not a record,
+      // and this is the only place the lock's own reason for refusing a link
+      // appears. The 21:46:47 session on 2026-12-06 spent 9,698 ms and ended
+      // `connect/connect-failed` with no reason of any kind because of this.
+      // The stage that follows says whether the session gave up or started over.
+      ESP_LOGI(TAG, "connect to %s within %" PRIu32 " ms failed: %s", formatAddress(address.bytes).c_str(), timeoutMs,
                m_connectStatus != 0 ? hsErrName(m_connectStatus) : "no response");
+      // Let the cancelled procedure finish before anything else is asked of GAP.
+      // The scan this stage hands off to starts milliseconds later, and a scan
+      // attempted while a connect is still unwinding is refused (rc=15).
+      gapIdle(kGapSettleMs);
       return false;
     }
     return true;
@@ -1201,7 +1307,8 @@ private:
 
   Stage driveAction(Action action, const Budget &budget, Result &result) {
     if (action == Action::Lock || action == Action::Unlock) {
-      // A request to move the bolt is read-decide-move-watch in one connection.
+      // A request to move the bolt is move-then-watch in one connection: the
+      // command goes out first, and the position it produced is what is read.
       return sendCommandAndWatch(action, budget, result) ? Stage::None : result.stage;
     }
     return readStatusOnly(budget, result);
@@ -1244,10 +1351,24 @@ private:
   /**
    * @brief One actuation, start to finish, inside the connection we already hold.
    *
-   * Read, decide, move, watch. The read is not a session of its own: a second
-   * session costs another scan of a lock that stopped advertising the moment we
-   * connected to it, and that is how a person's request used to end as
-   * `scan/peer-not-found` after a perfectly good read.
+   * Move, then watch. The command goes out as soon as the session is open:
+   * nothing is asked of the lock first. A status question that goes unanswered
+   * cost the person at the door six seconds, twice, before the motor was even
+   * told to turn - measured at ~20-25 s to the bolt once the reconnect that
+   * follows such a timeout is counted - and that wait bought only a position
+   * nobody needed in order to move.
+   *
+   * Two things are given up with it, both accepted on 2026-12-05 in exchange for
+   * a press that reaches the bolt at once:
+   *  - the bolt's position before the motion is never known, so a request whose
+   *    bolt already sat where it was asked goes to the lock anyway. Nothing may
+   *    skip a write, `writesSkipped` stays at zero, and a redundant motion is
+   *    possible;
+   *  - a command can reach a bolt that is already travelling.
+   *
+   * What is **not** given up: the verdict still comes from the lock, never from
+   * the request. The watch below listens for the position the command was meant
+   * to produce, and only a report naming it settles a request as verified.
    *
    * @return false when the actuation did not achieve its goal; `result.stage` and
    *         `result.error` carry the verdict.
@@ -1256,45 +1377,20 @@ private:
     const Command command = action == Action::Lock ? Command::Lock : Command::Unlock;
     const int64_t start = nowUs();
 
-    // 1. Where is the bolt right now? Nothing is decided without this: the lock,
-    //    not the caller's idea of the lock, is the only source of truth.
-    LockStatus before = LockStatus::Unknown;
-    if (!readPosition(budget, budget.messageMs, result, before)) {
-      if (result.error != ErrorCode::None) {
-        result.stage = Stage::Response;
-        return false;
-      }
-      ESP_LOGW(TAG, "%s refused: the lock would not say where the bolt is", actionName(action));
-      result.error = ErrorCode::Timeout;
-      result.stage = Stage::Response;
-      return false;
-    }
-
-    if (motion::alreadyAtTarget(command, before)) {
-      result.timings.actionMs = elapsedMs(start);
-      result.writeSkippedForRead = true;
-      ESP_LOGI(TAG, "bolt already reports %s; no %s command sent", statusName(before), commandName(command));
-      return true;
-    }
-    if (before == LockStatus::Moving) {
-      // Do not fight a bolt that is already travelling: a COMMAND issued mid-motion
-      // is at best ignored and at worst a second motion nobody asked for. The
-      // caller re-reads shortly and asks again once the bolt is at rest.
-      result.timings.actionMs = elapsedMs(start);
-      ESP_LOGI(TAG, "bolt is MOVING; %s not sent, will read again shortly", commandName(command));
-      return true;
-    }
-
-    // 2. Ask for the motion.
+    // 1. Ask for the motion. Nothing has been read, so nothing is claimed about
+    //    where the bolt started from: `before` stays Unknown and `observe` is
+    //    read knowing it, which keeps an unchanged bolt a `never-moved` rather
+    //    than letting an unanswered question pass as evidence either way.
+    const LockStatus before = LockStatus::Unknown;
     if (!sendFragments(m_session->sendCommand(command), result, budget)) {
       result.stage = Stage::Write;
       return false;
     }
     result.commandSent = true;
-    ESP_LOGI(TAG, "COMMAND %s sent from %s; the bolt may not start for %u ms", commandName(command),
-             statusName(before), static_cast<unsigned>(budget.motionStartMs));
+    ESP_LOGI(TAG, "COMMAND %s sent with no preceding read; the bolt may not start for %u ms", commandName(command),
+             static_cast<unsigned>(budget.motionStartMs));
 
-    // 3. Watch for the position the command was meant to produce.
+    // 2. Watch for the position the command was meant to produce.
     const int64_t watchStart = nowUs();
     bool motionSeen = false;
     while (true) {

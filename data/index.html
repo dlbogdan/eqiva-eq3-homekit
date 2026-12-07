@@ -6,6 +6,23 @@
     <title>HomeKey-ESP32</title>
   </head>
   <body>
+    <p id="startup" role="status">Connecting to the board… <a href="">Reload</a></p>
+    <script>
+      // The portal can lose an asset transfer while the phone switches networks.
+      // Recover a failed module graph with one fresh navigation, preserving the
+      // hand-off query. Never reload an application that has already started.
+      window.addEventListener('error', (event) => {
+        const status = document.getElementById('startup');
+        if (!status || !(event.target instanceof HTMLScriptElement) || event.target.type !== 'module') return;
+        const url = new URL(location.href);
+        if (!url.searchParams.has('loadRetry')) {
+          url.searchParams.set('loadRetry', '1');
+          location.replace(url.href);
+        } else {
+          status.firstChild.textContent = 'Could not load the page from the board. ';
+        }
+      }, true);
+    </script>
     <div id="app"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>
