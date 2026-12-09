@@ -1963,6 +1963,18 @@ line changed nothing. The whole choice trio — both the current and the legacy
 `ESP32_ENABLE_COREDUMP_TO_*` names — had to go before kconfig picked the member the
 layer asked for.
 
+One rewrite in that same diff is **cosmetic, and looks alarming**. The generated
+TinyS3 file carried `CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=5120` (the name IDF 5.5
+uses) together with `CONFIG_NIMBLE_TASK_STACK_SIZE=4096` and
+`CONFIG_BT_NIMBLE_TASK_STACK_SIZE=4096` — both renamed away to the first name in
+`components/bt/sdkconfig.rename` — and re-configuration rewrote all three to 5120.
+That is not the host task growing by 1 KB: the live name wins. Reproduced on a
+scratch build directory against the untouched old file, which came back with 5120
+and `sdkconfig.h` defining the other two as
+`#define CONFIG_BT_NIMBLE_TASK_STACK_SIZE CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE`.
+What the layer asked for was in effect all along; the stack size now reads on the
+board as `nimble_host` 2,820 B of 5,120 B free.
+
 A second finding, same shape: **which layer files apply is a CMake cache entry**
 (`SDKCONFIG_DEFAULTS`), and `eq3_build` does not set it — it passes only
 `-D SDKCONFIG=`. `build-tinys3/CMakeCache.txt` reads
