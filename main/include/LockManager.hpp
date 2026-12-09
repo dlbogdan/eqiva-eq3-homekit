@@ -80,6 +80,17 @@ public:
     void setEqivaController(EqivaController *controller) { m_eqiva = controller; }
     bool requestTargetState(uint8_t state, Source source);
 
+    /**
+     * @brief Whether a GPIO lock output is still mid-transition.
+     *
+     * True while the momentary-state timer is armed, i.e. while an unlock is
+     * pending its automatic revert. Anything that intends to restart the board
+     * must not do so inside this window: the revert goes away with the timer and
+     * the bolt is left where the reboot found it. Nothing here knows about the
+     * EQIVA bolt - that is the controller's own `inMotion`, reported separately.
+     */
+    bool isActuating() const;
+
     // --- State Getters ---
     int getCurrentState() const;
     int getTargetState() const;

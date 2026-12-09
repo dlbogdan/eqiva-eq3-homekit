@@ -187,6 +187,12 @@ export interface MiscConfig {
   ethSpiConfig: [number, number, number, number, number, number, number];
   /** Override Strapping GPIO Pin restriction */
   overrideStrappingRestriction: boolean;
+  /** Raise the setup access point when the uplink stays down (Wi-Fi only) */
+  apOnWifiLossEnabled: boolean;
+  /** Continuous uplink downtime tolerated before the access point appears, in seconds; 0 disables it */
+  apOnWifiLossGraceSeconds: number;
+  /** Idle time a recovery-raised portal waits before rebooting to retry the stored credentials, in seconds; 0 holds it open */
+  apPortalTimeoutSeconds: number;
   /** Enable the matrix keypad and the HomeKit Access Code service */
   keypadEnabled: boolean;
   /** Keypad keymap layout: 0 = 5x3 with doorbell row, 1 = 4x4 */

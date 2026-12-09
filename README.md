@@ -29,9 +29,9 @@ The project aims to be the easy DIY solution for using Apple's HomeKey feature w
 > to diminish the attack surface.
 
 
-## On this branch (`eqiva`)
+## EQIVA EQ3 firmware
 
-This fork adds a BLE client for the **eQ-3 eqiva smart lock**. An ESP32-S3 connects
+This firmware adds a BLE client for the **eQ-3 eqiva smart lock**. An ESP32 connects
 the lock to Apple Home and MQTT; an NFC reader is optional. For what has been
 verified on a real door and the outstanding actuation and status fixes, see the
 [reliability plan](docs/eqiva/PLAN.md). For setup and physical checks, use the
@@ -48,11 +48,9 @@ verified on a real door and the outstanding actuation and status fixes, see the
 | Home Assistant bridge: diagnostics document, battery sensor | `main/MqttManager.cpp` |
 | Plan, bench results, protocol facts, at-the-door procedure | `docs/eqiva/` |
 
-Supported targets are **ESP32-S3 only** at the moment: an 8 MB board
-(`sdkconfig.defaults.tinys3`, the bench config) or a 16 MB one
-(`sdkconfig.defaults.esp32s3`). The classic 4 MB ESP32 does not fit with
-Bluetooth enabled - the app overflows upstream's dual-OTA slot by about 38 KB - see
-`docs/eqiva/PLAN.md`.
+The bench targets are **ESP32-S3** (8 MB TinyS3 or 16 MB) and **classic ESP32**
+(4 MB, using `with_ota_4mb.csv`). The pinned HomeSpan submodule contains the HAP
+output changes that let the classic build fit with Bluetooth enabled.
 
 ## Getting Started
 
@@ -61,9 +59,8 @@ Bluetooth enabled - the app overflows upstream's dual-OTA slot by about 38 KB - 
 
 ### Prerequisites
 
-- **ESP32 Development Board** — for the eQ-3 lock work, an **ESP32-S3** (8 MB or 16
-  MB flash, PSRAM recommended). The classic 4 MB ESP32 does not currently fit with
-  Bluetooth enabled; see `docs/eqiva/PLAN.md`
+- **ESP32 Development Board** — ESP32-S3 with 8 MB or 16 MB flash (PSRAM
+  recommended), or a classic ESP32 with 4 MB flash.
 - **NFC reader** — one of, if you want the HomeKey tap path:
   - **PN532** (SPI)
   - **PN7161** (SPI) - available in the dev release
@@ -328,6 +325,10 @@ HomeKey-ESP32/
 
 ### Building from Source
 
+You need GitHub access to this repository and its private
+[`dlbogdan/HomeSpan`](https://github.com/dlbogdan/HomeSpan) submodule. If you
+authenticate with GitHub CLI, `gh auth setup-git` lets Git use the same login.
+
 ```bash
 # Install dependencies
 git submodule update --init --recursive
@@ -338,13 +339,10 @@ git submodule update --init --recursive
 # which no longer describes this tree.)
 # See https://docs.espressif.com/projects/esp-idf/en/latest/esp32/get-started/index.html#get-started
 
-# Build firmware for the branch's supported targets (ESP32-S3 only at the moment)
-idf.py set-target esp32s3 && idf.py build
-# The bench board (Unexpected Maker TinyS3, 8 MB flash) uses its own config:
-idf.py -B build-tinys3 -D SDKCONFIG=sdkconfig.tinys3 build
-
-# The classic ESP32 target does not currently fit: with Bluetooth enabled the app
-# overflows upstream's dual-OTA app slot by ~38 KB. See docs/eqiva/PLAN.md.
+# Choose a target:
+idf.py -B build-pico32 -D SDKCONFIG=sdkconfig.pico32 -D IDF_TARGET=esp32 build
+idf.py -B build-tinys3 -D SDKCONFIG=sdkconfig.tinys3 -D IDF_TARGET=esp32s3 \
+  -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.tinys3' build
 
 # Protocol layer, no hardware needed (246 checks as of 2026-12-05)
 cmake -S test/host -B build-host && cmake --build build-host && ./build-host/eqiva_host_tests

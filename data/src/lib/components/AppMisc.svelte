@@ -566,6 +566,58 @@ import { notifications } from "$lib/stores/notifications.svelte.js";
                 bind:overrideStrappingRestriction={miscConfig.overrideStrappingRestriction}
 							/>
 
+							<!-- Wi-Fi loss recovery: the board's own way back when the uplink goes away.
+								 Placed with the uplink settings rather than the access-point ones, because the
+								 first number is a statement about the uplink. The portal timeout is shown even
+								 when the toggle is off: it also governs a portal the recovery raised in an
+								 earlier boot, and hiding it invites someone to set it by accident. -->
+							<div class="py-2 px-3 bg-base-100 rounded-lg space-y-2">
+								<div class="flex items-center justify-between">
+									<div class="pr-4">
+										<p class="text-sm font-medium">Wi-Fi Loss Recovery</p>
+										<p class="text-xs text-base-content/60">Raise the device's own access point when its network stays away, then reboot back onto the stored credentials once that portal has been idle. Does nothing on an Ethernet device.</p>
+									</div>
+									<div class="form-control">
+										<label class="label cursor-pointer">
+											<input
+												type="checkbox"
+												class="toggle toggle-primary"
+												bind:checked={miscConfig.apOnWifiLossEnabled}
+											/>
+										</label>
+									</div>
+								</div>
+								<div class="grid grid-cols-2 gap-2">
+									<div class="form-control">
+										<!-- svelte-ignore a11y_label_has_associated_control -->
+										<label class="label">
+											<span class="label-text text-xs">Grace Period (s)</span>
+										</label>
+										<input
+											type="number"
+											min="0"
+											max="3600"
+											bind:value={miscConfig.apOnWifiLossGraceSeconds}
+											class="input input-sm input-bordered w-full"
+										/>
+									</div>
+									<div class="form-control">
+										<!-- svelte-ignore a11y_label_has_associated_control -->
+										<label class="label">
+											<span class="label-text text-xs">Portal Idle Timeout (s)</span>
+										</label>
+										<input
+											type="number"
+											min="0"
+											max="3600"
+											bind:value={miscConfig.apPortalTimeoutSeconds}
+											class="input input-sm input-bordered w-full"
+										/>
+									</div>
+								</div>
+								<p class="text-xs text-base-content/60">The grace period is continuous downtime, so a router that comes back inside it never puts the lock into portal mode. Either value of 0 switches its half off: no portal, or a portal that stays open until the device is reset.</p>
+							</div>
+
 							<!-- HomeSpan -->
 							<div class="py-2 px-3 bg-base-100 rounded-lg">
 								<p class="text-sm font-medium mb-2">HomeSpan - <a class="text-xs text-base-content/60 underline mb-2" href="https://github.com/HomeSpan/HomeSpan/blob/master/docs/UserGuide.md#device-configuration-mode">User Guide</a></p>

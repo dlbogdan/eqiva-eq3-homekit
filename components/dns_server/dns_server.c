@@ -23,6 +23,10 @@
 #define DNS_PORT (53)
 #define DNS_MAX_LEN (256)
 
+// A bind that fails is retried, not ignored: see dns_server_task().
+#define DNS_BIND_ATTEMPTS (5)
+#define DNS_BIND_RETRY_MS (500)
+
 #define QD_TYPE_A (0x0001)
 
 static const char *TAG = "example_dns_redirect_server";
@@ -165,6 +169,7 @@ void dns_server_task(void *pvParameters)
     int addr_family;
     int ip_protocol;
     dns_server_handle_t handle = pvParameters;
+    int bind_attempts = 0;
 
     while (handle->started) {
 
@@ -185,7 +190,25 @@ void dns_server_task(void *pvParameters)
 
         int err = bind(sock, (struct sockaddr *)&dest_addr, sizeof(dest_addr));
         if (err < 0) {
-            ESP_LOGE(TAG, "Socket unable to bind: errno %d", errno);
+            // Upstream falls through to `recvfrom()` on a socket that owns no port,
+            // which errors out, closes the socket and breaks this task's outer loop:
+            // the device is left with **no redirect for the rest of the boot** while
+            // the log still claims the server started. Retrying is the fix, because
+            // the ordinary cause is a previous portal's socket still held by the
+            // stack. The attempts are bounded: a port that stays taken is a real
+            // fault and it is now named instead of answered with silence.
+            ESP_LOGE(TAG, "Socket unable to bind, port %d: errno %d", DNS_PORT, errno);
+            close(sock);
+            if (++bind_attempts < DNS_BIND_ATTEMPTS) {
+                ESP_LOGE(TAG, "Retrying the bind in %d ms (attempt %d of %d)",
+                         DNS_BIND_RETRY_MS, bind_attempts + 1, DNS_BIND_ATTEMPTS);
+                vTaskDelay(pdMS_TO_TICKS(DNS_BIND_RETRY_MS));
+                continue;
+            }
+            ESP_LOGE(TAG, "Could not bind port %d after %d attempts: the captive portal will not redirect",
+                     DNS_PORT, DNS_BIND_ATTEMPTS);
+            handle->started = false;
+            break;
         }
         ESP_LOGI(TAG, "Socket bound, port %d", DNS_PORT);
         // Probe, 2026-12-06: this is the point where the task died with a 4096 B

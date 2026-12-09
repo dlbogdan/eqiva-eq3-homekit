@@ -5,6 +5,7 @@
 // firmware's own reasoning to produce expected bytes.
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <future>
 #include <span>
@@ -17,6 +18,7 @@
 #include "EqivaFollowUp.hpp"
 #include "EqivaRequests.hpp"
 #include "SetupFinish.hpp"
+#include "WifiLossRecovery.hpp"
 #include "eqiva/crypto.hpp"
 #include "eqiva/framing.hpp"
 #include "eqiva/gap.hpp"
@@ -912,6 +914,129 @@ void testGapRefusalPolicy() {
   CHECK(std::string(gapRefusalName(GapRefusal::Other)) == "refused");
 }
 
+/**
+ * The two decisions behind recovering from a lost uplink on its own. Expectations
+ * here come from the failure each rule exists to prevent, recorded in
+ * docs/eqiva/BENCH.md, not from main/main.cpp's own reasoning:
+ *
+ *  - a disconnect counter that outlives a successful reconnect eventually raised the
+ *    access point during a blip that had already recovered;
+ *  - every clock that closed a live setup network cut a person off mid-form
+ *    (2026-12-03, four of them), so only a portal the watchdog itself raised may be
+ *    closed by a timer;
+ *  - rebooting inside a save, an update, or a bolt's motion loses work nobody can
+ *    finish, and rebooting with nothing stored cycles the board forever.
+ */
+void testWifiLossRecovery() {
+  using namespace wifi_loss;
+  constexpr uint32_t kGrace = 120000;
+  constexpr uint32_t kTimeout = 120000;
+
+  // ---- raising the portal ----
+  // The station has an address: nothing to do.
+  CHECK(decide({true, false, kGrace, false, false, 0, 500000}).action == Action::None);
+  // Downtime is what counts, and it has to be continuous: just under the grace.
+  CHECK(decide({true, false, kGrace, false, false, 500000 - (kGrace - 1), 500000}).action == Action::None);
+  // Exactly at the grace the fallback fires.
+  CHECK(decide({true, false, kGrace, false, false, 500000 - kGrace, 500000}).action == Action::RaisePortal);
+  // A reconnect clears the clock, which is why a count of disconnect events is not
+  // used anywhere: HomeSpan retries the station itself and every attempt drops it.
+  CHECK(decide({true, false, kGrace, false, false, 0, 500000 + 10 * kGrace}).action == Action::None);
+
+  // Off is off, both by the switch and by a grace period of zero.
+  CHECK(decide({false, false, kGrace, false, false, 0, 500000}).action == Action::None);
+  CHECK(decide({true, false, 0, false, false, 1, 500000}).action != Action::RaisePortal);
+
+  // An Ethernet board has no uplink problem to solve with a Wi-Fi access point, and
+  // its station is not carrying anything.
+  CHECK(decide({true, true, kGrace, false, false, 1, 500000}).action == Action::None);
+
+  // One portal per boot: a second entry would stop the web server that is serving
+  // the first one and cut off whoever is sitting in it.
+  CHECK(decide({true, false, kGrace, true, false, 1, 500000}).action == Action::None);
+  CHECK(decide({true, false, kGrace, false, true, 1, 500000}).action == Action::None);
+
+  // millis() rolls over at 49.7 days, which is inside the life of a board mounted at
+  // a door. Unsigned subtraction keeps the downtime correct across it.
+  CHECK(decide({true, false, kGrace, false, false, UINT32_MAX - 1000, 500}).action == Action::None);
+  CHECK(decide({true, false, 1000, false, false, UINT32_MAX - 1000, 500}).action == Action::RaisePortal);
+
+  CHECK(downtimeMs(0, 500000) == 0);
+  CHECK(downtimeMs(400000, 500000) == 100000);
+
+  // ---- closing the portal the watchdog raised ----
+  // The fork's deviation from the porting guide, and the one that matters most here:
+  // a portal someone asked for (onboarding, a credential-free boot, Misc -> Start
+  // AP) is ended by the browser's POST /setup/finish and by no clock whatsoever.
+  const PortalWatch askedFor{
+      .timeoutMs = kTimeout, .raisedByWatchdog = false, .upSinceMs = 0, .nowMs = 10 * kTimeout,
+      .requestIdleMs = 10 * kTimeout, .clientAssociated = false, .saveInProgress = false,
+      .otaInProgress = false, .lockOutputActive = false, .boltInMotion = false, .storedCredentials = true};
+  CHECK(decideExit(askedFor).exit == Exit::Hold);
+
+  auto raised = askedFor;
+  raised.raisedByWatchdog = true;
+  CHECK(decideExit(raised).exit == Exit::Reboot);
+
+  // A timeout of zero holds it open, which is how a bench run sits on a portal.
+  raised.timeoutMs = 0;
+  CHECK(decideExit(raised).exit == Exit::Hold);
+  raised.timeoutMs = kTimeout;
+
+  // The timer is idle-based, not a deadline, and it cannot fire before the portal has
+  // been up long enough: requestIdleMs is large the moment a portal appears, because
+  // the last request may be from the previous connection.
+  raised.upSinceMs = 500000;
+  raised.nowMs = 500001;
+  raised.requestIdleMs = 900000;
+  CHECK(decideExit(raised).exit == Exit::Hold);
+  raised.nowMs = 500000 + kTimeout;
+  CHECK(decideExit(raised).exit == Exit::Reboot);
+
+  // Any web activity re-arms it.
+  raised.requestIdleMs = kTimeout - 1;
+  CHECK(decideExit(raised).exit == Exit::Hold);
+  raised.requestIdleMs = kTimeout;
+
+  // A client associated doubles the window: iOS auto-joins the network for its
+  // captive probe and produces no traffic of its own, and someone typing a changed
+  // passphrase is quieter than the timer.
+  raised.requestIdleMs = kTimeout + 1;
+  raised.clientAssociated = true;
+  CHECK(decideExit(raised).exit == Exit::Hold);
+  raised.requestIdleMs = kTimeout * 2;
+  CHECK(decideExit(raised).exit == Exit::Reboot);
+  raised.clientAssociated = false;
+
+  // Nothing that is mid-work may be cut short.
+  raised.saveInProgress = true;
+  CHECK(decideExit(raised).exit == Exit::Hold);
+  raised.saveInProgress = false;
+  // The whole-partition update has no rollback; a reboot inside it leaves a board
+  // with no application to boot.
+  raised.otaInProgress = true;
+  CHECK(decideExit(raised).exit == Exit::Hold);
+  raised.otaInProgress = false;
+  // The momentary output's automatic revert dies with the timer.
+  raised.lockOutputActive = true;
+  CHECK(decideExit(raised).exit == Exit::Hold);
+  raised.lockOutputActive = false;
+  // And the bolt, which nothing survives to follow up.
+  raised.boltInMotion = true;
+  CHECK(decideExit(raised).exit == Exit::Hold);
+  raised.boltInMotion = false;
+
+  // Without credentials a reboot buys nothing and the board cycles forever, so the
+  // portal is held open. It is checked last on purpose: a guard that is really
+  // holding the reboot off should be the reason reported, not this one.
+  raised.storedCredentials = false;
+  const ExitDecision noCreds = decideExit(raised);
+  CHECK(noCreds.exit == Exit::Hold);
+  CHECK(std::string_view(noCreds.reason) == "there are no stored credentials to retry");
+  raised.storedCredentials = true;
+  CHECK(decideExit(raised).exit == Exit::Reboot);
+}
+
 int main() {
   testRequestAdmission();
   testAesKnownAnswer();
@@ -928,6 +1053,7 @@ int main() {
   testSessionGuards();
   testPairingSlotPolicy();
   testSetupFinishGate();
+  testWifiLossRecovery();
   testBoltMotionPolicy();
   testBoltFollowUpPolicy();
   testEqivaCalibration();

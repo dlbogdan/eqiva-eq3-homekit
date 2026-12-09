@@ -1717,3 +1717,89 @@ CONFIG_FREERTOS_HZ=1000
 `CONFIG_ESP_COEX_SW_COEXIST_ENABLE` is asserted explicitly in
 `sdkconfig.defaults` and confirmed in the resolved `sdkconfig` with Bluetooth
 enabled, as the architecture brief requires.
+
+A build in a fresh worktree pays for skipping that step: with only
+`sdkconfig.defaults` + `sdkconfig.defaults.esp32s3` + `sdkconfig.defaults.tinys3`
+resolved from scratch, the app image came out `0x1ed3f0` (2,020,336 B) against
+`with_ota.csv`'s 1,856 KB slots — a 120 KB overflow, and `ninja` stops at the
+size check. Nothing was wrong with the sources: it is `CONFIG_COMPILER_OPTIMIZATION_SIZE=y`
+and the assertions/feature set that only the resolved, untracked `sdkconfig.tinys3`
+carries. Copy that file in (or `menuconfig` it) before the first build in a
+worktree, and the same tree builds `0x1e7170` in the 3 MB slot of
+`with_ota_8mb.csv` with 37 % free.
+
+## Recovering from a lost uplink on its own — 2026-12-09, ported from HomeKey-ESP32
+
+Check 30 recorded that `conn_cb(0)` had exactly one caller, so a lock whose station
+dropped never raised its own access point: a board in a sealed enclosure went
+unreachable until someone pulled power. The upstream feature (`b5711da`, plus
+`1bf83a5` for making the portal findable, carried here as
+`patch-recover-from-wifi-loss.md`) is now in, adapted where this fork's own history
+says the guide is wrong for this tree.
+
+**Where the decisions live.** `main/include/WifiLossRecovery.hpp`, header-only and
+free of IDF types, exactly like `SetupFinish.hpp`: `decide()` (should the portal be
+raised) and `decideExit()` (may a raised portal reboot the board). Both are checked
+by `testWifiLossRecovery` in `test/host/src/tests.cpp` — 28 checks, suite now **383
+checks / 0 failures** (355 before). This is the second time a portal decision has
+been pulled out to the host because it could not otherwise be trusted: what a change
+here costs is a person standing at a door with no way in.
+
+`main.cpp` keeps only the state those decisions read (`s_staUp`, `s_staDownSince`,
+`s_portalUp`, `s_recoveryPortal`, `s_portalUpSince`), the two ticks in `loop()`, and
+the actions they ask for. The tick split *is* the state machine: while `pollHS` is
+true the board is a station and the question is downtime; once `start_setup_ap()`
+has stopped the polling, the only portal question left is the idle reboot. Neither
+tick blocks, neither parks the loop.
+
+**Four places the guide was not followed, each with a paid-for reason.**
+
+1. The portal is brought up by this fork's `start_setup_ap()`, not the guide's body.
+   The guide pins channel 11, uses `WIFI_MODE_AP_STA` and no TX cap; BENCH 18
+   measured that configuration as inaudible to iPhones. Channel picked by
+   listening, 15 dBm, HT20: kept.
+2. `status != 0`, not the guide's `status == 1`. HomeSpan reports
+   `(connected + 1) / 2`, so `== 1` ignores every reconnect after the first — the
+   bug already fixed at `main.cpp:402-406`.
+3. **The idle reboot applies only to a portal the watchdog raised.** The guide times
+   out *the* portal. This fork deleted four clocks on 2026-12-03 (12 s, 45 s, 300 s,
+   and an activity extension) because each closed a live setup network under someone
+   still working. An onboarding AP, a credential-free boot, and **Misc → Start AP**
+   still end only on `POST /setup/finish`. `raisedByWatchdog` is the first check in
+   `decideExit()` and the first check in the suite.
+4. The guide's `WebServerManager::end()` teardown fixes and its `dns_server.c` reply
+   hardening were already in this tree and were not re-applied.
+
+**What §4 of the guide asked for and this tree did not have.** The access point's
+lease now names itself as the resolver: `esp_netif_dhcps_option(DOMAIN_NAME_SERVER)`
+alone hands out an *empty* list, because the address comes from the interface's DNS
+info, so it is `esp_netif_set_dns_info(ESP_NETIF_DNS_MAIN, ap-ip)` as well, with the
+set done around a `dhcps_stop()`/`dhcps_start()` (a set on a running server answers
+`ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED`) and every result printed.
+`start_captive_portal()` now refuses to start a second responder — the handle is
+never freed in this tree, because stopping it wedged a board silent on 2026-12-06.
+`dns_server.c` retries a failed `bind()` five times instead of falling through to
+`recvfrom()` on a socket that owns no port, which upstream turns into "no redirect
+for the rest of the boot" while the log still claims the server started.
+
+**New inputs the exit decision needs.** `LockManager::isActuating()` (the momentary
+output's revert is armed), and `WebServerManager::requestIdleMs()` plus
+`saveInProgress()`. The idle stamp lives in `getInstance()`, which every handler that
+touches the manager reaches — deliberately *not* in `handleCaptivePortal()`, because
+that is where Apple's connectivity probe lands, and iOS sends it roughly every 40 s
+for as long as its captive window is open: counting it would hold an abandoned portal
+open forever. `handleWifiScan()` was the one portal endpoint that read no member and
+therefore went unrecorded; it now stamps through `getInstance()`. The save guard is
+taken in the handler before `xTaskCreate`, not inside the task, and released after
+the reply is out; both tasks have a single exit path, checked.
+
+**Bench status.** The classic ESP32 build with the HomeSpan changes was flashed and
+booted after an NVS erase. The console confirmed the setup AP and DHCP DNS offer
+(`192.168.4.1`); the build used 1,860,432 B of the 1,900,544 B app slot. The
+credential-free setup AP does not exercise watchdog entry or idle reboot; those
+remain checks 42 and 43 in `BENCH.md`.
+
+The HomeSpan changes are pinned at `684adc5` in `dlbogdan/HomeSpan`. The same
+classic configuration built a 2,020,576 B app with unmodified upstream HomeSpan,
+120,032 B over the slot. Neither build comparison required disabling a firmware
+feature.

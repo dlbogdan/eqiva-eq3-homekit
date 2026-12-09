@@ -136,12 +136,23 @@ After flashing, your HomeKey-ESP32 is ready for initial configuration.
     * **Hardware Tab:** Select NFC reader type (PN532, PN7161 or ST25R3916) and presets, assign custom NFC GPIO pins (including IRQ and VEN for PN7161), configure Ethernet settings, and see strapping pin restrictions on conflicting assignments. Override strapping pin restrictions if required by custom hardware (`overrideStrappingRestriction`).
 4. **Save & Connect:** Upon clicking "Save", the captive portal submits configuration diffs and connects to your Wi-Fi network. On successful connection, the interface displays the assigned network IP address before closing.
 
+### Wi-Fi Loss Recovery
+
+A lock mounted in a sealed enclosure cannot be reached once its network goes away, so the device recovers on its own. From **Misc → Hardware**:
+
+* `apOnWifiLossEnabled` — master switch (on by default, Wi-Fi devices only; an Ethernet device never falls back to a Wi-Fi portal).
+* `apOnWifiLossGraceSeconds` (default 120) — how long the uplink may stay continuously down before the device raises its own access point, same SSID and password as above. It is continuous downtime rather than a count of dropouts, so a router that reboots inside the window never puts the lock into portal mode. `0` disables the fallback.
+* `apPortalTimeoutSeconds` (default 120) — how long such a portal may sit with no web activity before the device reboots and retries its stored credentials. It is an idle timer rather than a deadline: every request re-arms it, and the window doubles while a device is joined to it, so there are several quiet minutes to enter a changed passphrase. `0` holds the portal open until the device is reset.
+
+The portal never appears while HomeKit is reachable, and a portal you opened yourself — first boot, or **Misc → Start AP** — is closed by the browser's *Finish* button and by no timer at all. The device will not reboot out of a portal while a settings save, a firmware update or a bolt's motion is in progress, or while it has no stored credentials to retry.
+
 ## 5. HomeKit Pairing
 
 The default HomeKit pairing code is `466-37-726`. Once connected to your Wi-Fi network, open the Apple Home app, tap **Add Accessory**, and enter or scan the setup code.
 
 ## 6. Troubleshooting Common Setup Issues
 
+* **Accessory Offline and Broadcasting `HK_…`:** the device lost its uplink and raised its own access point (see [Wi-Fi Loss Recovery](#wifi-loss-recovery)). Join it and open `http://192.168.4.1` to enter the current Wi-Fi password; if nobody joins it, the device reboots itself back onto its stored credentials.
 * **Failed to connect during flashing:** Put board into bootloader mode manually (hold BOOT, tap RESET, release BOOT).
 * **NFC Reader Not Detected:** Verify power connections and ensure DIP switch is set to SPI mode for PN532, or IRQ/VEN pins are correctly mapped for PN7161.
 * **Strapping Pin Errors:** Assigning a strapping pin in the WebUI (chip-specific; e.g., GPIO 0 and 2 on standard ESP32) is rejected with an error unless `overrideStrappingRestriction` is enabled — use it only if your custom hardware requires it.

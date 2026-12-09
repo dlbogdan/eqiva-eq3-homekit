@@ -718,7 +718,25 @@ void WebServerManager::setupCaptivePortalRoutes() {
 // ============================================================================
 
 WebServerManager *WebServerManager::getInstance(httpd_req_t *req) {
-  return static_cast<WebServerManager *>(req->user_ctx);
+  WebServerManager *instance = static_cast<WebServerManager *>(req->user_ctx);
+  // Every request handler that touches this object reaches it through here, so this
+  // is the one place that can record "someone is using the web UI" without each
+  // handler having to remember to do it. That stamp is what the Wi-Fi-loss recovery
+  // reads before it reboots a portal (main/include/WifiLossRecovery.hpp), so a
+  // handler that forgets it makes the board cut a person off mid-form.
+  //
+  // Deliberately not stamped by handleCaptivePortal(): that is where Apple's
+  // connectivity probe lands, and iOS sends it about every 40 s for as long as its
+  // captive window is open. Counting it would keep an abandoned portal open forever.
+  if (instance) {
+    instance->touchActivity();
+  }
+  return instance;
+}
+
+void WebServerManager::touchActivity() {
+  m_lastRequestMs.store(static_cast<uint32_t>(esp_timer_get_time() / 1000),
+                        std::memory_order_relaxed);
 }
 
 esp_err_t WebServerManager::sendAuthFailure(httpd_req_t *req) {
@@ -1872,6 +1890,9 @@ void WebServerManager::captivePortalEthSaveTask(void *pvParameters) {
   std::string response = res.toStringUnformatted();
   httpd_resp_send(params->req, response.c_str(), HTTPD_RESP_USE_STRLEN);
   httpd_req_async_handler_complete(params->req);
+  // Release the guard last: the save is not over until its reply is out, and this
+  // task holds the only pointer to the manager from here on.
+  params->instance->m_saveInFlight.fetch_sub(1, std::memory_order_relaxed);
   delete params;
   // Same argument as `wifi_save_task`: 8,192 bytes, transient, and it starts an
   // Ethernet driver plus a 3 s IP wait on the way out.
@@ -1881,6 +1902,10 @@ void WebServerManager::captivePortalEthSaveTask(void *pvParameters) {
 
 void WebServerManager::captivePortalSaveTask(void *pvParameters) {
   WifiSaveParams *params = static_cast<WifiSaveParams *>(pvParameters);
+  // Held here rather than read off `params` at the end: both outcome paths below
+  // delete `params` before the shared tail of this function, and the save guard has
+  // to be released there, once the browser has its answer.
+  WebServerManager *instance = params->instance;
 
   bool connected =
       connectWiFi(params->ssid.c_str(), params->password.c_str(), 15000);
@@ -1960,6 +1985,7 @@ void WebServerManager::captivePortalSaveTask(void *pvParameters) {
   }
   // 8,192 bytes on a stack that does a Wi-Fi connect, an NVS write and a JSON
   // reply, and it is gone before /eqiva/status can ask.
+  instance->m_saveInFlight.fetch_sub(1, std::memory_order_relaxed);
   memdiag::reportOwnStackMark("wifi_save_task");
   vTaskDelete(NULL);
 }
@@ -2107,13 +2133,19 @@ esp_err_t WebServerManager::handleSaveCaptivePortalConfig(httpd_req_t *req) {
       .cleaned_body_str = cleaned_body_str
     };
 
-BaseType_t task;
+    // The guard is taken here, before the task exists, and not inside the task:
+    // between xTaskCreate and that task's first instruction the recovery watchdog
+    // can tick, and a save it cannot see is a config written and never applied.
+    instance->m_saveInFlight.fetch_add(1, std::memory_order_relaxed);
+
+    BaseType_t task;
 #ifndef CONFIG_FREERTOS_UNICORE
     task = xTaskCreatePinnedToCore(captivePortalSaveTask, "wifi_save_task", 8192, params, 5, nullptr, 1);
 #else
     task = xTaskCreate(captivePortalSaveTask, "wifi_save_task", 8192, params, 5, nullptr);
 #endif
     if (task != pdPASS) {
+      instance->m_saveInFlight.fetch_sub(1, std::memory_order_relaxed);
       ESP_LOGE(TAG, "Failed to create WiFi save task");
       delete params;
       httpd_req_async_handler_complete(reqCopy);
@@ -2137,6 +2169,8 @@ BaseType_t task;
       .cleaned_body_str = cleaned_body_str
     };
 
+    instance->m_saveInFlight.fetch_add(1, std::memory_order_relaxed);
+
     BaseType_t task;
 #ifndef CONFIG_FREERTOS_UNICORE
     task = xTaskCreatePinnedToCore(captivePortalEthSaveTask, "eth_save_task", 8192, params, 5, nullptr, 1);
@@ -2144,6 +2178,7 @@ BaseType_t task;
     task = xTaskCreate(captivePortalEthSaveTask, "eth_save_task", 8192, params, 5, nullptr);
 #endif
     if (task != pdPASS) {
+      instance->m_saveInFlight.fetch_sub(1, std::memory_order_relaxed);
       ESP_LOGE(TAG, "Failed to create Ethernet save task");
       delete params;
       httpd_req_async_handler_complete(reqCopy);
@@ -2163,6 +2198,11 @@ BaseType_t task;
 }
 
 esp_err_t WebServerManager::handleWifiScan(httpd_req_t *req) {
+  // This handler reads no member of the manager, so it is the one portal endpoint
+  // that would otherwise go unrecorded: a person sitting on the portal's **Scan**
+  // button would look idle to the Wi-Fi-loss recovery and the portal would reboot
+  // under them. getInstance() is where the stamp lives (see it).
+  getInstance(req);
   ESP_LOGI(TAG, "Starting WiFi scan...");
 
   wifi_mode_t current_mode;

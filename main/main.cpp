@@ -1,7 +1,9 @@
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <atomic>
 #include <memory>
+#include <vector>
 // Keep Arduino startup from releasing the controller memory used by EQIVA's IDF NimBLE host.
 #include "esp32-hal-alloc-ble-mem.h"
 #include "ConsoleLogSinker.h"
@@ -10,6 +12,9 @@
 #include <esp_event.h>
 #include <esp_wifi.h>
 #include <esp_heap_caps.h>
+#include <esp_netif.h>
+#include <esp_timer.h>
+#include <nvs.h>
 #include "dns_server.h"
 #include "HomeKitLock.hpp"
 #include "LockManager.hpp"
@@ -33,6 +38,7 @@
 #include "EqivaStore.hpp"
 #include "ResetReason.hpp"
 #include "SetupAp.hpp"
+#include "WifiLossRecovery.hpp"
 
 std::unique_ptr<LockManager> lockManager;
 NvsCredentialStore readerDataManager;
@@ -62,6 +68,199 @@ bool pollHS = false;
  */
 static std::atomic<bool> apTeardownRunning{false};
 
+// ============================================================================
+// Wi-Fi-loss self-recovery
+//
+// A board mounted in a sealed enclosure cannot be reached when its uplink goes
+// away, so both falling into the captive-portal state and climbing back out of it
+// have to happen without anyone touching the hardware. The two decisions - when to
+// raise the portal, and when a portal the watchdog raised may reboot the board -
+// live in main/include/WifiLossRecovery.hpp so the host suite can check them
+// (test/host/src/tests.cpp: testWifiLossRecovery). What is here is the state those
+// decisions read and the actions they ask for.
+//
+// Behaviour contract ported from HomeKey-ESP32 `b5711da` + `1bf83a5` through
+// `patch-recover-from-wifi-loss.md`. Its §2 rules are carried over; the one place
+// this fork differs is that the idle reboot applies **only** to a portal the
+// watchdog raised, never to one a person asked for - this tree deleted four clocks
+// that closed setup networks under people on 2026-12-03 (see the comment on
+// `apTeardownRunning`), and `end_setup_ap()`'s one trigger is still the browser's
+// `POST /setup/finish`.
+// ============================================================================
+
+/// The station has an address. Set by `ARDUINO_EVENT_WIFI_STA_GOT_IP`.
+static std::atomic<bool> s_staUp{false};
+/// When the station stopped having one; 0 while it has one. Downtime is measured
+/// from here and never by counting disconnect events: HomeSpan retries the station
+/// on its own backoff and every attempt drops it, so a counter eventually trips on
+/// blips that have already recovered.
+static std::atomic<uint32_t> s_staDownSince{0};
+/// A setup access point is up in this boot, whoever asked for it. Set **before**
+/// anything is torn down: HomeSpan stops the station on the way into its own AP
+/// path, and that deliberate drop must not read as an uplink failure to the very
+/// watchdog that asked for this portal.
+static std::atomic<bool> s_portalUp{false};
+/// This portal was raised by the watchdog rather than asked for. Only such a portal
+/// is ever closed by a clock.
+static std::atomic<bool> s_recoveryPortal{false};
+/// When the portal became reachable; the idle window counts from here.
+static std::atomic<uint32_t> s_portalUpSince{0};
+/// "Nothing to retry" is logged once per outage, not once per 50 ms tick.
+static bool s_missingCredsLogged{false};
+
+static inline uint32_t now_ms(void)
+{
+  return static_cast<uint32_t>(esp_timer_get_time() / 1000);
+}
+
+/**
+ * @brief Whether HomeSpan has credentials worth rebooting for.
+ *
+ * HomeSpan keeps them in the `WIFIDATA` blob of the `WIFI` NVS namespace with the
+ * SSID first, so an empty first byte means a board that was never given a network.
+ * Retrying those is the entire point of the portal's reboot; without them a reboot
+ * buys nothing and the board cycles forever.
+ */
+static bool stored_credentials_present(void)
+{
+  nvs_handle_t handle;
+  if (nvs_open("WIFI", NVS_READONLY, &handle) != ESP_OK) {
+    return false;
+  }
+  size_t len = 0;
+  bool present = false;
+  if (nvs_get_blob(handle, "WIFIDATA", nullptr, &len) == ESP_OK && len > 0) {
+    std::vector<uint8_t> blob(len);
+    if (nvs_get_blob(handle, "WIFIDATA", blob.data(), &len) == ESP_OK) {
+      present = blob[0] != 0;
+    }
+  }
+  nvs_close(handle);
+  return present;
+}
+
+/**
+ * @brief One-shot NVS marker saying the portal watchdog restarted this board.
+ *
+ * `esp_restart()` is otherwise indistinguishable, after the fact, from a reboot
+ * asked for by the web UI or by an OTA - and `esp_reset_reason()` says only
+ * "software restart". Set before the reboot, cleared once the link is back, and
+ * only ever written when it is not already on record.
+ */
+static bool portal_watchdog_flagged(void)
+{
+  nvs_handle_t handle;
+  if (nvs_open("SAVED_DATA", NVS_READONLY, &handle) != ESP_OK) {
+    return false;
+  }
+  uint8_t flagged = 0;
+  const esp_err_t err = nvs_get_u8(handle, "APREBOOT", &flagged);
+  nvs_close(handle);
+  return err == ESP_OK && flagged != 0;
+}
+
+static void portal_watchdog_flag_set(void)
+{
+  nvs_handle_t handle;
+  if (nvs_open("SAVED_DATA", NVS_READWRITE, &handle) != ESP_OK) {
+    // Worth nothing next boot, but worth saying now: without it the restart that
+    // follows is indistinguishable from a crash.
+    ESP_LOGE("Main", "Could not record the portal reboot in NVS; the next boot will not know why it restarted.");
+    return;
+  }
+  nvs_set_u8(handle, "APREBOOT", 1);
+  nvs_commit(handle);
+  nvs_close(handle);
+}
+
+static void portal_watchdog_flag_clear(void)
+{
+  nvs_handle_t handle;
+  if (nvs_open("SAVED_DATA", NVS_READWRITE, &handle) != ESP_OK) {
+    return;
+  }
+  nvs_erase_key(handle, "APREBOOT");
+  nvs_commit(handle);
+  nvs_close(handle);
+}
+
+/**
+ * @brief Make the access point hand itself out as the DNS server in its lease.
+ *
+ * Without this a phone joins `HK_…`, gets an address, and resolves nothing: the
+ * captive page is reached by name (`captive.apple.com` among others), and the fork's
+ * redirect responder only answers queries that reach it. Two parts are needed and
+ * both are on purpose: the DHCP option flag alone hands out an **empty** resolver
+ * list, because the address in the lease comes from the interface's DNS info, which
+ * defaults to nothing.
+ *
+ * The option is set with the access point's DHCP server stopped and restarted after,
+ * because that is what the stack requires: `esp_netif_dhcps_option()` answers a set
+ * on a running server with `ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED`. Every result is
+ * logged, because the failure this is here to prevent - a portal that exists and a
+ * lease no phone can use - is otherwise only visible on a phone.
+ *
+ * Worth knowing before reading the log: this call runs its work on the netif's IPC
+ * task, and `ipc0` is the task the fork's own stack floor check has caught at 312 B
+ * of margin (main.cpp's comment on `ap_off_task`, 2026-12-06). It is a shallow call
+ * and the same task carries the ARP/DHCP work of bringing the access point up at
+ * all, but the margin is measured, not assumed: the `task ipc0` line in the stack
+ * floor warning is the thing to watch on the first run.
+ */
+static void offer_ap_as_resolver(void)
+{
+  esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+  if (!netif) {
+    ESP_LOGE("Main", "No access-point interface to hand out as the DNS server");
+    return;
+  }
+
+  esp_netif_ip_info_t ip{};
+  if (esp_netif_get_ip_info(netif, &ip) != ESP_OK || ip.ip.addr == 0) {
+    ESP_LOGE("Main", "The access point has no address to offer as the DNS server");
+    return;
+  }
+
+  uint8_t offered = 0;
+  const esp_err_t readErr = esp_netif_dhcps_option(netif, ESP_NETIF_OP_GET,
+                                                   ESP_NETIF_DOMAIN_NAME_SERVER, &offered, sizeof(offered));
+  // Numbers, not esp_err_to_name(): `CONFIG_ESP_ERR_TO_NAME_LOOKUP=n` in
+  // sdkconfig.defaults (a size cut on both bench targets) makes that function answer
+  // "UNKNOWN ERROR" for every code, ESP_OK included. Measured on the classic bench
+  // board, 2026-12-09, where the first run of this line read
+  // `was offering a DNS server: 0 (UNKNOWN ERROR)`. 0 is ESP_OK.
+  ESP_LOGW("Main", "Access point was offering a DNS server: %u (read %d)",
+           static_cast<unsigned>(offered), static_cast<int>(readErr));
+
+  const esp_err_t stopErr = esp_netif_dhcps_stop(netif);
+  uint8_t offerDns = 1;
+  const esp_err_t setErr = esp_netif_dhcps_option(netif, ESP_NETIF_OP_SET,
+                                                  ESP_NETIF_DOMAIN_NAME_SERVER, &offerDns, sizeof(offerDns));
+  esp_netif_dns_info_t apAsDns{};
+  apAsDns.ip.type = ESP_IPADDR_TYPE_V4;
+  apAsDns.ip.u_addr.ip4 = ip.ip;
+  const esp_err_t dnsErr = esp_netif_set_dns_info(netif, ESP_NETIF_DNS_MAIN, &apAsDns);
+  const esp_err_t startErr = esp_netif_dhcps_start(netif);
+
+  uint8_t nowOffered = 0;
+  esp_netif_dhcps_option(netif, ESP_NETIF_OP_GET, ESP_NETIF_DOMAIN_NAME_SERVER, &nowOffered, sizeof(nowOffered));
+  esp_netif_dns_info_t readBack{};
+  esp_netif_get_dns_info(netif, ESP_NETIF_DNS_MAIN, &readBack);
+  char readBackIp[16] = "0.0.0.0";
+  // esp_ip4_addr_t and lwIP's ip4_addr_t are the same single u32; esp_netif hands
+  // out the former and lwIP's printer wants the latter.
+  ip4addr_ntoa_r(reinterpret_cast<const ip4_addr_t *>(&readBack.ip.u_addr.ip4), readBackIp, sizeof(readBackIp));
+  // Numbers again (see above): what matters is the read-back - `offered=1` with the
+  // access point's own address in `resolver=` is a lease a phone can use by name. The
+  // four call results are printed as evidence, because `dhcps_stop`/`dhcps_start` can
+  // each legitimately report an "already" code and the read-back is the verdict.
+  ESP_LOGW("Main", "Access point now offers itself as the DNS server: offered=%u resolver=%s (stop %d, option %d, dns info %d, start %d)%s",
+           static_cast<unsigned>(nowOffered), readBackIp,
+           static_cast<int>(stopErr), static_cast<int>(setErr), static_cast<int>(dnsErr),
+           static_cast<int>(startErr),
+           nowOffered == 1 ? "" : " - the lease names no resolver: the portal will not resolve");
+}
+
 static void start_captive_portal(void)
 {
     // The access point is back, so a later teardown can be scheduled again.
@@ -69,9 +268,24 @@ static void start_captive_portal(void)
     // DHCP option 114 advertises an HTTPS captive-portal API, not an HTML page.
     // Use the existing DNS and HTTP probe redirect for this HTTP-only portal.
 
+    // Started once per boot. The handle is never freed - stopping the responder is
+    // what wedged a board silent on 2026-12-06 (see ap_off_task) - so a second call
+    // here would leak a task and a socket and leave two responders on port 53.
+    if (dns_server != NULL) {
+        ESP_LOGW("Main", "Captive-portal DNS responder is already running; not starting it twice");
+        return;
+    }
+
+    // The lease has to name this access point as the resolver, or nothing that
+    // follows this line is reachable by name. See offer_ap_as_resolver().
+    offer_ap_as_resolver();
+
     dns_server_config_t dns_config = DNS_SERVER_CONFIG_SINGLE("*", "WIFI_AP_DEF");
     dns_server = start_dns_server(&dns_config);
-    ESP_LOGI("Main", "DNS server started for captive portal");
+    if (dns_server == NULL) {
+        ESP_LOGE("Main", "Captive-portal DNS responder did not start; the portal will not resolve");
+    }
+    ESP_LOGW("Main", "DNS server started for captive portal");
 }
 
 /**
@@ -374,6 +588,10 @@ static void start_setup_ap(void *)
   if (!WiFi.softAP(macStr.c_str(), misc.accessPointPassword.c_str(), apChannel, false, 4)) {
     ESP_LOGE("Main", "Could not start setup access point %s", macStr.c_str());
     apStartInProgress.store(false);
+    // Nothing is up, so the recovery watchdog is allowed to ask again on a later
+    // tick. Leaving s_portalUp set here would retire the feature for the boot.
+    s_portalUp.store(false);
+    s_recoveryPortal.store(false);
     vTaskDelete(nullptr);
     return;
   }
@@ -391,11 +609,207 @@ static void start_setup_ap(void *)
   }
   webServerManager.begin();
   apStartInProgress.store(false);
+  // The idle window counts from here, not from the top of this function: nothing
+  // could reach the portal before the web server was listening on it, and an idle
+  // timer that starts before the portal exists is how a board reboots out of a
+  // portal nobody ever saw.
+  s_portalUpSince.store(now_ms());
+  if (s_recoveryPortal.load()) {
+    // Warning level deliberately: the field log level is read from NVS at boot and
+    // this is the one line that says why the lock stopped answering HomeKit.
+    if (misc.apPortalTimeoutSeconds == 0 || !stored_credentials_present()) {
+      ESP_LOGW("Main", "Captive portal started as %s; it stays open until the device is reset.",
+               macStr.c_str());
+    } else {
+      ESP_LOGW("Main", "Captive portal started as %s; rebooting back to credential retries after %u s idle.",
+               macStr.c_str(), static_cast<unsigned>(misc.apPortalTimeoutSeconds));
+    }
+  }
   // This stack has a history: main.cpp's comment above records the hs_cmd overflow
   // that happened when this work ran on 4 KiB. 8,192 is the answer to that, and the
   // mark says whether 8,192 is also too much.
   memdiag::reportOwnStackMark("ap_start");
   vTaskDelete(nullptr);
+}
+
+/**
+ * @brief Ask for the setup access point, on a stack that can carry it.
+ *
+ * One path for both reasons it comes up: HomeSpan's own AP-started callback (a
+ * boot with no stored credentials, or **Misc -> Start AP** in the UI) and the
+ * Wi-Fi-loss watchdog. Neither of them does the work inline. HomeSpan calls its
+ * callback from its poll task, from the 4 kB `hs_cmd` task that `/start_config_ap`
+ * spawns, or from `setup()` while `begin()` is still running, and this work is a
+ * channel scan, a soft-AP bring-up, a DNS responder, a DHCP option dance and a full
+ * web server restart: `hs_cmd`'s 4 kB overflowed doing it (BENCH, 2026-12-02). So
+ * this only sets the state the portal itself reports and hands the work to its own
+ * 8 KiB task. Nothing here ever parks waiting for the portal to end - the tick in
+ * `loop()` decides that, and blocking here would block whichever context asked.
+ */
+static void request_setup_ap(const char *reason, const bool raisedByWatchdog)
+{
+  // Announce the portal before tearing anything down. HomeSpan stops the station on
+  // the way into its AP path, and that deliberate drop must not read as an uplink
+  // failure - on the recovery path it would be the watchdog reporting its own doing.
+  //
+  // The exchange is also the guard against a second entry: a portal that is already
+  // up in this boot is not raised again, because `start_setup_ap()` stops the web
+  // server it is serving and starts another one, which cuts off whoever is sitting
+  // in it. A failed attempt clears the flag (see start_setup_ap), so this does not
+  // retire the feature for the boot.
+  if (s_portalUp.exchange(true)) {
+    ESP_LOGW("Main", "A setup access point is already up in this boot; not raising a second one");
+    return;
+  }
+  s_recoveryPortal.store(raisedByWatchdog);
+  s_portalUpSince.store(now_ms());
+  s_missingCredsLogged = false;
+  if (raisedByWatchdog) {
+    ESP_LOGW("Main", "Uplink down for %lu s - %s.",
+             static_cast<unsigned long>(wifi_loss::downtimeMs(s_staDownSince.load(), now_ms()) / 1000u),
+             reason);
+  }
+  if (apStartInProgress.exchange(true)) {
+    ESP_LOGW("Main", "Setup access point start already in progress");
+    return;
+  }
+  if (xTaskCreate(start_setup_ap, "ap_start", 8192, nullptr, 2, nullptr) != pdPASS) {
+    apStartInProgress.store(false);
+    s_portalUp.store(false);
+    s_recoveryPortal.store(false);
+    ESP_LOGE("Main", "Could not start the setup access point task");
+  }
+}
+
+/**
+ * @brief The uplink has been down long enough: ask for the portal.
+ *
+ * Runs from `loop()`, once per 50 ms, and only while HomeSpan is being polled. The
+ * decision itself is in wifi_loss::decide(), where the host suite can reach it.
+ */
+static void wifi_loss_watchdog_tick(void)
+{
+  const auto &misc = configManager.getConfig<espConfig::misc_config_t>();
+  const uint32_t now = now_ms();
+  const wifi_loss::Decision decision = wifi_loss::decide({
+      .featureEnabled = misc.apOnWifiLossEnabled,
+      .ethernetUplink = misc.ethernetEnabled,
+      .graceMs = static_cast<uint32_t>(misc.apOnWifiLossGraceSeconds) * 1000u,
+      .portalUp = s_portalUp.load(),
+      .portalStartInProgress = apStartInProgress.load(),
+      .staDownSinceMs = s_staDownSince.load(),
+      .nowMs = now,
+  });
+  if (decision.action != wifi_loss::Action::RaisePortal) {
+    return;
+  }
+  request_setup_ap("the uplink stayed down", true);
+}
+
+/**
+ * @brief Decide whether a watchdog-raised portal may now reboot the board.
+ *
+ * Runs from `loop()` while the portal is up, which is the only place the fork
+ * decides when a portal ends - no timer task, no clock that can close a network
+ * under someone. The reboot goes through `end_setup_ap()`, the one teardown path
+ * this tree has, so the access point, the DNS responder and this task all die
+ * together in the restart.
+ */
+static void portal_watchdog_tick(void)
+{
+  if (!s_portalUp.load()) {
+    return;   // no portal of ours is up; the ordinary loop carries on
+  }
+  const auto &misc = configManager.getConfig<espConfig::misc_config_t>();
+  const uint32_t now = now_ms();
+
+  // First pass over the decision, with only the facts that cost nothing to read. The
+  // two questions that are not free - is the bolt moving, is there anything stored to
+  // retry - answer false/true here, which is what "not consulted yet" means to
+  // `decideExit`, and are filled in below only if everything else already points at a
+  // reboot. This tick runs at 20 Hz on a board that has ~23 kB of internal heap free
+  // with the access point up (docs/eqiva/BUILD_RECORD.md): `snapshot()` copies
+  // strings and `stored_credentials_present()` opens NVS.
+  wifi_loss::ExitDecision decision = wifi_loss::decideExit({
+      .timeoutMs = static_cast<uint32_t>(misc.apPortalTimeoutSeconds) * 1000u,
+      .raisedByWatchdog = s_recoveryPortal.load(),
+      .upSinceMs = s_portalUpSince.load(),
+      .nowMs = now,
+      .requestIdleMs = webServerManager.requestIdleMs(),
+      .clientAssociated = WiFi.softAPgetStationNum() > 0,
+      .saveInProgress = webServerManager.saveInProgress(),
+      .otaInProgress = webServerManager.otaInProgress(),
+      .lockOutputActive = lockManager && lockManager->isActuating(),
+      .boltInMotion = false,
+      .storedCredentials = true,
+  });
+
+  if (decision.exit == wifi_loss::Exit::Reboot) {
+    // A candidate reboot, so the two expensive facts are worth their cost now - and
+    // they are answered by the same decision function, not by an if-statement next to
+    // it, so the host suite that checks these guards is checking the code that runs.
+    // In the normal case this is the tick that reboots; it only repeats while the
+    // bolt is moving or there is nothing stored.
+    const bool boltInMotion = eqivaController && eqivaController->snapshot().inMotion;
+    const bool storedCredentials = stored_credentials_present();
+    if (!boltInMotion && !storedCredentials) {
+      // Logging it once, not once per tick: a board with nothing to retry holds the
+      // portal open deliberately, and a 20 Hz line about it is not information.
+      if (!s_missingCredsLogged) {
+        ESP_LOGE("Main", "No stored WiFi credentials to retry - keeping the portal open instead of cycling.");
+        s_missingCredsLogged = true;
+      }
+    }
+    decision = wifi_loss::decideExit({
+        .timeoutMs = static_cast<uint32_t>(misc.apPortalTimeoutSeconds) * 1000u,
+        .raisedByWatchdog = s_recoveryPortal.load(),
+        .upSinceMs = s_portalUpSince.load(),
+        .nowMs = now,
+        .requestIdleMs = webServerManager.requestIdleMs(),
+        .clientAssociated = WiFi.softAPgetStationNum() > 0,
+        .saveInProgress = webServerManager.saveInProgress(),
+        .otaInProgress = webServerManager.otaInProgress(),
+        .lockOutputActive = lockManager && lockManager->isActuating(),
+        .boltInMotion = boltInMotion,
+        .storedCredentials = storedCredentials,
+    });
+  }
+
+  if (decision.exit == wifi_loss::Exit::Reboot) {
+    ESP_LOGW("Main", "Portal up for %lu s with no web activity (idle %lu s) - rebooting to retry stored credentials.",
+             static_cast<unsigned long>((now - s_portalUpSince.load()) / 1000u),
+             static_cast<unsigned long>(webServerManager.requestIdleMs() / 1000u));
+    portal_watchdog_flag_set();
+    end_setup_ap("the portal sat idle and the stored credentials are worth retrying");
+    return;
+  }
+  if (decision.reason != nullptr && decision.reason[0] != '\0') {
+    // Debug level, and only on a change of reason: "the portal has web activity in
+    // it" is true on nearly every tick of a portal someone is actually using, and a
+    // 20 Hz line about it would bury the one line that matters.
+    static const char *lastReason = "";
+    if (strcmp(lastReason, decision.reason) != 0) {
+      lastReason = decision.reason;
+      ESP_LOGD("Main", "Portal reboot held: %s", decision.reason);
+    }
+  }
+}
+
+/**
+ * @brief Clear the "the watchdog rebooted me" marker once the link is back.
+ *
+ * One NVS write per outage at most, and only when the marker is actually on record.
+ */
+static void link_up_housekeeping(void)
+{
+  static bool checked = false;
+  if (s_staUp.load() && !checked) {
+    checked = true;
+    if (portal_watchdog_flagged()) {
+      portal_watchdog_flag_clear();
+      ESP_LOGW("Main", "Uplink is back; the portal watchdog marker has been cleared.");
+    }
+  }
 }
 
 std::function<void(int)> lambda = [](int status) {
@@ -425,15 +839,11 @@ std::function<void(int)> lambda = [](int status) {
     // away from a pairing page in progress. The access point ends when the Wi-Fi setup
     // landing page reaches the browser and asks for it (handleFinishWifiSetup).
   } else if (status == 0){
-    // Moved off this stack on purpose; see start_setup_ap().
-    if (apStartInProgress.exchange(true)) {
-      ESP_LOGW("Main", "Setup access point start already in progress");
-      return;
-    }
-    if (xTaskCreate(start_setup_ap, "ap_start", 8192, nullptr, 2, nullptr) != pdPASS) {
-      apStartInProgress.store(false);
-      ESP_LOGE("Main", "Could not start the setup access point task");
-    }
+    // HomeSpan's AP-started callback: a boot with no stored credentials, or
+    // **Misc -> Start AP**. Both reasons go through the same request, which does no
+    // work on this stack (see request_setup_ap) and is not a watchdog entry - so no
+    // clock will ever close the access point this raises.
+    request_setup_ap("HomeSpan started the access point", false);
   }
 };
 using namespace loggable;
@@ -506,6 +916,13 @@ void setup() {
     } else {
       ESP_LOGI("Boot", "Reset reason: %s (%d)", resetReasonName(why), (int)why);
     }
+    // A software restart says nothing about who asked for it, and the portal
+    // watchdog's restart is the one that means "the board has been off your network
+    // and is trying its stored credentials again". Without this line the only way to
+    // tell that reboot from a web-UI reboot is to have been watching for it.
+    if (portal_watchdog_flagged()) {
+      ESP_LOGW("Boot", "The portal watchdog has rebooted this board since the link last came up.");
+    }
   }
 
   configManager.begin();
@@ -563,6 +980,34 @@ void setup() {
   webServerManager.setNfcManager(nfcManager.get());
   webServerManager.setMqttManager(mqttManager.get());
   webServerManager.setEqivaController(eqivaController.get());
+  // Watchdog inputs for the Wi-Fi-loss recovery, registered before HomeSpan starts
+  // so no transition is missed while it brings the station up. Only the uplink's
+  // transitions are tracked, and downtime is measured from the last address the
+  // board was handed - never by counting disconnect events, because HomeSpan retries
+  // on its own backoff (main/HomeKitLock.cpp's setConnectionTimes(8,30,8)) and every
+  // attempt drops the station.
+  //
+  // The callback runs on the system event task, which this tree already had to raise
+  // to 4,608 B of stack because esp_wifi, the captive portal and the HomeKit Wi-Fi
+  // handlers all run there (sdkconfig.defaults). So it stays shallow: two atomics
+  // and nothing else. The reason code is not logged from here - HomeKitLock.cpp's
+  // own `Wi-Fi disconnected: %u (%s)` line already carries it, at warning level.
+  WiFi.onEvent([](arduino_event_t *event) {
+    s_staUp.store(true);
+    s_staDownSince.store(0);
+  }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
+  WiFi.onEvent([](arduino_event_t *) {
+    if (s_staUp.exchange(false)) {
+      s_staDownSince.store(now_ms());
+    }
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  // A board that never got an address this boot is down as of now. Without this the
+  // grace period would restart on each of HomeSpan's retries instead of running
+  // continuously, and a board that has never reached its network would never be
+  // allowed to fall back to its own.
+  if (!miscConfig.ethernetEnabled && !WiFi.isConnected()) {
+    s_staDownSince.store(now_ms());
+  }
   hardwareManager->begin();
   homekitLock->begin();
   lockManager->begin();
@@ -576,7 +1021,22 @@ void setup() {
  */
 
 void loop() {
-  if(pollHS)
+  // The two watchdog ticks live here, and the split is the state machine: while
+  // HomeSpan is being polled the board is a station, and the question is whether the
+  // uplink has been down long enough to fall back onto its own access point. Once
+  // start_setup_ap() has stopped the polling, the only portal decision left is
+  // whether an idle portal may reboot the board onto its stored credentials.
+  //
+  // Neither tick blocks, and neither parks the loop: a blocked loop() stops HomeSpan
+  // polling, and that is how a portal entry used to wedge whichever context entered
+  // it (docs/eqiva/BENCH.md; the porting guide's rule 3, against upstream v0.9's
+  // `while(true)` at the end of AP entry).
+  if(pollHS) {
     homeSpan.poll();
+    link_up_housekeeping();
+    wifi_loss_watchdog_tick();
+  } else {
+    portal_watchdog_tick();
+  }
   vTaskDelay(pdMS_TO_TICKS(50));
 }

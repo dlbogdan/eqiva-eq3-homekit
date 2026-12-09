@@ -259,6 +259,8 @@ What the numbers say:
 | 39 | The fork cannot report a position no hardware confirmed, because it has no knob that says "the state is its own truth" | `hkDumbSwitchMode` (upstream's "dumb switch": the HomeKit lock service is a facade with no bolt behind it) must not be reachable from this fork's config surface, must not appear in the field table, and must not decide whether a bolt is asked to move | removed from the fork 2026-12-05, off `main/LockManager.cpp`, not off a run. Why it exists upstream: that board is an NFC HomeKey **reader**, so its lock service has no bolt and "don't validate the state against hardware" is the right answer; it is `HK_DUMB_SWITCH_MODE true` in `main/include/defaults.h`, with the same `true` inherited here. What carried it, all now deleted: the default macro, the `actions_config_t` member, the `kConfigFields` entry (`kFieldCount` 97 -> 96), the `hkDumbSwitchMode` type in `data/src/lib/types/api.ts`, the whole "Dummy" panel in `AppActions.svelte` (its momentary controls stay, under a "Momentary" heading), and the `HW_ACTION` dummy branch in `setTargetState` - the branch that also set `m_currentState = m_targetState`. **One real behaviour change, for GPIO-only users:** `startMomentaryTimerIfNeeded` let this flag bypass its own "no action pin" gate (`(gpioActionMomentaryEnabled \| gpioActionPin) == 255`), so a board with `gpioActionPin: 255` could run the momentary re-lock on the *state* alone; the timer now runs only when an action pin is configured. Likewise a HomeKey tap now publishes `HW_ACTION` only if `hkGpioControlledState`, where dumb mode used to publish it unconditionally. **Was it live here:** no - `GET /config?type=actions` on the bench board answered `hkDumbSwitchMode: false`, `gpioActionPin: 255`, `hkGpioControlledState: true`, `gpioActionMomentaryEnabled: 0`, `nfcReaderType: 3` (none), so neither fabrication path ran on this board and this removal closes a latent defect, not one that fired here; it also means **not measured**: the removed paths were never exercised, so their absence cannot be shown by a run, only by their absence from the source. **Mixed-version behaviour, read from the source and not run:** the key survives in the stored NVS blob until the actions section is next written - `findField` has no entry for it, so it is skipped - and a stale web bundle that still posts it is refused up front by `validateRequest` (`"hkDumbSwitchMode" is not a valid configuration key`), not applied and not ignored. TinyS3 `app` builds and the host suite is unchanged at 291 checks / 0 failures |
 | 40 | A battery change at the door: one request either reaches a terminal position or says why it cannot, no opposite `COMMAND` is written for one person's presses, and a board restart names its reason over the network | **measured 2026-12-05, owner-swap plus a witnessed second swap, and it fails on all three clauses.** Sequence, from `/tmp/eqiva/ws_battery_watch.log` (board log over `/ws`) and `/tmp/eqiva/both_directions.log`: cells out → `scan/peer-not-found` twice, `connect to 00:1a:22:18:44:e2 within 1500 ms failed: timeout`, 9 scan passes, with the worker still alive (`jobsRun` advancing) — so neither the `radio-unavailable` latch nor `connect could not start: no-memory` was involved at that point. Cells in, then presses from HomeKit and from HTTP. **What the lock answered:** every read of STATUS_INFO was `75:01:00:00` → position `Unknown`, for over 20 minutes; `STATUS_CHANGED (0x05)` appeared **twice** in the whole capture. **What the board did with it:** 8 `COMMAND`s written, 4 LOCK and 4 UNLOCK, each one logged `COMMAND … sent from UNKNOWN`, because `motion::alreadyAtTarget(cmd, Unknown)` is false; 33 sessions, of which 25 were plain reads (`close/ok`) and 5 ended `command/actuation-failed` or `command/timeout` after holding the single worker for `total=60,851–67,395 ms`. `Request #2: superseded`, and `#1`, `#3`, `#4` all `expired` at the 120 s deadline. That is the outage the owner saw: no press ever settles, and a reboot clears the queue and the request record, which is exactly why it "started working normally" afterwards. **Not established:** whether the bolt physically travelled at all — the owner was not at the door, and the inference that it did not rests on the two `STATUS_CHANGED` reports and the position still `Unknown` a quarter of hour later. **A comparison that rules two theories out:** the session at 08:21:15, just after the *first* swap, did move the bolt — `cmd=1 motion=1 action=12499 ms notify=100 raw=75:81:0B:00` → `Locked`. It polled *faster* (8 reads/s) than the failures (5.6/s), so read rate is not the cause, and `batteryLow` was set in the answer of the session that worked and clear in the ones that did not. What differs is the lock: after the second swap no command has moved it, in either direction, which points at the lock needing a manual turn to re-home — **not tested, and it is the first thing to test at the door.** **Separate fault found in the same capture: the board rebooted itself three times** (08:20:37, noticed by the owner; 09:02:16 and 09:06:21, inside the capture), each time mid-session while watching a commanded bolt, 3.7 s after its last log line, with no WARN or ERROR anywhere before it, and nothing over the network saying why. See the Memory table: the same boot's internal low water went 39,828 B → 13,620 B, and the next boot reached 1,068 B. **Diagnostics landed with this row** (compiled, not yet pushed to the board): `esp_reset_reason()` as a token on `/eqiva/status` (`resetReason`, `resetUnexpected`) and in the `sysinfo` frame (`reset_reason`, `reset_unexpected`) plus the boot log line, because the `/ws` backlog does not exist until the web server is up and cannot carry that line; `bleHostUp` (the latched `hostUp()` in `runner.cpp`, which nothing clears — `Runner::startHost()` runs once at `EqivaController.cpp:150`), `jobQueueBacklog` (`uxQueueMessagesWaiting`, depth 8, the one reason `enqueueReconcile` refuses a press) and `lastJobAgeMs` on `/eqiva/status`; a `position=` line for every STATUS_INFO instead of only the session's last one; and `heap=`/`low=` on the session summary line with an error below 8,192 B. `scripts/_eq3.sh` prints `host=`, `queue=`, `age=`, `boot=` and `reset=`. **Still open, and deliberately not changed by this row:** the policy — a bounded `Unknown` streak instead of a 60 s deadline-decided watch, real spacing between `STATUS_REQUEST`s, and never answering an in-flight `COMMAND` with the opposite one. PLAN 1U/2U stay open until the lock is re-homed and one clean request in each direction is seen |
 | 41 | `COMMAND` goes out before anything is asked of the lock, so a press costs one link setup and not a link setup plus a status answer that may never arrive | The command is written as soon as the session is open; the session then watches for the position that command was meant to produce. Nothing may skip a write, `writesSkipped` stays at 0, and a command can reach a bolt already travelling | changed 2026-12-05 on the owner's instruction: at the door, press-to-motor had grown to several seconds. The wait is the pre-write read — `messageMs` is 6 s per attempt, twice, paid in full whenever the lock does not answer the question, and a session that gets no answer then fails into a re-decide 5 s later in a *fresh* connection. Bought back: that wait, ~0.1–0.3 s when the lock answers and 12 s plus a reconnect when it does not. Given up, stated rather than discovered later: a request for the position the bolt already holds now costs a real `COMMAND` and a possible redundant motion; the "do not fight a bolt mid-motion" guard is gone; `eqivaPolicy::Next::Reconcile` survives only for a session that never reached the write. Kept: the verdict comes only from the lock — `sendCommandAndWatch` still watches for the position the command was meant to produce, and only a report naming it settles a request `verified`, with `motion::observe` now called at `before = Unknown`, which leaves an unchanged bolt `never-moved` instead of proof. This supersedes the skip half of 6 and 38: `request-eq3.sh decide` now asserts exactly one `COMMAND` with `writesSkipped` flat, and stands behind `--bolt-ok` because it moves the bolt. Off-door: host suite **336 checks / 0 failures**, TinyS3 `app` builds (`0x1e44c0` B, 37 % free in its slot). **Not measured:** the one thing this change exists for — press-to-motor at the door, before and after |
+| 42 | A board whose uplink stays down raises its own access point without anyone asking, and does not raise it for a blip that already recovered | Downtime, not a count of disconnect events; off for Ethernet installs; never a second portal in one boot; the entry runs on its own 8 KiB task, never on `hs_cmd` | **host-verified, not run on the bench.** `main/include/WifiLossRecovery.hpp::decide()` is checked by `testWifiLossRecovery` in `test/host/src/tests.cpp` — under-grace stays quiet, exactly-at-grace fires, a reconnect clears the clock, Ethernet and a portal already up stay quiet, and the unsigned subtraction keeps downtime correct across the 49.7-day `millis()` rollover. The entry path itself (watchdog tick in `loop()` → `request_setup_ap()` → the fork's own `start_setup_ap()`, which is the scan-picked channel, 15 dBm, HT20 bring-up from BENCH 18/19, not the guide's pinned channel 11 at full power) compiles for TinyS3 and has **never been seen on a board**: not one of these lines has been read from a console with an uplink pulled. See the section "Wi-Fi-loss recovery, ported 2026-12-09" below for what the first run has to answer |
+| 43 | A portal the watchdog raised reboots the board back onto its stored credentials, and nothing else — not a portal a person opened, not a save, not an update, not a bolt mid-motion | Idle timer, re-armed by web activity and doubled while a client is associated; the only portal exit is `end_setup_ap()` → `esp_restart()`; a board with nothing stored holds the portal open instead of cycling | **host-verified, not run on the bench.** `wifi_loss::decideExit()` is checked by the same suite: a portal that was *asked for* is held forever (this fork's deliberate deviation from the guide, because four such clocks closed live setup networks on 2026-12-03), save / OTA / momentary-output / bolt-in-motion each hold it, an associated client doubles the idle window, and no-stored-credentials holds rather than cycles. The reboot itself, the NVS marker that makes the restart identifiable in the next boot's log, and the `offer_ap_as_resolver()` lease fix are **not measured**: in particular `ipc0`'s stack margin under the DHCP stop/set/start dance, which `main.cpp` says out loud at warning level on every portal entry, has not been read off a console yet |
 **Check 33, the update itself, 2026-12-04.** It landed: the board now answers
 `sysinfo.version` = `eqiva-bolt-motion-2026-12-04-di`, running `app1`, uptime back to
 seconds, and serves the new bundle (`index-CSJtlKIT.js` et al, matched against
@@ -1103,6 +1105,114 @@ That flash is also the first one where the version could not be the evidence: a 
 this tree is uncommitted, so `git describe` still answered `eqiva-bolt-decide-2026-12-05-8-` for
 both the running image and the new one, and the push needed `--allow-same-version`. What
 identifies the image instead is its build time (`21:58:33`) and the two behaviour changes below.
+
+## Wi-Fi-loss recovery, ported 2026-12-09: what is checked, and what the bench still has to answer
+
+The feature from HomeKey-ESP32 (`b5711da`, plus `1bf83a5` for making the portal findable) is in
+this tree, ported through `patch-recover-from-wifi-loss.md`. It closes the gap recorded as check 30:
+`conn_cb(0)` had exactly one caller, so a lock that lost its station never raised its own access
+point and a sealed enclosure stayed unreachable.
+
+Everything below is **what the host suite covers and what it does not**. Nothing in this section is
+a bench measurement, and the honest column is: no board has run this yet.
+
+What the port does, in one paragraph: `loop()` ticks a watchdog while HomeSpan is being polled;
+continuous station downtime past `apOnWifiLossGraceSeconds` (120 s default) asks for the setup
+access point on its own 8 KiB task; once `start_setup_ap()` has stopped the polling, the only
+portal decision left is whether an idle portal may reboot the board onto its stored credentials,
+after `apPortalTimeoutSeconds` (120 s default) of no web activity.
+
+What was **deliberately not taken from the guide**, each for a reason this tree already paid for:
+
+- the guide's portal body (pinned channel 11, `WIFI_MODE_AP_STA`, no TX cap) is not used. The entry
+  goes through this fork's `start_setup_ap()`: channel picked by listening, 15 dBm, HT20, 8 KiB task.
+  BENCH 18 measured the guide's configuration as inaudible to iPhones.
+- `status == 1` as the "connected" test. HomeSpan reports `(connected + 1) / 2`, so that test misses
+  every reconnect after the first — the bug `main.cpp:402-406` already fixed. The fork's
+  `status != 0` is kept.
+- **the idle reboot applies only to a portal the watchdog raised.** The guide times out *the*
+  portal. This fork deleted four clocks on 2026-12-03 (12 s, 45 s, 300 s, and an activity
+  extension) because each one closed a live setup network under someone who was still working, twice
+  in one day. An onboarding or **Misc → Start AP** network still ends only on the browser's
+  `POST /setup/finish`. The `raisedByWatchdog` flag in `decideExit()` is that decision, and it is
+  the first check in the suite.
+- the guide's `dns_server` reply hardening and `WebServerManager::end()` teardown fixes are already
+  in this tree, so they were not re-applied. What was missing and is now added: the access point's
+  DHCP lease names itself as the resolver (`esp_netif_dhcps_option(DOMAIN_NAME_SERVER)` **and**
+  `esp_netif_set_dns_info(ESP_NETIF_DNS_MAIN, ap-ip)` — the option alone hands out an empty list),
+  `start_captive_portal()` refuses to start a second responder, and `dns_server.c` retries a failed
+  `bind()` instead of falling into `recvfrom()` on a socket that owns no port.
+
+Measured on the host: `testWifiLossRecovery` adds 28 checks to the host suite — **383 checks /
+0 failures** (baseline before the change: 355 / 0). The web suite is unchanged and passes: 3 suites,
+98 checks.
+
+Measured on a classic bench board, 2026-12-09: `ESP32-D0WDQ6` rev v1.0, 4 MB (`manufacturer 5e`,
+`device 4016`), MAC `c8:c9:a3:d1:c3:04`, `/dev/cu.wchusbserial203440` — a different classic board
+from the PICO-D4 of the "first boot" section above (`30:83:98:c6:18:64`, `wchusbserial20320`). It
+arrived carrying `with_ota.csv` (app slots 1,966,080, littlefs 131,072) and went onto
+`with_ota_4mb.csv`, which is a layout change, so the whole set was written: bootloader, partition
+table, `otadata`, app, littlefs — each hash-verified by esptool. App image `0x1c6320` =
+**1,860,384 B in the 1,900,544 B slot, 40,160 B (2 %) free**, patch included. The NVS region was
+then erased on request (`erase_region 0x9000 0x10000`), which is what makes the boot below worth
+reading: no stored credentials, no saved config, no pairing.
+
+```
+[4341][W][phy_init] failed to load RF calibration data (0x1102), falling back to full calibration
+[9497][I][Main] Setup AP channel: choosing channel 6 (19 networks heard)
+[9728][W][Main] Access point was offering a DNS server: 0 (UNKNOWN ERROR)
+[9742][W][Main] Access point now offers itself (192.168.4.1) as the DNS server: 1 - stop UNKNOWN ERROR, option UNKNOWN ERROR, dns info UNKNOWN ERROR, start UNKNOWN ERROR
+[9775][I][Main] Setup access point HK_A3D1C306 at 192.168.4.1
+[9789][I][Main] AP state (at start): mode=2 channel=6+0 proto=0x07 clients=0 tx=78 quarter-dBm
+[9796][I][example_dns_redirect_server] dns_server stack after setup: 4504 B of its stack still unused
+[9845][I][WebServerManager] LittleFS mounted: 192512/262144 bytes
+[9872][I][WebServerManager] HTTP server started, free heap: 63184
+[9902][I][mem] task ap_start ends with 3972 B of its stack unused
+```
+
+What that answers, and what it does not:
+
+- **The lease fix was needed, and it took.** The first lease line is the state as found: the access
+  point was offering **no** DNS server. After the fix the read-back is `1` with `192.168.4.1` as the
+  resolver. Whether a phone reaches the portal by name on this board is still a phone question and
+  this run does not answer it.
+- **`esp_err_to_name()` is dead in these builds, so the lease line now prints numbers.**
+  `CONFIG_ESP_ERR_TO_NAME_LOOKUP=n` in `sdkconfig.defaults` (a size cut, on both bench targets)
+  makes it answer `UNKNOWN ERROR` for every code, `ESP_OK` included — that is why both quoted lines
+  read that way. Both now log the numbers, with a plain verdict suffix when the read-back offer flag
+  is not 1. Older lines in `main.cpp` still name errors this way and say nothing.
+- **`ap_start` has room.** The entry work — scan, `softAP`, DNS responder, DHCP option dance,
+  web-server restart — ends with 3,972 B of its 8 KiB unused. That is the task this tree put in
+  place of `hs_cmd`'s 4 kB for that work, and the margin is now measured.
+- **`ipc0` did not trip in this run.** No floor warning appears in the capture, and the floor check
+  names the worst task, so the worst task stayed above the 1,024 B floor through an access-point
+  bring-up that includes the DHCP dance. One board, one run: it does not retire the 312 B margin of
+  2026-12-06.
+- **No reboot line, correctly.** This access point came from HomeSpan (no stored credentials), so
+  `raisedByWatchdog` is false and no clock owns it — nothing printed about a timeout, nothing
+  rebooted. That is the fork's deviation from the guide, working as intended.
+
+Still unanswered by any board, in the order they will be met:
+
+1. Does the portal actually appear when the uplink is pulled for longer than the grace period, and
+   is it audible to a phone? The line to watch is `Uplink down for N s - the uplink stayed down.` at
+   warning level, then the normal `AP state (at start)` line.
+2. Does the reboot happen, and only when it should? `Portal up for N s with no web activity (idle
+   M s) - rebooting to retry stored credentials.` then the next boot's
+   `The portal watchdog has rebooted this board since the link last came up.`
+   `esp_reset_reason()` cannot tell this restart from a web-UI reboot — that NVS marker is the only
+   thing that can.
+3. Whether a phone joins the raised portal and reaches it by name (`captive.apple.com` through the
+   responder, then `http://192.168.4.1`).
+4. Whether a HomeKit pairing or a battery costs anything across an outage: while the portal is up,
+   HomeSpan is not polled, so the accessory is offline to the house by construction. Whether that
+   leaves anything stale in Home after the board comes back has not been looked at.
+
+One deviation from the guide's own rule set, stated rather than hidden: the guide wants every
+diagnostic at `ESP_LOGW` or above. Every *action* here is `W` or `E`. The reasons a reboot is being
+*held* are `ESP_LOGD`, and printed only when the reason changes — "the portal has web activity in
+it" is true on nearly every tick of a portal someone is actually using, and at 20 Hz it would bury
+the one line that matters.
 
 ## Lock battery
 

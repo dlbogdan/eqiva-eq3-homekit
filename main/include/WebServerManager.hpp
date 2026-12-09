@@ -84,6 +84,41 @@ public:
     return m_wsFrameDropped.load(std::memory_order_relaxed);
   }
 
+  /**
+   * @brief Milliseconds since the last HTTP request this server served.
+   *
+   * What the Wi-Fi-loss recovery reads to decide whether a portal has anyone in it
+   * (`main/include/WifiLossRecovery.hpp`). A stamp of 0 means "no request since
+   * boot", which reads as maximal idle; that is harmless, because the recovery only
+   * consults this after it has checked how long the portal has been up.
+   */
+  [[nodiscard]] uint32_t requestIdleMs() const {
+    return static_cast<uint32_t>(esp_timer_get_time() / 1000) -
+           m_lastRequestMs.load(std::memory_order_relaxed);
+  }
+
+  /**
+   * @brief Whether a settings save is still running on its own task.
+   *
+   * A counter, not a flag: overlapping saves must not clear each other's guard. A
+   * reboot while one is in flight writes a config that is never applied. `/config/save`
+   * needs no guard because it completes on the HTTPD task before it answers.
+   */
+  [[nodiscard]] bool saveInProgress() const {
+    return m_saveInFlight.load(std::memory_order_relaxed) > 0;
+  }
+
+  /**
+   * @brief Whether an OTA upload is writing to flash right now.
+   *
+   * Anything that restarts the board has to wait for this. The whole-partition
+   * upload erases its partition before the body arrives and has no rollback, so a
+   * reboot in the middle of one leaves a board with no application to boot.
+   */
+  [[nodiscard]] bool otaInProgress() const {
+    return m_otaInProgress.load(std::memory_order_relaxed);
+  }
+
 private:
   // ------------------------------------------------------------------------
   // Internal Types & Enums
@@ -205,6 +240,8 @@ private:
   static bool validateRequest(httpd_req_t *req, cJSON *currentData,
                               cJSON *obj);
   static WebServerManager *getInstance(httpd_req_t *req);
+  /** Stamps "a request was just served"; see `requestIdleMs()`. */
+  void touchActivity();
   static esp_err_t sendAuthFailure(httpd_req_t *req);
   static esp_err_t ws_post_handshake_cb(httpd_req_t *req);
   static esp_err_t sendJsonError(httpd_req_t *req, const std::string &msg, 
@@ -248,6 +285,10 @@ private:
   std::atomic<uint64_t> m_wsFrameDropped{0};
   uint64_t m_lastReportedWsFrameDropped{0};
   std::atomic<bool> m_otaInProgress{false};
+  // Milliseconds (esp_timer time) of the last request served; 0 until the first.
+  std::atomic<uint32_t> m_lastRequestMs{0};
+  // Save tasks currently running; see saveInProgress().
+  std::atomic<int8_t> m_saveInFlight{0};
   bool m_isInitialized{false};
 
   std::mutex m_authDigestMutex;

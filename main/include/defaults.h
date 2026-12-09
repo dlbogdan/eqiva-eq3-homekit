@@ -81,6 +81,26 @@
 
 #define AP_PASSWORD "HomeKey$123$"
 
+// Wi-Fi loss recovery. A board mounted in a sealed enclosure cannot be reached
+// when its uplink goes away, so both falling into the captive-portal state and
+// climbing back out of it have to happen without anyone touching the hardware.
+// Behaviour contract ported from HomeKey-ESP32 `b5711da` + `1bf83a5`; the two
+// decisions themselves live in main/include/WifiLossRecovery.hpp, where the host
+// suite can check them.
+#define AP_ON_WIFI_LOSS_ENABLED true // Raise the setup access point when the station stays down
+// Continuous station downtime tolerated before the access point appears. It
+// doubles as the budget for HomeSpan's own reconnection retries - this tree sets
+// setConnectionTimes(8, 30, 8) in main/HomeKitLock.cpp, so about five attempts fit
+// in 120 s - which is what keeps a router that reboots quickly from putting a lock
+// into portal mode, where HomeKit is offline for as long as the portal is up.
+#define AP_ON_WIFI_LOSS_GRACE_S 120 // 0 disables the access-point fallback
+// How long a portal the watchdog raised may sit with no web activity before the
+// board reboots and retries its stored credentials. An idle timer, not a deadline:
+// it re-arms on every request and doubles while a client is associated, so 120
+// leaves four quiet minutes to type a changed passphrase. It never applies to a
+// portal someone asked for - see WifiLossRecovery.hpp's raisedByWatchdog.
+#define AP_PORTAL_TIMEOUT_S 120 // 0 holds the portal open until the board is reset
+
 // Ethernet Settings
 #define ETH_ENABLED false // Enable or disable Ethernet connectivity
 // See https://github.com/rednblkx/HomeKey-ESP32/blob/main/main/include/eth_structs.hpp for supported chips and presets

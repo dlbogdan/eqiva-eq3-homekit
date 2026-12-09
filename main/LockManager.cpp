@@ -138,6 +138,10 @@ void LockManager::stopMomentaryTimer() {
     }
 }
 
+bool LockManager::isActuating() const {
+    return momentaryStateTimer && esp_timer_is_active(momentaryStateTimer);
+}
+
 void LockManager::startMomentaryTimerIfNeeded(Source source) {
     // The momentary re-lock is a GPIO action feature: it exists to pulse an output back
     // to its resting level. With no action pin configured (`gpioActionPin` 255) the OR of
