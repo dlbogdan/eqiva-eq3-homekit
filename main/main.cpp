@@ -107,6 +107,17 @@ static std::atomic<bool> s_recoveryPortal{false};
 static std::atomic<uint32_t> s_portalUpSince{0};
 /// "Nothing to retry" is logged once per outage, not once per 50 ms tick.
 static bool s_missingCredsLogged{false};
+/// The portal watchdog's reboot request is armed and its teardown is in flight.
+/// `wifi_loss::decideExit()` is a pure function of the present moment, so once the
+/// portal has been up and idle long enough it answers `Reboot` again on every one of
+/// the ticks that follow - and the restart itself waits behind
+/// `AP_TEARDOWN_FLUSH_MS`. Measured on the classic bench board 2026-12-09: 37
+/// identical WARN lines and 37 open/set/commit cycles of the reboot marker's NVS key
+/// in the 2.018 s between the decision and `rst:0xc`. One-shot, the same shape as
+/// `s_missingCredsLogged`; cleared when a pass stops pointing at a reboot, or when the
+/// teardown could not be scheduled, so a heap blip at that moment is retried later
+/// instead of leaving the portal open for the rest of the boot.
+static std::atomic<bool> s_portalRebootAsked{false};
 
 static inline uint32_t now_ms(void)
 {
@@ -471,14 +482,14 @@ static void ap_off_task(void *);
  * (`pollHS = false`) and nothing resumes it, so HomeKit would stay down until a
  * reboot. Restarting also brings MQTT and the advertiser back in a known state.
  */
-void end_setup_ap(const char *reason)
+bool end_setup_ap(const char *reason)
 {
   wifi_mode_t mode = WIFI_MODE_NULL;
   if (esp_wifi_get_mode(&mode) != ESP_OK || (mode != WIFI_MODE_AP && mode != WIFI_MODE_APSTA)) {
-    return;   // no setup access point up, so nothing to end
+    return false;  // no setup access point up, so nothing to end
   }
   if (apTeardownRunning.exchange(true)) {
-    return;   // already tearing down; several events ask, and the first one wins
+    return true;   // already tearing down; several events ask, and the first one wins
   }
   ESP_LOGI("Main", "Ending the setup access point: %s", reason);
   // 4 KB: this task now only waits, prints one line and restarts the chip, so it asks
@@ -496,7 +507,9 @@ void end_setup_ap(const char *reason)
     ESP_LOGE("Main", "Could not schedule the setup access point teardown: internal heap %lu B free, largest block %lu B",
              static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
              static_cast<unsigned long>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+    return false;   // nothing is in flight, so the caller is allowed to ask again
   }
+  return true;
 }
 
 /**
@@ -548,7 +561,18 @@ static void ap_off_task(void *)
 {
   vTaskDelay(pdMS_TO_TICKS(AP_TEARDOWN_FLUSH_MS));
 
-  ESP_LOGI("Main", "Restarting; the board will be at %s", WiFi.localIP().toString().c_str());
+  // `WiFi.localIP()` is 0.0.0.0 in exactly the case this path exists for - the watchdog
+  // rebooting a board that has no station address - and that path printed
+  // "Restarting; the board will be at 0.0.0.0" on the bench 2026-12-09: a promise that
+  // never resolves, at the one moment the person reading it needs a usable address. Name
+  // the address the board actually has instead.
+  const IPAddress station = WiFi.localIP();
+  if (station[0] == 0 && station[1] == 0 && station[2] == 0 && station[3] == 0) {
+    ESP_LOGI("Main", "Restarting; if the uplink is still down the board will answer on http://%s",
+             WiFi.softAPIP().toString().c_str());
+  } else {
+    ESP_LOGI("Main", "Restarting; the board will be at %s", station.toString().c_str());
+  }
   memdiag::reportOwnStackMark("ap_off");
   apTeardownRunning.store(false);
   esp_restart();
@@ -664,6 +688,7 @@ static void request_setup_ap(const char *reason, const bool raisedByWatchdog)
   s_recoveryPortal.store(raisedByWatchdog);
   s_portalUpSince.store(now_ms());
   s_missingCredsLogged = false;
+  s_portalRebootAsked.store(false);
   if (raisedByWatchdog) {
     ESP_LOGW("Main", "Uplink down for %lu s - %s.",
              static_cast<unsigned long>(wifi_loss::downtimeMs(s_staDownSince.load(), now_ms()) / 1000u),
@@ -776,13 +801,30 @@ static void portal_watchdog_tick(void)
   }
 
   if (decision.exit == wifi_loss::Exit::Reboot) {
+    // Once is enough. The restart waits behind `AP_TEARDOWN_FLUSH_MS`, and every tick
+    // inside that window answers `Reboot` again: 37 of them measured on 2026-12-09,
+    // each one a WARN line, an NVS open/set/commit of the marker, an NVS read of the
+    // credentials and a controller snapshot. The guard cannot live in `end_setup_ap()`
+    // instead: its own guard answers before its log, so it covers that function's work
+    // and not this tick's.
+    if (s_portalRebootAsked.exchange(true)) {
+      return;
+    }
     ESP_LOGW("Main", "Portal up for %lu s with no web activity (idle %lu s) - rebooting to retry stored credentials.",
              static_cast<unsigned long>((now - s_portalUpSince.load()) / 1000u),
              static_cast<unsigned long>(webServerManager.requestIdleMs() / 1000u));
     portal_watchdog_flag_set();
-    end_setup_ap("the portal sat idle and the stored credentials are worth retrying");
+    if (!end_setup_ap("the portal sat idle and the stored credentials are worth retrying")) {
+      // Nothing was scheduled - no access point to end, or the 4 KB teardown task did
+      // not fit. Holding the latch would leave the portal open for the rest of the
+      // boot, so let a later tick try again.
+      s_portalRebootAsked.store(false);
+    }
     return;
   }
+  // This pass says the reboot is not due, so nothing is armed: a portal that someone
+  // started using again, or a reboot that failed to schedule, must be decidable again.
+  s_portalRebootAsked.store(false);
   if (decision.reason != nullptr && decision.reason[0] != '\0') {
     // Debug level, and only on a change of reason: "the portal has web activity in
     // it" is true on nearly every tick of a portal someone is actually using, and a

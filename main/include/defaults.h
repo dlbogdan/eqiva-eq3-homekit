@@ -96,9 +96,13 @@
 #define AP_ON_WIFI_LOSS_GRACE_S 120 // 0 disables the access-point fallback
 // How long a portal the watchdog raised may sit with no web activity before the
 // board reboots and retries its stored credentials. An idle timer, not a deadline:
-// it re-arms on every request and doubles while a client is associated, so 120
-// leaves four quiet minutes to type a changed passphrase. It never applies to a
-// portal someone asked for - see WifiLossRecovery.hpp's raisedByWatchdog.
+// it re-arms on every request, and the idle requirement doubles to 240 s while a
+// client is associated. Corrected against the bench run of 2026-12-09: the idle
+// stamp is not reset when the portal comes up, so on a board nobody has browsed it
+// is already satisfied and the portal's life is `AP_PORTAL_TIMEOUT_S` (120 s) from
+// the moment it appears; the 240 s figure is only what a *joined* client buys, and
+// the portal can never reboot before it has been up 120 s either way. It never
+// applies to a portal someone asked for - see WifiLossRecovery.hpp's raisedByWatchdog.
 #define AP_PORTAL_TIMEOUT_S 120 // 0 holds the portal open until the board is reset
 
 // Ethernet Settings
