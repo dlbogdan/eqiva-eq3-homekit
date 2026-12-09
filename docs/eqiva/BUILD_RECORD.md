@@ -1936,3 +1936,98 @@ Note for whoever configures next: `sdkconfig.pico32` carried a literal
 `CONFIG_FREERTOS_IDLE_TASK_STACKSIZE=1536` from an earlier session, and
 generated `sdkconfig` files override the layer files — the new default did not
 apply until that line was deleted and `reconfigure` re-run.
+
+## The TinyS3 layer was not reaching the TinyS3 build — 2026-12-09
+
+That note above is the visible tip of something bigger, found while preparing the
+first over-the-air update of the door board. `scripts/check-sdkconfig-layers.sh`
+(now in the repo) compares every generated `sdkconfig.<target>` against the layer
+files its own build directory claims to read. ESP-IDF loads the layer files first
+and the generated file on top, so **a value already written there wins**: a layer
+change reaches only a symbol that is new to that file. Against the board in daily
+use, 15 of the layer's symbols were not in effect, and nine of them were the
+memory work this tree documents as done:
+
+| now in effect on the door board | what the docs say it buys |
+|---|---|
+| `CONFIG_ESP_WIFI_IRAM_OPT=n`, `…RX_IRAM_OPT=n` (+ the legacy `ESP32_WIFI_*` aliases) | the non-IRAM Wi-Fi library variant; measured at −30 KB of static D/IRAM, main heap `0x37048 → 0x3E590` |
+| `CONFIG_ESP_PANIC_HANDLER_IRAM=n` + `CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y` | the pair costed at 17,052 B of internal heap; and a panic now leaves an ELF on the `coredump` partition instead of a register dump that needs a cable at the door |
+| `CONFIG_FREERTOS_USE_TRACE_FACILITY=y` | the per-task stack report — the board's status line had been printing `worst=-` the whole time because this was off |
+| `CONFIG_FREERTOS_PLACE_FUNCTIONS_INTO_FLASH=y`, `CONFIG_LIBC_LOCKS_PLACE_IN_IRAM=n`, `CONFIG_FREERTOS_IDLE_TASK_STACKSIZE=2048` | the IRAM/stack posture the classic target has had for weeks |
+| `CONFIG_EQIVA_SERVE_WS_ROUTE=y` | see below |
+
+Choices behave the same way and needed more than unsetting: the layer asked for
+`CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y` while the generated file had
+`CONFIG_ESP_COREDUMP_ENABLE_TO_NONE=y`, and deleting only the `…FLASH is not set`
+line changed nothing. The whole choice trio — both the current and the legacy
+`ESP32_ENABLE_COREDUMP_TO_*` names — had to go before kconfig picked the member the
+layer asked for.
+
+A second finding, same shape: **which layer files apply is a CMake cache entry**
+(`SDKCONFIG_DEFAULTS`), and `eq3_build` does not set it — it passes only
+`-D SDKCONFIG=`. `build-tinys3/CMakeCache.txt` reads
+`sdkconfig.defaults;sdkconfig.defaults.tinys3`, a set a hand-run `idf.py` left
+behind days ago. Some build directories carry a third or fourth layer from `/tmp`.
+The script prints the list per directory for exactly that reason.
+
+`CONFIG_EQIVA_SERVE_WS_ROUTE` is now taken in `sdkconfig.defaults.tinys3` on
+purpose, and what the board answered with it, one client attached and detached on
+purpose (`/eqiva/status` sampled every 3-4 s, `/tmp/eqiva/door_ws_stream.log`):
+
+| | no client | one client | detached again |
+|---|---|---|---|
+| `internalFree` | 86,491 B | **82,799 B** | 84,051 B |
+| `internalLowWater` | 40,896 B | **39,828 B** | 39,828 B |
+
+About **3.7 KB of live internal heap and 1.1 KB at the low-water mark** for one
+attached client — not the 9.3 KB check 40 recorded. Check 40's figure is not
+wrong, it is a different state: it was measured from a board whose internal heap
+had already fallen to 16,072 B mid-session, and the cost that shows up is the
+buffering behind a log burst, not the socket. With the board idle the difference
+is small and it comes back. What the client does move is the `httpd` task's
+stack: 4,444 B free idle → **1,308 B free** with the socket open, which is now the
+tightest per-task margin on this board after `IDLE0` (1,172) and `loopTask`
+(1,184), and 284 B above the 1,024 B floor this tree warns under.
+
+For the same reason the whole boot is worth recording — the door board, before and
+after this update (`/eqiva/status`, first poll after each):
+
+| | before: `eqiva-bolt-decide-2026-12-05-8-`, slot `app1` | after: `eqiva-bolt-decide-2026-12-05-17`, slot `app0` |
+|---|---|---|
+| `resetReason` | **`panic`**, `resetUnexpected: true` | `software` |
+| `internalTotal` | not reported by that build | 355,939 B |
+| `internalFree` | 57,159 B | **89,579 B** at first poll |
+| `internalLowWater` | 1,124 B | 42,432 B (fresh boot) |
+| `psramFree` | not reported | **8,376,908 B** |
+| `worst` task stack | `-` (trace facility off) | `IDLE0: 1,172 B` |
+| BLE | `host=up`, `-70 dBm` | `host=up`, `-66 dBm`, `registered/confirmed` still true |
+
+~32 KB more internal heap free on the same board, from the config change rather
+than the source change — which is the −30 KB Wi-Fi IRAM figure showing up on
+hardware that had never had it.
+
+**`psramFree` 8,376,908 B settles a claim that was in the layer file as an
+assumption.** `sdkconfig.defaults.tinys3` says the PSRAM "is on this board" while
+the same file and `with_ota_8mb.csv` name the package `ESP32-S3FN8`, which is an
+8 MB-flash no-PSRAM part; and BENCH.md's two PSRAM figures are the ProS3's 8 MB and
+the classic board's 0, never a TinyS3's. So it was unknown, and the three
+PSRAM-dependent lines (`SPIRAM_TRY_ALLOCATE_WIFI_LWIP`,
+`MBEDTLS_EXTERNAL_MEM_ALLOC`, `BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL`) are now
+commented out in that file with that history on them — not because PSRAM is
+missing (it is there, 8 MB, working) but because they have never been in effect on
+the board in daily use and they are a second change worth its own before/after.
+The trap that made this worth writing: `BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL` is
+*SPIRAM only*, so on a board without a PSRAM heap the NimBLE host pools (10,752 B)
+fail to allocate, the host task does not start, and the board keeps answering over
+Wi-Fi while going deaf to the lock — `bleHostUp` is the only thing that says so.
+
+**The web push did not go the way the script prefers.** The board's build-digest
+file was unreadable (`board not readable build 49aff88768…`), the per-file path
+then failed on its first file — `/assets/components-CWTa4UEH.css.gz: 500 Write
+error` — and `ota-eq3.sh` fell back to the whole-image littlefs push (917,504 B),
+which the board accepted. Afterwards: `serving this build's bundle (5 assets)` and
+`digest 49aff88768754185… matches this build`. Not established: why the single-file
+write failed. The candidate worth trying first is space, since
+`spiffs.bin 917504 of 917504 bytes (0 % free)` — the littlefs partition on this
+target is exactly as large as its image, so writing a changed asset before the one
+it replaces is gone has nowhere to go.

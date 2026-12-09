@@ -26,25 +26,34 @@ CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
 # buffers internal: esp_psram_extram_reserve_dma_pool() carves it out of the
 # internal heap and re-registers it as MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL
 # (components/esp_psram/system_layer/esp_psram.c).
-# NOT TAKEN, 2026-12-09, and the claim above was wrong. This board is named
-# `ESP32-S3FN8` in the header of this file and in with_ota_8mb.csv, and that
-# suffix means 8 MB flash with no PSRAM in the package; the PSRAM variants are
-# -R2/-R8/-R16. No PSRAM figure has ever been read off a TinyS3 (the two in
-# BENCH.md "Memory" are the ProS3's 8 MB, working, and the classic board's 0), so
-# the claim that PSRAM "is on this board" was never measured - and these three
-# lines were never in effect on the board that is in service at the door, because
-# the generated config carried them off and a generated file's explicit values
-# beat this layer. Taking them would put the NimBLE host pools (MSYS: 12x256 +
-# 24x320 = 10,752 B) in "SPIRAM only" mode: with no PSRAM heap those allocations
-# fail, the host task does not start, and a board that still answers over Wi-Fi
-# stops talking to the lock. Read `psramFree` from this target before re-adding
-# any of them; until then they stay commented, which also puts this target on the
-# same allocation policy as the classic ESP32 bench board.
+# NOT TAKEN YET, 2026-12-09. The reason this file gave for taking them was wrong
+# about the part that mattered: it asserted the PSRAM "is on this board" without
+# ever having read it, and the board names its package `ESP32-S3FN8` here and in
+# with_ota_8mb.csv, which is 8 MB flash with no PSRAM in the package (the PSRAM
+# variants are -R2/-R8/-R16). It is now measured: the first boot of the synced
+# build reported `psramFree` 8,376,908 B and `psramLargestBlock` 8,257,536 B - the
+# first PSRAM figure this target has ever produced, over `/eqiva/status` on the
+# board in service at the door. So PSRAM is there and working, and either that
+# package name is wrong or this board is not that part. The number is the
+# evidence; the name is not.
+#
+# They stay commented for one reason instead: they have never been in effect on
+# the board that is in daily use, and the build now running there was just
+# measured as a whole (internal 86,491 B free, low water 39,828 B with one log
+# client attached, `ws_send_task` 2,852 B of its stack free, the BLE worker 9,204).
+# Taking all three is a further ~11 KB or more of internal relief, and the ProS3
+# layer already runs them, so it is a change worth making - but as its own push,
+# with its own before and after, not folded into the one that just landed.
+#
+# The constraint that made this worth writing down: NimBLE's EXTERNAL mode is
+# "SPIRAM only", not "SPIRAM first". On a board with no PSRAM heap the host pools
+# (MSYS: 12x256 + 24x320 = 10,752 B) fail to allocate and the host task does not
+# start - a board that still answers over Wi-Fi stops talking to the lock, and
+# only `bleHostUp` says so. Read `psramFree` on the target before taking them.
 # CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 # Same argument for the two crypto stacks. mbedTLS session memory (the in/out
 # record buffers are 16 KB + 4 KB with MBEDTLS_DYNAMIC_BUFFER already on) and the
-# NimBLE host pools leave internal RAM. NimBLE's EXTERNAL mode is "SPIRAM only",
-# not "SPIRAM first": it needs the PSRAM to be there, and this package has none.
+# NimBLE host pools leave internal RAM.
 # CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 # CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
 # Data cache: left at IDF's default 32 KB. Halving it to 16 KB was measured on a
