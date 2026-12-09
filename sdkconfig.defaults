@@ -171,3 +171,11 @@ CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
 # rather than failing".
 CONFIG_ESP_IPC_TASK_STACK_SIZE=3072
 CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=5120
+# The two IDLE tasks trip this tree's own stack floor: IDF's 1,536 B idle stack leaves
+# 912 B unused, and the floor `WebServerManager` warns under is 1,024 B, so a board with
+# a web page open prints `task IDLE0 has 912 B of stack left, under the 1024 B floor`
+# every 5 s (that report rides the status timer, which runs only while a `/ws` client is
+# attached - 35 such lines in one 165 s window on 2026-12-09). Raised to 2,048 B rather
+# than filtered out of the report: the warning is correct about the margin, and 2 x 512 B
+# of internal heap is cheaper than a diagnostic that has to be special-cased.
+CONFIG_FREERTOS_IDLE_TASK_STACKSIZE=2048
