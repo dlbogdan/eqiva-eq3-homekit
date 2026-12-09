@@ -1800,3 +1800,139 @@ classic configuration built a 2,020,576 B app with unmodified upstream HomeSpan,
 120,032 B over the slot. Neither build comparison required disabling a firmware
 feature. On a fresh clone, ESP-IDF v5.5.5 generated the same classic ESP32
 configuration values from the tracked defaults as in the flashed bench build.
+
+## The log stream came back, as a build option — 2026-12-09
+
+`/ws` was hard-off (`kServeWsRoute = false`). It is now
+`CONFIG_EQIVA_SERVE_WS_ROUTE` in `main/Kconfig.projbuild`, **default n**, taken by
+`sdkconfig.defaults.esp32` and left off for the `esp32s3` layers: the door
+board is the one that runs BLE central, and that is where the heap cost was
+measured (check 40, 16,072 B → 6,784 B internal for one attached log client).
+On the classic bench board the same client cost **3.1 KB at the internal
+low-water mark** (80,856 B → 77,708 B), `ws_frames_dropped` stayed 0, and
+`ws_send_task` fell to 1,096 B of its 4,096 B stack free. Numbers, the frames
+observed and the stack marks are in `BENCH.md`, "`/ws` is a build option now".
+
+The option costs no flash: the registration code is compiled either way, and
+enabling it deletes the two skip branches, so the classic app went
+1,860,432 B → 1,860,368 B (−64 B) in the 1,900,544 B slot, 40,176 B free.
+
+**A layer that did not apply, caught before writing.** Adding a Kconfig symbol
+and its `sdkconfig.defaults.esp32` line then building through `eq3_build`
+produced a green build with the symbol absent: `idf.py build` re-runs the
+kconfig step only if something forces a re-configure, and no cache variable had
+changed — `sdkconfig.pico32` and `build-pico32/config/sdkconfig.h` were still
+the Dec 6 files. This is the same failure shape the scripts exist for (the stale
+`spiffs.bin`), so `eq3_build` now compares every `Kconfig*` and
+`sdkconfig.defaults*` against `build-*/config/sdkconfig.h` and runs
+`reconfigure` first when any is newer. Verified after that:
+`sdkconfig.pico32:443 CONFIG_EQIVA_SERVE_WS_ROUTE=y`.
+
+**Flashed to the classic bench board** (`ESP32-D0WDQ6` `c8:c9:a3:d1:c3:04`,
+`/dev/cu.wchusbserial203440`, `build-pico32` + `sdkconfig.pico32`,
+`flash-eq3.sh`, so app and littlefs only — the board already carried
+`with_ota_4mb.csv`): app 1,860,368 B `@0x20000` and `spiffs.bin` 262,144 B
+`@0x3c0000`, both hash-verified on read-back; ELF `67e6c37e5`, compiled
+16:01:15. Boot: `HTTP server started, free heap: 77,052`, routes registered,
+no `Failed to register URI`. The board then associated with `Skynet-bench`
+(owner entered the credentials through the portal after the earlier NVS erase)
+and answered at `10.9.30.65`: `GET /eqiva/status` fine, and over `/ws`
+`sysinfo`/`metrics`/`logs` frames plus `ota_info` running `app0`, next `app1`.
+
+## The first over-the-air update on the classic board, and what it broke for the cable
+
+`./scripts/ota-eq3.sh --target pico32 --host 10.9.30.65` pushed the same
+1,860,528 B app (the portal-watchdog fix included) over the network for the
+first time on this board family. The board answered
+`{"success":true,"message":"Update Complete"}`, rebooted, came back at
+**the same address `10.9.30.65`**, and `ota_info` moved from running `app0` to
+**running `app1`**: the inactive slot was written, `esp_ota_end()` accepted it,
+the boot target moved. The per-file web push correctly found the partition
+current — digest `d8f90c018caaa97f…` over 6 files (166,847 B), nothing sent —
+and confirmed the board is serving this build's bundle.
+
+Two facts about that run are worth keeping, because both make the network path
+harder to trust than it looks:
+
+- **The version did not move.** The air-visible string comes from
+  `git describe` truncated to 31 characters:
+  `eqiva-bolt-decide-2026-12-05-12-g0c9cd29` → `eqiva-bolt-decide-2026-12-05-12`.
+  An uncommitted tree reports exactly the string the tagged build reported, so
+  the script's own "version has not moved" refusal had to be waived with
+  `--allow-same-version` and the version is not evidence in this run. The slot
+  flip is.
+- **The build stamp is the configure step's, not the binary's.** That image's
+  mtime was 16:42 while its app descriptor still said `built=16:01:15`, because
+  `__DATE__`/`__TIME__` come from the generated version header, which an
+  incremental build does not touch. So `--allow-same-version` plus a stale
+  `built=` leaves no artifact fingerprint in the served metadata at all. The
+  fingerprint that does exist is the ELF hash: `esp_app_get_description()->elf_sha256`,
+  `f5152276fdcab6c9…` for this build. The board's next boot banner printed
+  `app_init: ELF file SHA256: f5152276f...`, which is what closes the loop on
+  what is actually running. A cold verify (`eq3_app_desc`) prints it next to the
+  version and the stamp.
+
+**The cable trap this opened.** `build-pico32/flash_args` lists
+`0x19000 ota_data_initial.bin`, and `flash-eq3.sh` deliberately writes only
+`HomeKey-ESP32.bin` and `spiffs.bin` — which is right for an untouched device
+that boots app0, but not after an OTA has moved the boot target to app1. A
+cable run then writes the new image into app0, leaves otadata selecting app1,
+hash-verifies every write, and reports success while the board goes on running
+the image that run replaced. `flash-eq3.sh` now writes
+`ota_data_initial.bin` too whenever it writes the app, so a cable flash always
+pins the slot it just wrote.
+
+## The portal watchdog asked 37 times, and one log line lied — 2026-12-09
+
+The first measured outage run (transcript and table in `BENCH.md`, "The outage
+ran by itself, end to end") exposed two things, both fixed here:
+
+- **37 identical reboot decisions.** `portal_watchdog_tick` runs at 20 Hz and
+  `wifi_loss::decideExit()` is stateless, so all 37 ticks inside the
+  `AP_TEARDOWN_FLUSH_MS` (2,000 ms) window answered `Reboot`: 37 WARN lines, 37
+  open/set/commit cycles of the reboot marker's NVS key, 37 credential reads and
+  controller snapshots. `end_setup_ap()`'s `apTeardownRunning` guard cannot cover
+  it because that guard answers before its own log, so it covers only that
+  function's work. Now a one-shot `s_portalRebootAsked`, cleared when a pass
+  stops pointing at a reboot and when the teardown fails to schedule — which is
+  why `end_setup_ap()` now returns whether a teardown is in flight, and
+  `main/include/SetupAp.hpp` says so. The decision functions are untouched, so
+  `testWifiLossRecovery`'s 383 checks still cover them; the latch is `main.cpp`
+  and is proven by the second run printing **one** line.
+- **`Restarting; the board will be at 0.0.0.0`.** That line prints
+  `WiFi.localIP()`, which is `0.0.0.0` in exactly the case the watchdog exists
+  for — a board with no station address — so it promised an address that never
+  resolves at the one moment a person needs one. It now names `WiFi.softAPIP()`
+  when there is no station address.
+
+Also measured in the same transcript and worth recording: `/ws` survived the
+outage — the client socket died with the route
+(`httpd_ws_send_frame_async: Failed to send WS header`) and the server logged
+`Removed WebSocket client fd=53, remaining: 0`, with the status timer stopping
+along with it.
+
+**Log level, not a lossy reader.** An earlier note blamed the missing INFO lines
+on the capture. It was the board: `GlobalLogLevel` was absent from NVS at one
+boot (default `INFO`) and present at the next, and the transcript shows
+`Log level '3' successfully commited to NVS.` at uptime 234,831 — a UI save. With
+the level back at 3, the INFO lines (`Ending the setup access point:`,
+`Restarting; …`, `task ap_off ends with …`, the `[wifi]` state chatter) all
+appear. The passive reader `listen_classic.py` (raw `os.open`, never touching
+DTR/RTS) loses nothing; pyserial and `idf.py monitor` do reset this board.
+
+**The IDLE tasks trip this tree's own stack floor.** With a `/ws` client
+attached, the classic board printed `task IDLE0/IDLE1 has 912 B of stack left,
+under the 1024 B floor` 35 times in one 165 s window — the report rides the
+5 s status timer, which runs only while a client is attached. IDF's default idle
+stack is 1,536 B and this tree warns under 1,024 B, so the warning is correct
+about a real margin, and it is noise only because nothing deep ever runs there.
+`CONFIG_FREERTOS_IDLE_TASK_STACKSIZE=2048` is now in `sdkconfig.defaults`
+(2 × 512 B of internal heap) rather than filtering IDLE out of the report.
+Cost on the classic target: 1,860,528 B → 1,860,720 B (+192 B), 39,824 B free in
+the 1,900,544 B slot. **Not yet flashed or re-measured** — the margin claim
+(idle stack high-water with 2,048 B) needs a bench read.
+
+Note for whoever configures next: `sdkconfig.pico32` carried a literal
+`CONFIG_FREERTOS_IDLE_TASK_STACKSIZE=1536` from an earlier session, and
+generated `sdkconfig` files override the layer files — the new default did not
+apply until that line was deleted and `reconfigure` re-run.
