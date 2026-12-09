@@ -4,7 +4,12 @@
 
 Give each EQIVA eQ-3 lock reliable remote lock and unlock in Apple Home over the existing Apple Home hub. The two user actions are standard bolt lock and unlock. The ESP32 owns the BLE session and reports the state it reads from the lock. The EQIVA iOS app remains independently paired and can connect directly between ESP32 sessions. The default installation is one USB-powered ESP32 inside per lock. An optional PN532 can sit in the door frame on a short shielded SPI cable. Optional MQTT publishes Home Assistant telemetry.
 
-The first release is usable with the NFC reader unplugged and MQTT disabled. Start from the owner's known-good `HomeKey-ESP32` revision. If there is no existing fork, use upstream `v0.9` and its pinned dependencies as the starting point. Record the base commit and toolchain used for the build. Reuse its native HomeKit, optional NFC, web portal, configuration storage, and MQTT infrastructure. [HomeKey-ESP32 releases](https://github.com/rednblkx/HomeKey-ESP32/releases)
+The first release is usable with the NFC reader unplugged and MQTT disabled.
+EQ3 started from `rednblkx/HomeKey-ESP32` `v0.9` and reused its HomeKit,
+optional NFC, web portal, configuration storage, and MQTT infrastructure.
+See the [build record](docs/eqiva/BUILD_RECORD.md#project-origin-and-initial-build)
+for the base commit and the [README](README.md#git-submodule-pins) for current
+dependency pins.
 
 ## ESP32 choice and radio policy
 

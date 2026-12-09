@@ -2,25 +2,26 @@
 
 Dated build and bring-up notes. For current work and acceptance criteria see [PLAN.md](PLAN.md).
 
-## Current base
+## Project origin and initial build
 
 | Item | Value |
 | --- | --- |
 | Upstream | `https://github.com/rednblkx/HomeKey-ESP32` |
 | Base tag | `v0.9` |
 | Base commit | `1bc425ff69b6627f5669b2a0a2d7fdeafe7454fc` (2026-09-22) |
-| Work branch | `eqiva` |
-| Fork remote | `origin` -> `https://github.com/dlbogdan/HomeKey-ESP32` (not pushed yet) |
-| Fork commits carried | none: the base is clean upstream `v0.9` by decision |
+| Original local branch | `eqiva` |
+| Current checkout | `main` on [`dlbogdan/eqiva-eq3-homekit`](https://github.com/dlbogdan/eqiva-eq3-homekit) |
 
-The owner's fork (`dlbogdan/HomeKey-ESP32`, `main` at `0f766e2`) was inspected and
-deliberately not used as the base: it branches from upstream `33f704f`
-(2026-05-11) and is 209 commits behind `v0.9`. Its additions are GPIO gate
-control plus an NFC "None" reader option and a pause/unknown safety patch; none
-of the three is on the EQIVA path, and the delta would have been the least
-tested part of the base.
+The archived `dlbogdan/HomeKey-ESP32` (`main` at `0f766e2`) was reviewed but
+was not used as the base. Its Gate Control commits are unrelated to the EQ3
+firmware. EQ3 has its own NFC **None** support. The separate
+[`dlbogdan/HomeKey-ESP`](https://github.com/dlbogdan/HomeKey-ESP) supplied the
+Wi-Fi recovery guide and is not required to build EQ3.
 
-Submodules pinned by `v0.9` and used for the builds below:
+Submodule pins at upstream `v0.9`, for reading the initial build records below.
+Current pins are in the [README](../../README.md#git-submodule-pins); in
+particular, EQ3 now uses `dlbogdan/HomeSpan` at `684adc5` instead of upstream
+`0a82a568`.
 
 ```
 28e5a13d  components/DigitalDoorKey

@@ -3,26 +3,25 @@ title: "Setup"
 weight: 2
 ---
 
-# Bringing Your HomeKey-ESP32 to Life
+# EQIVA EQ3 setup
 
-Welcome to the exciting part! This guide will walk you through the process of getting your HomeKey-ESP32 device up and running. We'll cover everything from downloading the firmware to flashing it onto your ESP32 and getting it connected to your network.
+Set up the EQ3 firmware on your ESP32. The NFC reader is optional.
 
 ## 1. Download the Firmware
 
-First things first, let's get the brains of your HomeKey-ESP32 onto your computer. We provide pre-compiled firmware binaries, so you don't need to worry about compiling anything yourself!
+Use [EQ3 release assets](https://github.com/dlbogdan/eqiva-eq3-homekit/releases)
+for your target, if available. Otherwise, [build from source and flash with
+`idf.py`](https://github.com/dlbogdan/eqiva-eq3-homekit#building-from-source).
+Upstream HomeKey-ESP32 and HomeKey-ESP binaries are different firmware.
 
-1. **Visit the GitHub Releases Page:** Head over to the official HomeKey-ESP32 GitHub releases page: {{< badge content="Releases" link="https://github.com/rednblkx/HomeKey-ESP32/releases/latest" icon="github" >}}
-2. **Download the Latest Release:** Look for the "Latest release" tag. Under the "Assets" section, you'll find several firmware files:
-
-    * **`*.firmware.factory.bin`**: This is the file used to flash a new device for the first time. It contains the bootloader, application, and LittleFS filesystem all merged into one, ready to be flashed at address `0x0`.
-    * **`*.firmware.ota.bin`**: This file contains only the application firmware and is primarily used for Over-The-Air (OTA) updates.
-    * **`littlefs.bin`**: This file contains the web interface files and is also used for OTA updates of the filesystem.
-
-    More details on OTA updates can be found in the [Updates Guide](../updates).
+* **`*.firmware.factory.bin`** is a merged image for first flash at `0x0`.
+* **`*.firmware.ota.bin`** and **`littlefs.bin`** are the application and web
+  filesystem images for [OTA updates](../updates).
 
 ## 2. Connect Your Hardware
 
-Before flashing, you need to connect your NFC module (PN532, PN7161 or ST25R3916) to your ESP32 development board.
+For HomeKey taps, connect a PN532, PN7161, or ST25R3916 to your ESP32. For
+Apple Home without NFC, skip the wiring and leave the reader set to **None**.
 
 * **Using Jumper Wires:** If you're connecting the modules manually, refer to the [NFC Module Wiring](#21-nfc-module-wiring) section below. Ensure you connect the correct interface pins (SPI for PN532, SPI + IRQ/VEN for PN7161 or I2C for ST25R3916) and power (VCC/3V3, GND).
 * **Using an Integrated PCB Board:** If you have an [Integrated PCB Board](../prerequisites#22-option-b---integrated-pcb-boards), connections are pre-wired. Simply select the corresponding hardware preset in the WebUI or Captive Portal.
@@ -125,7 +124,7 @@ You can flash the firmware using command-line `esptool.py` or browser-based `esp
 
 ## 4. Wi-Fi Configuration & Initial Setup
 
-After flashing, your HomeKey-ESP32 is ready for initial configuration.
+After flashing, your EQ3 bridge is ready for initial configuration.
 
 1. **Connect to Wi-Fi Access Point:** On first boot (or when no Wi-Fi credentials are saved), the device hosts an access point:
     * **SSID:** `HK_{XXXXXX}`

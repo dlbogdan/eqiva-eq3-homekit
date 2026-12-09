@@ -3,9 +3,14 @@ title: "Updates"
 weight: 5
 ---
 
-# Keeping Your HomeKey-ESP32 Fresh!
+# Updating EQIVA EQ3 firmware
 
-This document outlines different methods for updating the firmware on your HomeKey-ESP32 device. Keeping your device up-to-date ensures you have the latest features, bug fixes, and security enhancements.
+Use the application and web filesystem from the same **EQ3** build for your
+board and partition layout. Get them from
+[EQ3 Releases](https://github.com/dlbogdan/eqiva-eq3-homekit/releases), if
+available, or [build them locally](https://github.com/dlbogdan/eqiva-eq3-homekit#building-from-source).
+Moving a classic ESP32 from `with_ota.csv` to `with_ota_4mb.csv` requires a
+full USB flash because the partitions move.
 
 > [!NOTE]
 > If you are satisfied with your current setup, you probably don't need to update your firmware.
@@ -14,8 +19,8 @@ This document outlines different methods for updating the firmware on your HomeK
 
 **Required Files for Updates:**
 
-*   `*.firmware.ota.bin`: The main application firmware file.
-*   `littlefs.bin`: Contains the web interface files (LittleFS filesystem).
+*   `*.firmware.ota.bin` (local build: `HomeKey-ESP32.bin`): application.
+*   `littlefs.bin` (local build: `spiffs.bin`): web interface.
 
 
 > [!WARNING]
@@ -52,11 +57,10 @@ If everything went smoothly, you should see the "Current Version" and "Running P
 
 ### 1.2.1. Requirements
 
-*   Your HomeKey-ESP32 device connected to your Wi-Fi network.
+*   Your EQ3 bridge connected to your Wi-Fi network.
 *   `espota` tool (available as a Windows executable or a Python script for Linux/macOS, both available [here](https://github.com/espressif/arduino-esp32/tree/master/tools)).
-*   The `*.firmware.ota.bin` file for your ESP32 chip (e.g., `esp32.firmware.ota.bin`, `esp32c3.firmware.ota.bin`, or `esp32s3.firmware.ota.bin`) from the [GitHub Releases page](https://github.com/rednblkx/HomeKey-ESP32/releases).
-*   The `littlefs.bin` file from the [GitHub Releases page](https://github.com/rednblkx/HomeKey-ESP32/releases).
-*   The IP address of your HomeKey-ESP32 device.
+*   The application and web filesystem images for your target, as described above.
+*   The IP address of your EQ3 bridge.
 *   (Optional) The OTA password, if you've set one in the [Configuration Guide](../configuration#524-homespan-settings).
     *   The default OTA password is `homespan-ota`
 
@@ -91,7 +95,7 @@ If OTA updates aren't working, or if you prefer a wired connection, you can alwa
 
 ### 2.1 Requirements
 
-*   Your HomeKey-ESP32 device.
+*   Your EQ3 bridge.
 *   A USB cable to connect your ESP32 to your computer.
 *   `esptool.py` installed on your computer (see [Prerequisites Guide](../prerequisites/#1-essential-software)).
 *   The `esp32XX.firmware.ota.bin` and `littlefs.bin` files.
@@ -117,9 +121,5 @@ If OTA updates aren't working, or if you prefer a wired connection, you can alwa
 
 ## 3. Important Notes on Updates
 
-*   **Check Release Notes:** Always check the release notes on the [GitHub Releases page](https://github.com/rednblkx/HomeKey-ESP32/releases) before updating. These notes will inform you about new features, bug fixes, and any potential breaking changes or special migration steps required between versions.
+*   **Check migration notes** for the [EQ3 release](https://github.com/dlbogdan/eqiva-eq3-homekit/releases) or source revision you are installing.
 *   **Power Stability:** Ensure a stable power supply during the update process. Interrupting power during a flash can corrupt the firmware and require a full re-flash via USB.
-
----
-
-Keeping your HomeKey-ESP32 updated is key to a smooth and secure smart home experience. Happy updating!

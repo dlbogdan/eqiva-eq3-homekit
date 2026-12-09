@@ -1,6 +1,6 @@
-# Contributing to HomeKey-ESP32
+# Contributing to EQIVA EQ3 HomeKit
 
-Thank you for your interest in contributing to HomeKey-ESP32! We welcome contributions from the community and are pleased to have you join us.
+Development for the EQ3 firmware takes place in `dlbogdan/eqiva-eq3-homekit`.
 
 > [!NOTE]
 >
@@ -23,22 +23,21 @@ Thank you for your interest in contributing to HomeKey-ESP32! We welcome contrib
 
 ### Getting Started
 
-1. **Fork the repository** on GitHub
-2. **Clone your fork** locally:
+Clone the project locally. Git must have access to the private
+`dlbogdan/HomeSpan` submodule as well as this repository.
    ```bash
-   git clone --recursive https://github.com/your-username/HomeKey-ESP32.git
-   cd HomeKey-ESP32
+   git clone --recurse-submodules https://github.com/dlbogdan/eqiva-eq3-homekit.git
+   cd eqiva-eq3-homekit
    ```
 
 ### Development Setup
 
-1. **Install ESP-IDF** (see the [ESP-IDF Installation Guide](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/get-started/index.html#what-you-need) for details):
+1. **Install ESP-IDF 5.5.5** (see the [ESP-IDF Installation Guide](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/get-started/index.html#what-you-need) for details):
 
 2. **Install web development dependencies**:
    ```bash
    cd data
-   ## You need Bun instead, feel free to use npm or yarn instead if you prefer
-   bun install
+   bun install --frozen-lockfile
    ```
 
 3. **Update submodules**:
@@ -57,7 +56,7 @@ Thank you for your interest in contributing to HomeKey-ESP32! We welcome contrib
 
 3. **Test your changes**:
    - For ESP32 firmware: `idf.py build && idf.py flash monitor`
-   - For web interface: `cd data && npm run dev`
+   - For web interface: `cd data && bun run dev`
 
 4. **Commit your changes**:
    ```bash
@@ -213,7 +212,7 @@ Test on different ESP32 variants:
 - **Discord**: [Join our server](https://discord.com/invite/VWpZ5YyUcm)
 - **GitHub Discussions**: For general questions and ideas
 - **GitHub Issues**: For bug reports and feature requests
-- **Documentation**: [Read the docs](https://rednblkx.github.io/HomeKey-ESP32/)
+- **Documentation**: [Read the docs](docs/content/_index.md)
 
 ## Recognition
 
@@ -233,4 +232,4 @@ You retain copyright to your contributions. We ask that you license them under t
 
 ---
 
-Thank you for contributing to HomeKey-ESP32! Your efforts help make smart home technology more accessible to everyone.
+Thank you for contributing to EQIVA EQ3 HomeKit.
