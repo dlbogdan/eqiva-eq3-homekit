@@ -8,6 +8,8 @@
 #      together, and
 #   2. the filesystem image is internally consistent and built from the current
 #      sources.
+#   3. a cable app flash pins the boot slot it just wrote, so an earlier over-the-air
+#      update cannot leave the board booting the image this run replaced.
 #
 # Why it exists in the first place: the short form of the command loses the web
 # assets.
@@ -228,6 +230,18 @@ while read -r line; do
       if [ "$MODE" != app ]; then PARTS+=("$addr" "$file"); fi
       ;;
     HomeKey-ESP32.bin)
+      if [ "$MODE" != web ]; then PARTS+=("$addr" "$file"); fi
+      ;;
+    ota_data_initial.bin)
+      # A cable app flash has to pin the slot it just wrote. The board may have been
+      # updated by air since the last cable run: an OTA moves the boot target to the
+      # other slot, so writing only the app (always app0, per flash_args) leaves otadata
+      # selecting the slot that was *not* written, and the board goes on running the
+      # image the cable run replaced - every write hash-verified, and the script still
+      # saying "flashed". Reached on 2026-12-09: an OTA push left the board running
+      # app1, and the next cable run would have written app0 underneath it.
+      # Written after the app in flash_args order, so the boot target only moves once
+      # the image is already in place.
       if [ "$MODE" != web ]; then PARTS+=("$addr" "$file"); fi
       ;;
   esac
