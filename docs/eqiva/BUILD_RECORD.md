@@ -1718,24 +1718,19 @@ CONFIG_FREERTOS_HZ=1000
 `sdkconfig.defaults` and confirmed in the resolved `sdkconfig` with Bluetooth
 enabled, as the architecture brief requires.
 
-A build in a fresh worktree pays for skipping that step: with only
-`sdkconfig.defaults` + `sdkconfig.defaults.esp32s3` + `sdkconfig.defaults.tinys3`
-resolved from scratch, the app image came out `0x1ed3f0` (2,020,336 B) against
-`with_ota.csv`'s 1,856 KB slots — a 120 KB overflow, and `ninja` stops at the
-size check. Nothing was wrong with the sources: it is `CONFIG_COMPILER_OPTIMIZATION_SIZE=y`
-and the assertions/feature set that only the resolved, untracked `sdkconfig.tinys3`
-carries. Copy that file in (or `menuconfig` it) before the first build in a
-worktree, and the same tree builds `0x1e7170` in the 3 MB slot of
-`with_ota_8mb.csv` with 37 % free.
+The 8 MB TinyS3 build needs the `sdkconfig.defaults.tinys3` profile so it uses
+`with_ota_8mb.csv`, with 3 MiB app slots. See the explicit build command in
+`README.md`. The earlier TinyS3 measurement of `0x1e7170` (1,995,120 B) used
+unmodified upstream HomeSpan. The classic ESP32 comparison below isolates the
+effect of the HomeSpan changes with the same configuration in both builds.
 
-## Recovering from a lost uplink on its own — 2026-12-09, ported from HomeKey-ESP32
+## Recovering from a lost uplink on its own — 2026-12-09, ported from HomeKey-ESP
 
 Check 30 recorded that `conn_cb(0)` had exactly one caller, so a lock whose station
 dropped never raised its own access point: a board in a sealed enclosure went
-unreachable until someone pulled power. The upstream feature (`b5711da`, plus
-`1bf83a5` for making the portal findable, carried here as
-`patch-recover-from-wifi-loss.md`) is now in, adapted where this fork's own history
-says the guide is wrong for this tree.
+unreachable until someone pulled power. The feature was ported from
+[`HomeKey-ESP`'s guide](https://github.com/dlbogdan/HomeKey-ESP/blob/9c4d87ff9ccace10d618a4934a6c830fd34493e0/patch-recover-from-wifi-loss.md)
+(`b5711da` and `1bf83a5`), with adaptations for the EQIVA setup flow.
 
 **Where the decisions live.** `main/include/WifiLossRecovery.hpp`, header-only and
 free of IDF types, exactly like `SetupFinish.hpp`: `decide()` (should the portal be
@@ -1802,4 +1797,5 @@ remain checks 42 and 43 in `BENCH.md`.
 The HomeSpan changes are pinned at `684adc5` in `dlbogdan/HomeSpan`. The same
 classic configuration built a 2,020,576 B app with unmodified upstream HomeSpan,
 120,032 B over the slot. Neither build comparison required disabling a firmware
-feature.
+feature. On a fresh clone, ESP-IDF v5.5.5 generated the same classic ESP32
+configuration values from the tracked defaults as in the flashed bench build.
