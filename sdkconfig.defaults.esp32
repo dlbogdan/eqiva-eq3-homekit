@@ -6,3 +6,12 @@ CONFIG_ESP_WIFI_RX_IRAM_OPT=n
 # Changing this makes the classic target's layout differ from with_ota.csv:
 # such boards must be reflashed, not OTA-updated, onto this layout.
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="with_ota_4mb.csv"
+# The bench board's own log stream, in the browser and over `scripts/eq3_wslog.mjs`.
+# With `/ws` unregistered there is no log page, no OTA progress frames, no pushed
+# notifications, and `scripts/ota-eq3.sh` gets no `sysinfo`/`ota_info` answer - it then
+# skips its version and boot-slot checks rather than failing them. The cost is measured,
+# not assumed (BENCH.md, check 40): one attached log client took a BLE-running board's
+# internal heap from 16,072 B to 6,784 B. That is a door-board cost - the classic bench
+# board runs BLE idle and is read over the console anyway - so the option is taken here
+# and left off for the S3 targets, which stay on the heap profile they were measured with.
+CONFIG_EQIVA_SERVE_WS_ROUTE=y

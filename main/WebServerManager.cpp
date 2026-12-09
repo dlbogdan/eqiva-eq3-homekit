@@ -526,15 +526,29 @@ esp_err_t WebServerManager::ws_post_handshake_cb(httpd_req_t *req) {
   return ESP_OK;
 }
 
-// The log/OTA WebSocket route (`/ws`) is not served while the portal and UI load failure
-// is being chased, for one reason and no other: the SPA opens that socket on every page
+// The log/OTA WebSocket route (`/ws`) is a build option, `CONFIG_EQIVA_SERVE_WS_ROUTE`,
+// and off by default. It was turned off on 2026-12-06 while a portal load failure was
+// being chased, for one reason and no other: the SPA opens that socket on every page
 // load and keeps it for the whole visit, so it occupies one of the httpd sockets and its
 // frames - every log line, since this fork set CONFIG_LOG_DEFAULT_LEVEL to INFO - are
-// pushed on the same single httpd task that streams the page's assets. Set to true to
-// bring back the live log page, the OTA progress frames and the pushed notifications;
-// with it off the same log is on the serial console (scripts/eqiva_console.py), which is
-// where the bench reads it from now anyway.
+// pushed on the same single httpd task that streams the page's assets.
+//
+// What is now known, and was not when the knob was cut: that retest settled nothing. The
+// same `error in send : 11` -> `500 "TLS send error"` pair appeared on a build where this
+// route could not be reached at all (BENCH.md, 19:27:05), so leaving it off buys no
+// reliability - only headroom. What it costs is concrete: the live log page, the OTA
+// progress frames and the pushed notifications stop working, and `scripts/ota-eq3.sh`
+// cannot read `sysinfo`/`ota_info`, so its version and boot-slot checks skip instead of
+// checking. The heap cost is measured rather than guessed (BENCH.md, check 40): one
+// attached log client took a BLE-running board's internal heap from 16,072 B to
+// 6,784 B. So the default stays n, and the classic ESP32 bench target opts in through
+// `sdkconfig.defaults.esp32` - which leaves the S3 door builds on the heap profile they
+// were measured with.
+#ifdef CONFIG_EQIVA_SERVE_WS_ROUTE
+static constexpr bool kServeWsRoute = true;
+#else
 static constexpr bool kServeWsRoute = false;
+#endif
 
 void WebServerManager::setupRoutes() {
   ESP_LOGI(TAG, "Setting up routes...");

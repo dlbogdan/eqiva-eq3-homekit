@@ -15,3 +15,20 @@ config EQIVA_WIFI_TX_POWER_15_DBM
   help
     Work around transmit instability on affected Unexpected Maker S3 boards.
     Apply the limit before HomeSpan starts the station connection.
+
+config EQIVA_SERVE_WS_ROUTE
+  bool "Serve the /ws log, OTA and status WebSocket route"
+  default n
+  help
+    Register the WebSocket route on both the LAN and the captive-portal route
+    tables. It carries the board's own log stream, the OTA progress frames and
+    the pushed notifications, and scripts/ota-eq3.sh reads sysinfo and ota_info
+    over it - with the route absent those two checks skip rather than fail, so
+    an over-the-air update can no longer be confirmed.
+
+    Not free: the web UI opens the socket on every page load and keeps it for
+    the whole visit, so one httpd socket is held and every log line becomes a
+    frame on the task that streams the page's assets. Measured cost of one
+    attached log client on a board with BLE running is roughly 9 KB of internal
+    heap (docs/eqiva/BENCH.md, check 40), which is why the default is n and the
+    classic bench target opts in rather than every board.

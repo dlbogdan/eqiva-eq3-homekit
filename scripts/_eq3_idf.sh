@@ -53,10 +53,36 @@ eq3_idf_env() {
 # which is how a board ran yesterday's web UI through several rebuilds on
 # 2026-12-02.
 #
+# A changed Kconfig file or sdkconfig.defaults* is picked up only by a cmake
+# re-configure, and `idf.py build` does not force one: measured 2026-12-09, a new
+# Kconfig option and its line in `sdkconfig.defaults.esp32` built green while
+# `build-pico32/config/sdkconfig.h` still carried the Dec 6 config, because the
+# cache variables had not changed and the kconfig step never re-ran. Same class of
+# trap as the stale littlefs image below: the build succeeds, and the setting you
+# just made is simply not in it. So the inputs are compared against the generated
+# header by mtime, and a stale config forces the re-configure rather than being
+# trusted to it.
+#
 # usage: eq3_build <build-dir> <sdkconfig> <log-file>
 eq3_build() {
   local build=$1 sdkconfig=$2 log=$3
   echo "building (log: $log)"
+
+  local stamp=$build/config/sdkconfig.h stale=''
+  if [ -f "$stamp" ]; then
+    stale=$(find . \( -name 'build*' -o -name node_modules -o -name .git \) -prune -o \
+                 \( -name 'Kconfig*' -o -name 'sdkconfig.defaults*' \) -newer "$stamp" -print |
+            head -5)
+  fi
+  if [ -n "$stale" ]; then
+    echo "Kconfig or sdkconfig.defaults newer than $stamp, re-configuring first:" >&2
+    printf '  %s\n' $stale >&2
+    "${IDF_CMD[@]}" -B "$build" -D SDKCONFIG="$sdkconfig" reconfigure >>"$log" 2>&1 || {
+      grep -E 'error:|FAILED:' "$log" | head -10
+      return 1
+    }
+  fi
+
   "${IDF_CMD[@]}" -B "$build" -D SDKCONFIG="$sdkconfig" build >"$log" 2>&1 || {
     grep -E 'error:|FAILED:' "$log" | head -10
     return 1
