@@ -14,48 +14,13 @@ CONFIG_SPIRAM_MODE_QUAD=y
 CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
 CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
-# 8 MB of PSRAM exists and the internal 341 KB does not: stop insisting that the
-# radio and the TCP/IP stack live there. `wifi_malloc`/`wifi_calloc`
-# (components/esp_wifi/esp32s3/esp_adapter.c) and LwIP's mem_clib_malloc
-# (components/lwip/port/include/lwipopts.h) both switch to
-# heap_caps_malloc_prefer(SPIRAM first, INTERNAL second) under this one option,
-# and it also moves the Wi-Fi TX buffers from dynamic to static allocation
-# (esp_wifi/Kconfig: dynamic depends on NOT having this option set), which is
-# 16 x ~1.6 KB allocated once at esp_wifi_init() instead of per frame.
-# The 32768-byte internal reserve above is what keeps the genuinely DMA-bound
-# buffers internal: esp_psram_extram_reserve_dma_pool() carves it out of the
-# internal heap and re-registers it as MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL
-# (components/esp_psram/system_layer/esp_psram.c).
-# NOT TAKEN YET, 2026-12-09. The reason this file gave for taking them was wrong
-# about the part that mattered: it asserted the PSRAM "is on this board" without
-# ever having read it, and the board names its package `ESP32-S3FN8` here and in
-# with_ota_8mb.csv, which is 8 MB flash with no PSRAM in the package (the PSRAM
-# variants are -R2/-R8/-R16). It is now measured: the first boot of the synced
-# build reported `psramFree` 8,376,908 B and `psramLargestBlock` 8,257,536 B - the
-# first PSRAM figure this target has ever produced, over `/eqiva/status` on the
-# board in service at the door. So PSRAM is there and working, and either that
-# package name is wrong or this board is not that part. The number is the
-# evidence; the name is not.
-#
-# They stay commented for one reason instead: they have never been in effect on
-# the board that is in daily use, and the build now running there was just
-# measured as a whole (internal 86,491 B free, low water 39,828 B with one log
-# client attached, `ws_send_task` 2,852 B of its stack free, the BLE worker 9,204).
-# Taking all three is a further ~11 KB or more of internal relief, and the ProS3
-# layer already runs them, so it is a change worth making - but as its own push,
-# with its own before and after, not folded into the one that just landed.
-#
-# The constraint that made this worth writing down: NimBLE's EXTERNAL mode is
-# "SPIRAM only", not "SPIRAM first". On a board with no PSRAM heap the host pools
-# (MSYS: 12x256 + 24x320 = 10,752 B) fail to allocate and the host task does not
-# start - a board that still answers over Wi-Fi stops talking to the lock, and
-# only `bleHostUp` says so. Read `psramFree` on the target before taking them.
-# CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
-# Same argument for the two crypto stacks. mbedTLS session memory (the in/out
-# record buffers are 16 KB + 4 KB with MBEDTLS_DYNAMIC_BUFFER already on) and the
-# NimBLE host pools leave internal RAM.
-# CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
-# CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+# This board has 8 MB of external quad PSRAM. Use IDF's PSRAM placement
+# for eligible network/radio BSS, packet buffers, NimBLE host pools and TLS
+# allocations. DMA buffers and task stacks still need internal memory.
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
 # Data cache: left at IDF's default 32 KB. Halving it to 16 KB was measured on a
 # real board on 2026-12-06 and bought nothing: heap_init regions identical at both
 # sizes, the 0x3c000000 region memory_layout.c adds under the option never

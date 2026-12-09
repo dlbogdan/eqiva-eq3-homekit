@@ -19,7 +19,7 @@ FetchContent_Declare(
   GIT_TAG        12.1.0)
 FetchContent_MakeAvailable(fmt)
 target_compile_options(fmt PUBLIC "-DFMT_THROW(x)=::fmt::assert_fail(__FILE__,__LINE__,\"fmt error\")")
-target_compile_definitions(fmt PUBLIC "-DFMT_USE_LOCALE=0")
+target_compile_definitions(fmt PUBLIC FMT_USE_LOCALE=0 FMT_OPTIMIZE_SIZE=1)
 target_compile_definitions(fmt PRIVATE "-DFMT_OS=0")
 target_link_libraries(${COMPONENT_LIB} PRIVATE fmt::fmt)
 if(NOT DEFINED ENV{CI})
@@ -36,3 +36,6 @@ else()
 endif()
 target_compile_definitions(${COMPONENT_LIB} PRIVATE "-DLOG_LOCAL_LEVEL=ESP_LOG_DEBUG")
 target_compile_definitions(${COMPONENT_LIB} PRIVATE "-DMSGPACK_ZONE_CHUNK_SIZE=1024")
+# Typical access-code records fit in 256 bytes. Larger credential sets grow
+# geometrically as before instead of every save starting with an 8 KiB allocation.
+target_compile_definitions(${COMPONENT_LIB} PRIVATE MSGPACK_SBUFFER_INIT_SIZE=256)

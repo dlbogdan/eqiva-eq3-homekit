@@ -5,7 +5,7 @@
 #include <nvs_flash.h>
 #include "app_event_loop.hpp"
 #include "eventStructs.hpp"
-#include "msgpack.h"
+#include "PackedBlob.hpp"
 
 const char* NvsCredentialStore::TAG = "NvsCredStore";
 const char* NvsCredentialStore::NVS_KEY = "READERDATA";
@@ -228,17 +228,16 @@ void NvsCredentialStore::save() {
         return;
     }
 
-    msgpack_sbuffer sbuf;
-    msgpack_packer pk;
-    msgpack_sbuffer_init(&sbuf);
-    msgpack_packer_init(&pk, &sbuf, msgpack_sbuffer_write);
+    PackedBlob blob;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        pack_all(&pk, identity_, issuers_);
+        pack_all(&blob.packer, identity_, issuers_);
     }
-
-    esp_err_t set_err = nvs_set_blob(handle_, NVS_KEY, sbuf.data, sbuf.size);
-    msgpack_sbuffer_destroy(&sbuf);
+    if (!blob.ok()) {
+        ESP_LOGE(TAG, "Cannot pack reader credentials");
+        return;
+    }
+    esp_err_t set_err = nvs_set_blob(handle_, NVS_KEY, blob.data(), blob.size());
 
     if (set_err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to set blob in NVS: %s", esp_err_to_name(set_err));

@@ -1,7 +1,7 @@
 #include "AccessCodeManager.hpp"
 #include "esp_log.h"
 #include "nvs.h"
-#include "msgpack.h"
+#include "PackedBlob.hpp"
 #include <algorithm>
 
 namespace AcTlv {
@@ -62,7 +62,10 @@ void AccessCodeManager::init() {
     }
 
     msgpack_zone zone;
-    msgpack_zone_init(&zone, 4096);
+    if (!msgpack_zone_init(&zone, MSGPACK_ZONE_CHUNK_SIZE)) {
+        ESP_LOGE(TAG, "Cannot allocate access-code decode buffer");
+        return;
+    }
     msgpack_object obj;
     if (msgpack_unpack(reinterpret_cast<const char*>(blob.data()), blob.size(), NULL, &zone, &obj) != MSGPACK_UNPACK_SUCCESS) {
         ESP_LOGE(TAG, "Failed to deserialize access codes. Starting fresh.");
@@ -93,10 +96,8 @@ void AccessCodeManager::init() {
 }
 
 bool AccessCodeManager::save_codes() {
-    msgpack_sbuffer sbuf;
-    msgpack_sbuffer_init(&sbuf);
-    msgpack_packer pk;
-    msgpack_packer_init(&pk, &sbuf, msgpack_sbuffer_write);
+    PackedBlob blob;
+    auto& pk = blob.packer;
     msgpack_pack_array(&pk, access_codes.size());
     for (const auto& code : access_codes) {
         msgpack_pack_array(&pk, 4);
@@ -107,19 +108,21 @@ bool AccessCodeManager::save_codes() {
         msgpack_pack_unsigned_char(&pk, code.status);
     }
 
+    if (!blob.ok()) {
+        ESP_LOGE(TAG, "Cannot pack access codes");
+        return false;
+    }
     nvs_handle handle;
     esp_err_t err = nvs_open(nvs_namespace, NVS_READWRITE, &handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to open NVS namespace '%s': %d", nvs_namespace, err);
-        msgpack_sbuffer_destroy(&sbuf);
         return false;
     }
-    err = nvs_set_blob(handle, nvs_key, sbuf.data, sbuf.size);
+    err = nvs_set_blob(handle, nvs_key, blob.data(), blob.size());
     if (err == ESP_OK) {
         err = nvs_commit(handle);
     }
     nvs_close(handle);
-    msgpack_sbuffer_destroy(&sbuf);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to save access codes: %d", err);
         return false;

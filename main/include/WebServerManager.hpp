@@ -30,20 +30,8 @@ class WebSocketLogSinker;
 struct WsFrame {
   int fd;
   httpd_ws_type_t type;
-  size_t len;
-  const uint8_t *payload;
-  std::shared_ptr<std::vector<uint8_t>> sharedData;
-  static constexpr size_t INLINE_SIZE = 128;
-  uint8_t inlinePayload[INLINE_SIZE];
+  std::shared_ptr<const std::string> payload;
 };
-
-struct WsFrameDeleter {
-  void operator()(WsFrame *frame) const {
-    delete frame; // payload is owned by inlinePayload or sharedData
-  }
-};
-
-using WsFramePtr = std::unique_ptr<WsFrame, WsFrameDeleter>;
 
 // ============================================================================
 // WebServerManager Class
@@ -223,9 +211,8 @@ private:
   // WebSocket management
   void addWebSocketClient(int fd);
   void removeWebSocketClient(int fd);
-  void queue_ws_frame(int fd, const uint8_t *payload, size_t len,
-                      httpd_ws_type_t type,
-                      const std::shared_ptr<std::vector<uint8_t>>& shared = nullptr);
+  void queue_ws_frame(int fd, std::shared_ptr<const std::string> payload,
+                      httpd_ws_type_t type);
   esp_err_t handleWebSocketMessage(httpd_req_t *req,
                                    const std::string &message);
 
@@ -276,7 +263,7 @@ private:
   std::vector<std::unique_ptr<WsClient>> m_wsClients;
   std::mutex m_wsClientsMutex;
   esp_timer_handle_t m_statusTimer;
-  std::deque<std::vector<uint8_t>> m_wsBroadcastBuffer;
+  std::deque<std::string> m_wsBroadcastBuffer;
   std::mutex m_wsBroadcastMutex;
   static constexpr size_t kMaxBacklogBytes = 16 * 1024;
   static constexpr uint16_t kMaxBacklogFrames = 100;

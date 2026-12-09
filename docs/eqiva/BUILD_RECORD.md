@@ -2043,3 +2043,40 @@ write failed. The candidate worth trying first is space, since
 `spiffs.bin 917504 of 917504 bytes (0 % free)` — the littlefs partition on this
 target is exactly as large as its image, so writing a changed asset before the one
 it replaces is gone has nowhere to go.
+
+### TinyS3 PSRAM placement and shared firmware savings — 2026-12-09
+
+The door board ran the same read-only BLE status poll before and after an
+app-only OTA (`app0` → `app1`, new ELF digest prefix `51585113dfa5e24e`).
+Both polls returned the lock's `75:01:0B:00` report, with no bolt command.
+
+| Bytes, sampled after the poll | Before | After |
+|---|---:|---:|
+| Free internal RAM | 86,103 | 136,823 |
+| Largest free internal block | 31,744 | 63,488 |
+| Internal low-water mark since boot | 39,828 | 92,452 |
+| Free PSRAM | 8,376,908 | 8,324,004 |
+| App image | 1,851,232 | 1,845,088 |
+
+This frees **50,720 B of internal RAM** in the sampled workload, mostly by
+using external RAM. The low-water marks cover different boot durations.
+Two simultaneous `/ws` clients subsequently received status, periodic metrics
+and pong replies; the internal low-water mark stayed at 92,452 B.
+
+Only `sdkconfig.defaults.tinys3` enables external placement for eligible
+network/radio BSS, Wi-Fi/LwIP allocations, mbedTLS and NimBLE host memory.
+For an existing build, verify the resolved options with
+`scripts/check-sdkconfig-layers.sh build-tinys3`; explicit settings in an old
+generated config take precedence over defaults.
+
+Both CPUs use read-only Ethernet/NFC preset tables and share WebSocket
+broadcast data without reserving a 128-byte inline array per queued recipient.
+The TinyS3 returned identical Ethernet and NFC preset JSON before and after.
+MessagePack access-code and reader-credential saves now start at 256 B instead
+of 8 KiB and still grow for larger records. Queue depths, task stack sizes,
+partition layouts and stored record formats are unchanged.
+
+The classic ESP32 build (`pico32`, PSRAM disabled) went from 1,860,720 to
+**1,852,496 B**, leaving 48,048 B in its existing 1,900,544-byte OTA slot.
+Its filesystem image passed offline verification. This comparison did not
+flash the classic board or measure its runtime heap.

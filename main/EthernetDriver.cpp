@@ -115,12 +115,12 @@ bool start(const espConfig::misc_config_t& config) {
     }
   } else {
     phy_type = static_cast<eth_phy_type_t>(config.ethPhyType);
-    if (eth_config_ns::supportedChips.count(phy_type) == 0) {
+    const auto *chip = eth_config_ns::findChip(phy_type);
+    if (!chip) {
       ESP_LOGE(TAG, "Custom phy_type (%d) is not supported.", config.ethPhyType);
       return false;
     }
-    const eth_chip_desc_t& chipType = eth_config_ns::supportedChips.at(phy_type);
-    is_spi_ethernet = !chipType.emac;
+    is_spi_ethernet = !chip->emac;
     if (is_spi_ethernet) {
       eth_sck = config.ethSpiConfig[4];
       eth_miso = config.ethSpiConfig[5];
@@ -209,7 +209,7 @@ bool start(const espConfig::misc_config_t& config) {
   // --- Preset-based Configuration ---
   if (config.ethActivePreset != 255) {
     const eth_board_presets_t& ethPreset = eth_config_ns::boardPresets[config.ethActivePreset];
-    ESP_LOGI(TAG, "Initializing with preset: %s", ethPreset.name.c_str());
+    ESP_LOGI(TAG, "Initializing with preset: %s", ethPreset.name);
 
     if (!ethPreset.ethChip.emac) {
       const auto& spiConf = ethPreset.spi_conf;
@@ -228,16 +228,14 @@ bool start(const espConfig::misc_config_t& config) {
   // --- Custom Configuration ---
   else {
     ESP_LOGI(TAG, "Initializing with custom pin configuration.");
-    const eth_chip_desc_t& chipType = eth_config_ns::supportedChips.at(phy_type);
-
-    if (!chipType.emac) {
+    if (is_spi_ethernet) {
       const auto& spiConf = config.ethSpiConfig;
-      beginOk = ETH.begin(chipType.phy_type, 1, spiConf[1], spiConf[2], spiConf[3],
+      beginOk = ETH.begin(phy_type, 1, spiConf[1], spiConf[2], spiConf[3],
                           spiHost, spiConf[4], spiConf[5], spiConf[6], spiConf[0]);
     } else {
 #if CONFIG_ETH_USE_ESP32_EMAC
       const auto& rmiiConf = config.ethRmiiConfig;
-      beginOk = ETH.begin(chipType.phy_type, rmiiConf[0], rmiiConf[1], rmiiConf[2], rmiiConf[3],
+      beginOk = ETH.begin(phy_type, rmiiConf[0], rmiiConf[1], rmiiConf[2], rmiiConf[3],
                           static_cast<eth_clock_mode_t>(rmiiConf[4]));
 #else
       ESP_LOGE(TAG, "Custom config requires EMAC, but this board does not have a built-in Ethernet MAC.");

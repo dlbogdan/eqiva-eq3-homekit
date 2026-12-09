@@ -412,8 +412,7 @@ void WebServerManager::end() {
 
   bool retireTheQueue = true;
   if (m_wsTaskHandle) {
-    WsFrame *sentinel = new WsFrame{};
-    sentinel->fd = -1;
+    WsFrame *sentinel = nullptr;
     if (xQueueSend(m_wsQueue, &sentinel, pdMS_TO_TICKS(100)) != pdTRUE) {
       ESP_LOGW(TAG, "Could not queue the WebSocket shutdown sentinel");
     }
@@ -444,7 +443,7 @@ void WebServerManager::end() {
   if (m_wsQueue && retireTheQueue) {
     WsFrame* frame = nullptr;
     while (xQueueReceive(m_wsQueue, &frame, 0) == pdPASS) {
-      delete frame; // payload lifetime is managed by sharedData/inline buffer
+      delete frame;
     }
     vQueueDelete(m_wsQueue);
     m_wsQueue = nullptr;
@@ -498,29 +497,21 @@ esp_err_t WebServerManager::ws_post_handshake_cb(httpd_req_t *req) {
   instance->addWebSocketClient(sockfd);
 
   // Send initial device status & metrics
-  std::string status = instance->getDeviceInfo();
-  instance->queue_ws_frame(sockfd, (const uint8_t *)status.c_str(),
-                           status.size(), HTTPD_WS_TYPE_TEXT);
-  std::string metrics = instance->getDeviceMetrics();
-  instance->queue_ws_frame(sockfd, (const uint8_t *)metrics.c_str(),
-                           metrics.size(), HTTPD_WS_TYPE_TEXT);
+  instance->queue_ws_frame(sockfd, std::make_shared<std::string>(instance->getDeviceInfo()), HTTPD_WS_TYPE_TEXT);
+  instance->queue_ws_frame(sockfd, std::make_shared<std::string>(instance->getDeviceMetrics()), HTTPD_WS_TYPE_TEXT);
 
   if (!esp_timer_is_active(instance->m_statusTimer)) {
     esp_timer_start_periodic(instance->m_statusTimer, 5000 * 1000);
   }
 
-  if(!instance->m_wsBroadcastBuffer.empty()){
-    std::vector<std::vector<uint8_t>> backlog;
-    {
-      std::scoped_lock lock(instance->m_wsBroadcastMutex);
-      backlog.assign(std::make_move_iterator(instance->m_wsBroadcastBuffer.begin()),
-                     std::make_move_iterator(instance->m_wsBroadcastBuffer.end()));
-      instance->m_wsBroadcastBuffer.clear();
-      instance->m_wsBroadcastBytes = 0;
-    }
-    for (auto &v : backlog) {
-      instance->queue_ws_frame(sockfd, v.data(), v.size(), HTTPD_WS_TYPE_TEXT);
-    }
+  std::deque<std::string> backlog;
+  {
+    std::scoped_lock lock(instance->m_wsBroadcastMutex);
+    backlog.swap(instance->m_wsBroadcastBuffer);
+    instance->m_wsBroadcastBytes = 0;
+  }
+  for (auto &message : backlog) {
+    instance->queue_ws_frame(sockfd, std::make_shared<std::string>(std::move(message)), HTTPD_WS_TYPE_TEXT);
   }
 
   return ESP_OK;
@@ -981,7 +972,7 @@ esp_err_t WebServerManager::handleGetNfcPresets(httpd_req_t *req) {
   presets.withArray("presets", [&](JsonBuilder& presetsArray) {
     for (auto &&v : nfcGpioPinsPresets) {
       JsonBuilder preset = JsonBuilder::object();
-      preset.addString("name", v.name.c_str());
+      preset.addString("name", v.name);
       preset.addNumber("type", v.type);
       preset.withArray("gpioPins", [&](JsonBuilder& gpioArray) {
         for (auto &&pin : v.gpioPins) {
@@ -1019,9 +1010,9 @@ esp_err_t WebServerManager::handleGetEthConfig(httpd_req_t *req) {
   eth_config.withArray("supportedChips", [&](JsonBuilder& chipsArray) {
     for (auto &&v : eth_config_ns::supportedChips) {
       JsonBuilder chip = JsonBuilder::object();
-      chip.addString("name", v.second.name.c_str());
-      chip.addBool("emac", v.second.emac);
-      chip.addNumber("phy_type", v.second.phy_type);
+      chip.addString("name", v.name);
+      chip.addBool("emac", v.emac);
+      chip.addNumber("phy_type", v.phy_type);
       chipsArray.addItemToArray(std::move(chip).release());
     }
   });
@@ -1030,10 +1021,10 @@ esp_err_t WebServerManager::handleGetEthConfig(httpd_req_t *req) {
   eth_config.withArray("boardPresets", [&](JsonBuilder& boardPresetsArray) {
     for (auto &&v : eth_config_ns::boardPresets) {
       JsonBuilder preset = JsonBuilder::object();
-      preset.addString("name", v.name.c_str());
+      preset.addString("name", v.name);
 
       preset.withObject("ethChip", [&](JsonBuilder& chip) {
-        chip.addString("name", v.ethChip.name.c_str());
+        chip.addString("name", v.ethChip.name);
         chip.addBool("emac", v.ethChip.emac);
         chip.addNumber("phy_type", v.ethChip.phy_type);
       });
@@ -2447,8 +2438,8 @@ void WebServerManager::broadcastWs(const uint8_t *payload, size_t len,
     for (const auto &c : m_wsClients)
       fds.push_back(c->fd);
   }
-  if (fds.empty() && wsBacklogSize > 0) {
-    if (len > kMaxBacklogBytes) {
+  if (fds.empty()) {
+    if (wsBacklogSize == 0 || len > kMaxBacklogBytes) {
       return;
     }
     std::scoped_lock lock(m_wsBroadcastMutex);
@@ -2459,38 +2450,20 @@ void WebServerManager::broadcastWs(const uint8_t *payload, size_t len,
       m_wsBroadcastBuffer.pop_front();
     }
     m_wsBroadcastBytes += len;
-    m_wsBroadcastBuffer.emplace_back(payload, payload + len);
+    m_wsBroadcastBuffer.emplace_back(reinterpret_cast<const char *>(payload), len);
     return;
   }
-  std::shared_ptr<std::vector<uint8_t>> shared;
-  if (len > WsFrame::INLINE_SIZE) {
-    shared = std::make_shared<std::vector<uint8_t>>(payload, payload + len);
-  }
+  auto shared = std::make_shared<std::string>(reinterpret_cast<const char *>(payload), len);
   for (int fd : fds){
-    queue_ws_frame(fd, payload, len, type, shared);
+    queue_ws_frame(fd, shared, type);
   }
 }
 
-void WebServerManager::queue_ws_frame(int fd, const uint8_t *payload,
-                                      size_t len, httpd_ws_type_t type,
-                                      const std::shared_ptr<std::vector<uint8_t>>& shared) {
-  WsFrame *frame = new WsFrame;
+void WebServerManager::queue_ws_frame(int fd, std::shared_ptr<const std::string> payload,
+                                      httpd_ws_type_t type) {
+  WsFrame *frame = new (std::nothrow) WsFrame{fd, type, std::move(payload)};
   if (!frame)
     return;
-
-  frame->fd = fd;
-  frame->type = type;
-  frame->len = len;
-  if (len <= WsFrame::INLINE_SIZE) {
-    memcpy(frame->inlinePayload, payload, len);
-    frame->payload = frame->inlinePayload;
-  } else if (shared) {
-    frame->payload = shared->data();
-    frame->sharedData = std::move(shared);
-  } else {
-    frame->sharedData = std::make_shared<std::vector<uint8_t>>(payload, payload + len);
-    frame->payload = frame->sharedData->data();
-  }
 
   // Never block the caller (this runs on the log sink task): drop and count
   // instead. A blocked enqueue here would stall all log dispatch.
@@ -2509,23 +2482,17 @@ void WebServerManager::ws_send_task(void *arg) {
         pdPASS) {
       continue;
     }
-    if (!raw_frame)
-      continue;
-
-    if (raw_frame->fd == -1) {
-      delete raw_frame;
+    if (!raw_frame) {
       // Before anything else: end() is waiting on exactly this, and after
       // vTaskDelete(NULL) below there is no task left to ask.
       instance->m_wsTaskGone.store(true);
-      xTaskNotifyGive(instance->m_wsTaskHandle);
       vTaskDelete(NULL);
       return;
     }
 
-    // Drain everything already queued before waiting again so a burst of
-    // frames costs one wake-up instead of one per frame.
-    do {
-      WsFramePtr frame(raw_frame);
+    // xQueueReceive only blocks when the queue is empty, including during a burst.
+    {
+      std::unique_ptr<WsFrame> frame(raw_frame);
 
       int target_fd = -1;
       {
@@ -2544,8 +2511,8 @@ void WebServerManager::ws_send_task(void *arg) {
         ws_pkt.final = true;
         ws_pkt.fragmented = false;
         ws_pkt.type = frame->type;
-        ws_pkt.len = frame->len;
-        ws_pkt.payload = const_cast<uint8_t*>(frame->payload);
+        ws_pkt.len = frame->payload->size();
+        ws_pkt.payload = reinterpret_cast<uint8_t *>(const_cast<char *>(frame->payload->data()));
 
         esp_err_t send_ret = httpd_ws_send_frame_async(instance->m_server, target_fd, &ws_pkt);
         if (send_ret != ESP_OK) {
@@ -2559,8 +2526,7 @@ void WebServerManager::ws_send_task(void *arg) {
           }
         }
       }
-    } while (xQueueReceive(instance->m_wsQueue, &raw_frame, 0) == pdPASS &&
-             raw_frame != nullptr && raw_frame->fd != -1);
+    }
   }
 }
 
@@ -2571,7 +2537,7 @@ esp_err_t WebServerManager::handleWebSocketMessage(httpd_req_t *req, const std::
         .addString("type", "error")
         .addString("message", "Invalid JSON format")
         .toStringUnformatted();
-    queue_ws_frame(httpd_req_to_sockfd(req), (const uint8_t *)err_str.c_str(), err_str.size(), HTTPD_WS_TYPE_TEXT);
+    queue_ws_frame(httpd_req_to_sockfd(req), std::make_shared<std::string>(std::move(err_str)), HTTPD_WS_TYPE_TEXT);
     return ESP_OK;
   }
 
@@ -2621,7 +2587,7 @@ esp_err_t WebServerManager::handleWebSocketMessage(httpd_req_t *req, const std::
         .toStringUnformatted();
   }
 
-  queue_ws_frame(sockfd, (const uint8_t *)response.c_str(), response.size(), HTTPD_WS_TYPE_TEXT);
+  queue_ws_frame(sockfd, std::make_shared<std::string>(std::move(response)), HTTPD_WS_TYPE_TEXT);
   return ESP_OK;
 }
 

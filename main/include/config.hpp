@@ -47,7 +47,7 @@ static const std::string platform_create_id_string(void) {
 }
 
 struct nfcGpioPins_t {
-  std::string name;
+  const char *name;
   uint8_t type;
   std::array<uint8_t, 4> gpioPins;
 #ifdef CONFIG_IDF_TARGET_ESP32C6
@@ -68,7 +68,7 @@ struct nfcGpioPins_t {
 #endif
 };
 
-inline const std::array<nfcGpioPins_t,5> nfcGpioPinsPresets = {
+inline constexpr std::array<nfcGpioPins_t,5> nfcGpioPinsPresets = {
     {
       // PN532
     {"Default", 0, {SS_PIN, SCK_PIN, MISO_PIN, MOSI_PIN}},
