@@ -9,6 +9,12 @@
 # That is the fiddliest part of the whole toolchain dance and it must not exist
 # twice: a drift here means one entry point builds while the other does not.
 
+# The profile table: which SoC and which config layers each board name means.
+# Sourced here so that every build path, and nothing outside a build path, decides
+# what a build reads.
+# shellcheck source=/dev/null
+source "$(dirname "${BASH_SOURCE[0]}")/_eq3_profiles.sh"
+
 # Sets IDF_PATH, IDF_PYTHON_ENV_PATH and PATH from the pinned activation script,
 # and leaves IDF_CMD / VENV_PY set for the caller. EQ3_IDF_EXPORT names the
 # activation script for the pinned IDF version.
@@ -68,6 +74,19 @@ eq3_build() {
   local build=$1 sdkconfig=$2 log=$3
   echo "building (log: $log)"
 
+  # Which config layers this build reads is decided here, from the profile the
+  # build directory is named after. It used to be whatever a hand-run `idf.py -D
+  # SDKCONFIG_DEFAULTS=...` left in that directory's CMakeCache.txt, which is how
+  # three build directories came to be built from three layer sets nobody chose
+  # (scripts/_eq3_profiles.sh, docs/eqiva/PROFILES.md).
+  local profile=${build#build-} layers
+  layers=$(eq3_profile_layers "$profile") || {
+    echo "no layer set for build directory '$build': unknown profile '$profile' (known: $(eq3_profiles | tr ' ' ', '))" >&2
+    return 1
+  }
+  eq3_profile_check "$profile" || return 1
+  echo "profile: $profile  target: $(eq3_profile_target "$profile")  layers: $layers"
+
   local stamp=$build/config/sdkconfig.h stale=''
   if [ -f "$stamp" ]; then
     stale=$(find . \( -name 'build*' -o -name node_modules -o -name .git \) -prune -o \
@@ -77,13 +96,15 @@ eq3_build() {
   if [ -n "$stale" ]; then
     echo "Kconfig or sdkconfig.defaults newer than $stamp, re-configuring first:" >&2
     printf '  %s\n' $stale >&2
-    "${IDF_CMD[@]}" -B "$build" -D SDKCONFIG="$sdkconfig" reconfigure >>"$log" 2>&1 || {
+    "${IDF_CMD[@]}" -B "$build" -D SDKCONFIG="$sdkconfig" \
+        -D SDKCONFIG_DEFAULTS="$layers" reconfigure >>"$log" 2>&1 || {
       grep -E 'error:|FAILED:' "$log" | head -10
       return 1
     }
   fi
 
-  "${IDF_CMD[@]}" -B "$build" -D SDKCONFIG="$sdkconfig" build >"$log" 2>&1 || {
+  "${IDF_CMD[@]}" -B "$build" -D SDKCONFIG="$sdkconfig" \
+      -D SDKCONFIG_DEFAULTS="$layers" build >"$log" 2>&1 || {
     grep -E 'error:|FAILED:' "$log" | head -10
     return 1
   }

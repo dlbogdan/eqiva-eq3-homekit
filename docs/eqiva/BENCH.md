@@ -605,8 +605,10 @@ sending task stack - is answered "not measurably, at 100 B, for this path".
   `idf.py coredump-info` rather than a register dump over a serial cable. Enabled the
   obvious way it costs 17,052 B of the heap the crash is happening in; with the panic
   handler placed in flash it costs 1,196 B *less* than leaving it off. Only the
-  `CONFIG_ESP_PANIC_HANDLER_IRAM=n` line in `sdkconfig.defaults.tinys3` makes the
-  feature affordable, so the two lines ship together or not at all.
+  `CONFIG_ESP_PANIC_HANDLER_IRAM=n` line in `sdkconfig.defaults.esp32s3` makes the
+  feature affordable (it lived in `sdkconfig.defaults.tinys3` until the S3 layers
+  were merged on 2026-12-10, see docs/eqiva/PROFILES.md), so the two lines ship
+  together or not at all.
 
 Measured and rejected, so nobody re-tries them: turning off Arduino modules
 (`ARDUINO_SELECTIVE_SimpleBLE`, `ESP_Video`) bought **0 bytes**;
@@ -982,6 +984,17 @@ now `CONFIG_EQIVA_SERVE_WS_ROUTE` (`main/Kconfig.projbuild`, default n) and the 
 opts in through `sdkconfig.defaults.esp32`. That keeps the door targets on the profile they were
 measured with, which is the point: the only board here that runs BLE central stays without the
 route.
+
+**Superseded 2026-12-10:** all three profiles now take the route, and the sentence above about
+the door targets staying on the profile they were measured with is the reason this needs a
+correction rather than a footnote — that claim was holding up a divergence that had already
+gone stale on its own. The ProS3 profile's config file predated three stack sizes the top layer
+measures (`ipc` 1,280 B where the layer says 3,072 B, `nimble_host` 4,096 B where it says
+5,120 B, `idle` 1,536 B where it says 2,048 B), so nothing about that profile was still as
+measured. With the route on there too, `scripts/ota-eq3.sh` can verify a push to the ProS3 over
+the network instead of printing `version unknown (no WebSocket answer)` and skipping its own
+version and boot-slot checks. Cost as measured (check 44): no flash, 3.1-3.7 KB of internal heap
+per attached client, only while one is attached. See docs/eqiva/PROFILES.md.
 
 What comes back where the option is taken: the log page in the UI, `scripts/eq3_wslog.mjs` (the
 console without a cable, which check 40's crash hunt ran on), the OTA progress frames, the pushed

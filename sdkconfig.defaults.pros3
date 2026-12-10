@@ -1,0 +1,29 @@
+# Board: Unexpected Maker ProS3 (bare ESP32-S3, 16 MB Winbond W25Q128 quad flash,
+# 8 MB quad PSRAM, GPIO35-37 free). Bench board, not installed anywhere.
+#
+# The S3 target policy - PSRAM placement, the coredump/panic-handler pair, the TX
+# power cap, the data cache - lives in sdkconfig.defaults.esp32s3 and is read here
+# too. This file exists because the profile had no board layer at all: the ProS3
+# was configured entirely by the target layer, which left its flash geometry
+# living in that layer and made the two S3 profiles' differences impossible to
+# read (docs/eqiva/PROFILES.md).
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+
+# Upstream's 4 MB layout leaves 1 % free in the app partition with Bluetooth
+# enabled; this board gets its own table. See with_ota_16mb.csv for the
+# OTA-compatibility caveat: it is not interchangeable with the 8 MB or 4 MB table,
+# so switching a board between them means reflashing, never an OTA update.
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="with_ota_16mb.csv"
+
+# The log stream on, as on the other two profiles. This was the one profile that
+# left `/ws` unregistered, and the reason recorded in sdkconfig.defaults.esp32 for
+# leaving it off elsewhere - "the S3 targets stay on the heap profile they were
+# measured with" - no longer holds: this profile's config file predates the stack
+# sizes the top layer measures, so nothing about it was still as measured
+# (scripts/check-sdkconfig-layers.sh reported three of them as drift). The cost is
+# measured and small: no flash, 3.1-3.7 KB of internal heap per attached client,
+# only while one is attached (docs/eqiva/BENCH.md checks 40/44). What it buys is
+# that `scripts/ota-eq3.sh` can verify a push to this board over the network
+# instead of printing `version unknown` and skipping its own checks.
+CONFIG_EQIVA_SERVE_WS_ROUTE=y

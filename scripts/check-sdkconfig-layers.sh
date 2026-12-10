@@ -17,18 +17,27 @@
 # symbols were not in effect.
 #
 # Second finding, same shape: which layer files apply is a CMake cache entry
-# (`SDKCONFIG_DEFAULTS`), and `eq3_build` does not set it - it passes only
-# `-D SDKCONFIG=`. The entry in `build-tinys3/CMakeCache.txt` reads
-# `sdkconfig.defaults;sdkconfig.defaults.tinys3`, which is what a hand-run
-# `idf.py -D SDKCONFIG_DEFAULTS=...` left behind on 2026-12-06 or earlier. So
-# this script prints that list too: a build directory can be reading a layer set
-# nobody chose.
+# (`SDKCONFIG_DEFAULTS`), and `eq3_build` used to pass only `-D SDKCONFIG=`. The
+# entry in `build-tinys3/CMakeCache.txt` read `sdkconfig.defaults;sdkconfig.defaults.tinys3`,
+# which is what a hand-run `idf.py -D SDKCONFIG_DEFAULTS=...` had left behind on
+# 2026-12-06 or earlier - so a build directory could be reading a layer set nobody
+# chose, and three build directories were reading three different sets. Fixed
+# 2026-12-10: `eq3_build` now names the layers from scripts/_eq3_profiles.sh, and
+# this script compares each cache against that table and reports DRIFT when they
+# disagree (docs/eqiva/PROFILES.md).
 #
 # A symbol the layers name and the generated file does not contain at all is
 # reported apart: that is usually an option the target's Kconfig does not have
-# (CONFIG_IEEE802154_ENABLED, CONFIG_SPI_MASTER_IN_IRAM on the classic target),
-# which is not drift. Values that differ are.
+# (CONFIG_IEEE802154_ENABLED, CONFIG_SPI_MASTER_IN_IRAM on the classic target), or
+# one made invisible by a dependency another layer chose (SPIRAM_IGNORE_NOTFOUND
+# depends on !SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY), which is not drift. Values
+# that differ are.
 set -euo pipefail
+
+# The profile table, so this script can say which layer set a build directory
+# *should* be reading rather than only printing the one it happens to be reading.
+# shellcheck source=/dev/null
+source "$(dirname "${BASH_SOURCE[0]}")/_eq3_profiles.sh"
 
 dirs=("$@")
 if [ ${#dirs[@]} -eq 0 ]; then
@@ -52,6 +61,27 @@ for d in "${dirs[@]}"; do
   echo "== $d"
   echo "   sdkconfig: $sdk"
   echo "   layers:    ${layers//;/  +  }"
+
+  # The layer set is a finding, not a footnote. Which layers apply used to be
+  # whatever a hand-run `idf.py -D SDKCONFIG_DEFAULTS=...` left in this cache, so a
+  # build directory could be reading a set no file in the repository chose - and
+  # IDF's own default is `sdkconfig.defaults` alone, with no per-target layer at
+  # all. scripts/_eq3_profiles.sh is the table that says what a profile reads.
+  profile=${d#build-}
+  want_layers=$(eq3_profile_layers "$profile" 2>/dev/null || true)
+  if [ -z "$want_layers" ]; then
+    echo "   note:      '$profile' is not a profile in scripts/_eq3_profiles.sh, so" \
+         "nothing here says what layers it should read"
+  elif [ "$want_layers" != "$layers" ]; then
+    echo "   DRIFT     layer set: this cache reads ${layers//;/ + }," \
+         "but profile '$profile' is built from ${want_layers//;/ + }" >&2
+    echo "             fix: build it through scripts/flash-eq3.sh --target $profile," \
+         "which passes -D SDKCONFIG_DEFAULTS" >&2
+    fail=1
+    # No `continue`: the symbol comparison below runs against the layers this
+    # build *actually* read, which is where the consequences of the wrong set show
+    # up - the ProS3's IDF-stock stack sizes were exactly that.
+  fi
   if [ ! -f "$sdk" ]; then
     echo "   no generated file to compare" >&2
     fail=1

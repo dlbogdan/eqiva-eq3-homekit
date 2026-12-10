@@ -1,17 +1,28 @@
-CONFIG_ESP_WIFI_RX_IRAM_OPT=n
+# Classic ESP32 target and its bench board (ESP32-PICO-D4: dual-core 240 MHz, 4 MB
+# embedded flash, no PSRAM), profile `pico32`.
+#
+# The whole RAM-shifting switch set this target cares about (ESP_WIFI_IRAM_OPT,
+# ESP_WIFI_RX_IRAM_OPT, LIBC_LOCKS_PLACE_IN_IRAM, FREERTOS_PLACE_FUNCTIONS_INTO_FLASH)
+# is set in sdkconfig.defaults for every profile, so nothing is repeated here; the
+# duplicate ESP_WIFI_RX_IRAM_OPT line was removed 2026-12-10 when the layers were
+# sorted out (docs/eqiva/PROFILES.md).
+
 # Filesystem sized for the web bundle, not for the app: with_ota.csv's 0x20000
 # littlefs cannot hold 165,901 bytes of `data/dist` (LFS_ERR_NOSPC), so the
 # classic target could not build an image set at all. See the header of
-# with_ota_4mb.csv for the 4 MB geometry and the app-size ceiling it implies.
-# Changing this makes the classic target's layout differ from with_ota.csv:
-# such boards must be reflashed, not OTA-updated, onto this layout.
+# with_ota_4mb.csv for the 4 MB geometry and the app-size ceiling it implies -
+# 1,900,544 bytes, which is the constraint that decides what may be added to the
+# shared config at all. Changing this makes the classic target's layout differ
+# from with_ota.csv: such boards must be reflashed, not OTA-updated, onto this
+# layout.
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="with_ota_4mb.csv"
+
 # The bench board's own log stream, in the browser and over `scripts/eq3_wslog.mjs`.
 # With `/ws` unregistered there is no log page, no OTA progress frames, no pushed
 # notifications, and `scripts/ota-eq3.sh` gets no `sysinfo`/`ota_info` answer - it then
-# skips its version and boot-slot checks rather than failing them. The cost is measured,
-# not assumed (BENCH.md, check 40): one attached log client took a BLE-running board's
-# internal heap from 16,072 B to 6,784 B. That is a door-board cost - the classic bench
-# board runs BLE idle and is read over the console anyway - so the option is taken here
-# and left off for the S3 targets, which stay on the heap profile they were measured with.
+# skips its version check and its boot-slot check rather than failing them. The cost is
+# measured, not assumed (BENCH.md, check 40): one attached log client took a BLE-running
+# board's internal heap from 16,072 B to 6,784 B. That is a mid-session cost on a board
+# already tight; with the IRAM set in force the same board sits near 60 KB internal free,
+# and the 2026-12-09 measurement of one attached client moved its low water by 3.1 KB.
 CONFIG_EQIVA_SERVE_WS_ROUTE=y

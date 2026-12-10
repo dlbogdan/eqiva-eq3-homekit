@@ -1,40 +1,69 @@
-# Bench board: Unexpected Maker ProS3 (bare ESP32-S3, 16 MB quad flash, 8 MB
-# quad PSRAM). Quad, not octal: Unexpected Maker's PSRAM reference lists the
-# ProS3's 8 MB PSRAM as Quad, and configuring it as octal aborts boot with
-# "octal_psram: PSRAM chip is not connected, or wrong PSRAM line mode" followed
-# by "Failed to init external RAM". GPIO35-37 are free on this board as a
-# result, unlike an octal-PSRAM module.
-CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
-CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
-# Upstream's 4 MB layout leaves 1% free in the app partition with Bluetooth
-# enabled; this board gets its own table. See with_ota_16mb.csv for the
-# OTA-compatibility caveat.
-CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="with_ota_16mb.csv"
+# ESP32-S3 target policy, shared by every S3 board profile.
+#
+# This layer is read by build-tinys3 and build-pros3 alike (see
+# scripts/_eq3_profiles.sh, which names the layer set for each profile, and
+# docs/eqiva/PROFILES.md for why that has to be explicit). Rule for this file: a
+# symbol belongs here if it follows from the SoC or from the memory policy, and
+# belongs in sdkconfig.defaults.<board> if it follows from what is bolted to the
+# board. Flash size and partition table are the latter, so they are not here.
+#
+# Bench board for this target: Unexpected Maker ProS3 (bare ESP32-S3, 16 MB quad
+# flash, 8 MB quad PSRAM) and Unexpected Maker TinyS3 (ESP32-S3FN8, 8 MB flash,
+# 8 MB quad PSRAM).
+#
+# Quad, not octal: Unexpected Maker's PSRAM reference lists the ProS3's 8 MB
+# PSRAM as Quad, and configuring it as octal aborts boot with "octal_psram: PSRAM
+# chip is not connected, or wrong PSRAM line mode" followed by "Failed to init
+# external RAM". GPIO35-37 are free on the ProS3 as a result, unlike an
+# octal-PSRAM module.
 
-# PSRAM is enabled to give the NimBLE + Wi-Fi + HomeSpan combination headroom.
-# The policy below sends the radio, TCP/IP and crypto stacks into it and keeps
-# everything else, including every small allocation, in internal RAM. Which
-# allocations actually leave internal RAM is measured, not assumed
-# (docs/eqiva/BENCH.md "Memory": internalTotal, psramFree and taskStacks).
+# PSRAM gives the NimBLE + Wi-Fi + HomeSpan combination headroom. The policy
+# below sends the radio, TCP/IP and crypto stacks into it and keeps everything
+# else, including every small allocation, in internal RAM. Which allocations
+# actually leave internal RAM is measured, not assumed (docs/eqiva/BENCH.md
+# "Memory": internalTotal, psramFree and taskStacks).
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_QUAD=y
 CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
 CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
-# See sdkconfig.defaults.tinys3 for the source references behind these four:
-# wifi_malloc/wifi_calloc and LwIP's mem_clib_malloc prefer SPIRAM first under
-# TRY_ALLOCATE_WIFI_LWIP (and that option also makes the Wi-Fi TX buffers
-# static), mbedTLS and the NimBLE host get their own switches, and the 32 KB
-# internal reserve above is the DMA pool esp_psram.c carves back out.
+# See the four source references in the notes below: wifi_malloc/wifi_calloc and
+# LwIP's mem_clib_malloc prefer SPIRAM first under TRY_ALLOCATE_WIFI_LWIP (and
+# that option also makes the Wi-Fi TX buffers static), mbedTLS and the NimBLE host
+# pools get their own switches, and the 32 KB internal reserve above is the DMA
+# pool esp_psram.c carves back out.
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
-# Unexpected Maker S3 Wi-Fi stability workaround, same as sdkconfig.defaults.tinys3:
-# the 15 dBm TX power this family ships with leaves the access point in a state where
-# a station join is unstable (docs/eqiva/BUILD_RECORD.md, ProS3 bring-up: repeated
-# station-join failures at -76 dBm). The ProS3 shows the same behaviour as the TinyS3,
-# so the cap belongs in this layer too, not only in the bench one.
+# Static BSS that IDF is allowed to place in PSRAM (radio and network buffers).
+# Taken on this target because it is the one with PSRAM: on the TinyS3 it has run
+# since 2026-12-09, and it was missing from the ProS3 profile purely because that
+# profile's config file predates the line - nothing measured it away.
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
+# Fail loudly rather than limping if the PSRAM chip is not there. Everything above
+# routes the radio, TCP/IP and TLS allocations to that chip; a board that booted
+# without it would be running a memory policy pointed at hardware that does not
+# exist, which is a worse failure than not booting. Measured present on both S3
+# boards (TinyS3 `psramFree` 8,376,908 B, ProS3 boot log `Found 8MB PSRAM device`,
+# free heap 8,465,643 B).
+#
+# There is no line for this, and that is the point: `SPIRAM_IGNORE_NOTFOUND`
+# depends on `!SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY` (components/esp_psram/
+# Kconfig.spiram.common:51), so choosing BSS-in-PSRAM above makes it unselectable
+# and boot panics if the chip is missing. It also explains two tunings that used to
+# differ between these two profiles with nobody having decided anything: IDF's own
+# help for that option says "when SPIRAM_IGNORE_NOTFOUND is enabled, some WIFI
+# related configs will be set to the default value used when SPIRAM is disabled".
+# The ProS3 profile had BSS-in-PSRAM off, so the option was visible there and the
+# Wi-Fi/LwIP conditionals below resolved one way; the TinyS3 profile had it on and
+# they resolved the other. Both tunings are now pinned in sdkconfig.defaults.
+
+# Unexpected Maker S3 Wi-Fi stability workaround: the 15 dBm TX power this family
+# ships with leaves the access point in a state where a station join is unstable
+# (docs/eqiva/BUILD_RECORD.md, TinyS3 and ProS3 bring-up: repeated station-join
+# failures at -76 dBm).
 CONFIG_EQIVA_WIFI_TX_POWER_15_DBM=y
+
 # Data cache: left at IDF's default 32 KB. Halving it to 16 KB was tried on
 # 2026-12-06 and measured to buy nothing, so it is deliberately NOT set here.
 # Same source, same toolchain, only this option differing: heap_init regions are
@@ -46,10 +75,23 @@ CONFIG_EQIVA_WIFI_TX_POWER_15_DBM=y
 # application-only update cannot fix. See docs/eqiva/BENCH.md, "Measured on the
 # ProS3, 2026-12-06".
 
-# Panic images to the `coredump` partition in with_ota_16mb.csv, read on the host
-# with `idf.py coredump-info`. Same reasoning as sdkconfig.defaults.tinys3.
+# Panic images to the `coredump` partition in the board's own partition table,
+# read on the host with `idf.py coredump-info`, or over HTTP with
+# GET /debug/coredump. What this buys is the 2026-12-05 failure mode (BENCH checks
+# 33/35/40: reboot with no warning line, internal low water 1,068 B) leaving
+# something readable behind. Note that the partition has to exist in the table:
+# an over-the-air app update never rewrites the table at 0x8000, so the TinyS3 in
+# service reports `partitionPresent:false` until it is reflashed over a cable.
 CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
-# And the same pairing, measured there too: without this line the feature costs
-# 17,052 B of internal heap. Keeps both ESP32-S3 layers consistent - one line, the
-# numbers and the IDF caveat are in docs/eqiva/BENCH.md "Memory".
+
+# Paired with the line above, and not optional: measured in docs/eqiva/BENCH.md,
+# coredump with the panic handler in IRAM (the top layer sets
+# ESP_PANIC_HANDLER_IRAM=y, against IDF's default n) costs 17,052 B of internal
+# heap, because components/espcoredump/linker.lf marks every core_dump_* object
+# `noflash` in that case and also pulls esp_flash_api/esp_flash_spi_init out of
+# flash text. With the handler in flash the same feature is free and the total
+# D/IRAM is 143,591 B - 1,196 B below the coredump-off figure - for 19,544 B more
+# flash. Caveat, from IDF's own help for the option: if flash cache is disabled at
+# crash time the handler runs from flash after re-enabling it, which is a small
+# added risk if cache state itself is corrupted.
 CONFIG_ESP_PANIC_HANDLER_IRAM=n

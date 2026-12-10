@@ -39,7 +39,23 @@ CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y
 CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS=y
 CONFIG_ESP_TLS_SERVER_SESSION_TICKETS=y
-CONFIG_ESP_ERR_TO_NAME_LOOKUP=n
+# Error-code names, on for every profile. The ~4 KB of read-only data this costs
+# was the reason it was off, and with it off every esp_err_to_name() in the
+# firmware returns the literal string "UNKNOWN ERROR" for every code. That is not
+# cosmetic in this tree: it made GET /debug/coredump/info's `check` field
+# unreadable (the answer was "UNKNOWN ERROR" where the number is 261,
+# ESP_ERR_NOT_FOUND), it makes a failed rollback confirmation unreportable, and it
+# silently disables a live branch in ws_send_task, which decides what to do with a
+# masked frame by strstr() on the name of the error (WebServerManager.cpp) and so
+# was taking the ESP_FAIL path only. The behaviour of that branch was therefore
+# target-dependent: on for whatever turned the table on, dead otherwise.
+#
+# On 2026-12-10 this moved from sdkconfig.defaults.tinys3, where it had been
+# taken for one board, to here, so all three profiles run the same code path.
+# Cost, measured: 4,096 B is IDF's estimate for the table; the classic target has
+# 48,256 B of its app slot free, which is where this decision actually has to be
+# paid for. See docs/eqiva/PROFILES.md.
+CONFIG_ESP_ERR_TO_NAME_LOOKUP=y
 CONFIG_SPI_SLAVE_ISR_IN_IRAM=n
 CONFIG_SPI_MASTER_IN_IRAM=y
 CONFIG_ETH_SPI_ETHERNET_DM9051=y
@@ -61,13 +77,39 @@ CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
 CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
 CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
 CONFIG_ESP_WIFI_DYNAMIC_RX_MGMT_BUFFER=y
+# Pinned, not left to the default, because the default is conditional and moved
+# two profiles apart on its own. components/esp_wifi/Kconfig gives this a default
+# of 6 normally and 16 when (SPIRAM_TRY_ALLOCATE_WIFI_LWIP &&
+# !SPIRAM_IGNORE_NOTFOUND) - so the two S3 profiles silently wanted different
+# values from each other and from the classic target, with nothing in any layer
+# saying so: the TinyS3 and the classic board were running 6 while the ProS3's own
+# config file carried IDF's PSRAM-conditional 16. 6 is the value both the door
+# board's config and the classic target carry today, so that is what is written
+# here for all three.
+# Raising it is a radio change to measure on the door board, not a hygiene change
+# to slip into a sync.
+CONFIG_ESP_WIFI_RX_BA_WIN=6
 CONFIG_FREERTOS_HZ=1000
+# IDF's own value when coredump-to-flash in ELF format is enabled (which the S3
+# profiles enable and the classic target cannot, for want of room in
+# with_ota_4mb.csv), pinned here so all three run the same interrupt stack rather
+# than 2,096 on one target and 1,536 on another. Costs the classic target 560 B of
+# internal heap, which is nothing against its 275,392 B total; the ISR stack is not
+# one of the tasks /eqiva/status reports, so the larger value also removes a margin
+# that cannot be measured, which is the direction this tree goes in generally.
+CONFIG_FREERTOS_ISR_STACKSIZE=2096
 CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
 CONFIG_IEEE802154_ENABLED=n
 CONFIG_LOG_VERSION_2=y
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 CONFIG_LOG_COLORS=y
 CONFIG_LWIP_MAX_SOCKETS=16
+# Pinned for the same reason as the Wi-Fi Rx window above, and by the same
+# conditional: components/lwip/Kconfig defaults this to 4 normally and to 0 when
+# (SPIRAM_TRY_ALLOCATE_WIFI_LWIP && !SPIRAM_IGNORE_NOTFOUND), which left the ProS3
+# at 0 and the other two profiles at 4 with no layer naming the difference. 4 is
+# what both boards that are actually in use carry.
+CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=4
 CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
 CONFIG_MBEDTLS_DYNAMIC_FREE_CONFIG_DATA=y
 CONFIG_MBEDTLS_SSL_KEEP_PEER_CERTIFICATE=n
@@ -110,6 +152,17 @@ CONFIG_ESP_RMAKER_SNTP_SERVER_NAME=""
 CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT=y
 CONFIG_ARDUINO_LOOP_STACK_SIZE=6144
 CONFIG_DDK_PROTOCOL_HOMEKEY=y
+# Panic handler in internal RAM: kept here for the classic target, and overridden
+# to n by sdkconfig.defaults.esp32s3 for the two S3 profiles. The S3 side is a
+# measured pairing, not a style choice: with coredump-to-flash on and the handler
+# in IRAM, components/espcoredump/linker.lf forces every core_dump_* object into
+# internal RAM and costs 17,052 B of heap (docs/eqiva/BENCH.md, "Memory"). The
+# classic target has nothing to pay for and no partition to pay it into -
+# with_ota_4mb.csv leaves 16,384 B of the 4 MB layout spare, which cannot hold a
+# coredump image - so there the handler's only job is a readable register dump on
+# the serial console, and IRAM is what keeps that working when the crash itself is
+# a cache or heap failure. The divergence is therefore the partition table's, not
+# a preference.
 CONFIG_ESP_PANIC_HANDLER_IRAM=y
 CONFIG_ESP_TIMER_IN_IRAM=y
 CONFIG_ESP_SYSTEM_IN_IRAM=y
