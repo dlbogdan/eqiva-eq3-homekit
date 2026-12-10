@@ -53,6 +53,8 @@ verified on a real door and the outstanding actuation and status fixes, see the
 The bench targets are **ESP32-S3** (8 MB TinyS3 or 16 MB) and **classic ESP32**
 (4 MB, using `with_ota_4mb.csv`). The pinned HomeSpan submodule contains the HAP
 output changes that let the classic build fit with Bluetooth enabled.
+See [RAM and flash savings](docs/eqiva/MEMORY_OPTIMIZATIONS.md) for the changes
+shared by both targets, TinyS3-specific PSRAM settings, and measured results.
 
 ## Getting Started
 
