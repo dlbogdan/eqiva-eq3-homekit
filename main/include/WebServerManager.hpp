@@ -200,6 +200,19 @@ private:
   static esp_err_t handleSetupReady(httpd_req_t *req);
   static esp_err_t handleWifiScan(httpd_req_t *req);
 
+#if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH && CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF
+  // The crash report, over HTTP: the ELF the panic handler leaves in the coredump
+  // partition, what IDF reads out of it, and a way to clear it once it is collected.
+  // Only where coredump-to-flash in ELF format exists, so the classic target, whose
+  // app slot has 4 % left, carries none of it.
+  static esp_err_t handleCoredumpInfo(httpd_req_t *req);
+  static esp_err_t handleCoredump(httpd_req_t *req);
+  static esp_err_t handleCoredumpErase(httpd_req_t *req);
+#endif
+
+  // The cheap status read, meant to be polled every few seconds. See the handler.
+  static esp_err_t handleWatch(httpd_req_t *req);
+
   // ------------------------------------------------------------------------
   // Core Internal Methods
   // ------------------------------------------------------------------------
@@ -270,6 +283,12 @@ private:
   size_t m_wsBroadcastBytes{0};
   std::atomic<uint16_t> wsBacklogSize{0};
   std::atomic<uint64_t> m_wsFrameDropped{0};
+  // WebSocket sockets held now, and sockets dropped since boot. Counted instead of
+  // logged, because the code that notices a vanished socket runs on the task with the
+  // smallest stack here (see removeWebSocketClient), and reported on /eqiva/status
+  // because a client closing abnormally is the trigger that takes that task deep.
+  std::atomic<uint32_t> m_wsClientsCount{0};
+  std::atomic<uint32_t> m_wsClientsRemoved{0};
   uint64_t m_lastReportedWsFrameDropped{0};
   std::atomic<bool> m_otaInProgress{false};
   // Milliseconds (esp_timer time) of the last request served; 0 until the first.

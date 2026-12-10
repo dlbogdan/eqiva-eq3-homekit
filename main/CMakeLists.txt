@@ -5,7 +5,8 @@ idf_component_register(SRCS "main.cpp" "app_events.cpp" "app_event_loop.cpp" "Co
                     "NvsSecEarlyInit.cpp" "EqivaStore.cpp" "EqivaController.cpp" "MemReport.cpp"
                     INCLUDE_DIRS "include"
                     PRIV_REQUIRES HomeSpan pn532_hal pn7160 DigitalDoorKey esp_https_server mqtt libsodium
-                    msgpack-c json loggable loggable_espidf esp_wifi dns_server esp_driver_gpio nvs_sec_provider eqiva eqiva_ble)
+                    msgpack-c json loggable loggable_espidf esp_wifi dns_server esp_driver_gpio nvs_sec_provider eqiva eqiva_ble
+                    espcoredump)
 
 if(CONFIG_NVS_SEC_KEY_PROTECT_USING_FLASH_ENC)
     target_link_libraries(${COMPONENT_LIB} PRIVATE "-u nvs_sec_early_init")

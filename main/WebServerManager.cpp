@@ -25,11 +25,13 @@
 #include "cJSON.h"
 #include "config.hpp"
 #include "esp_chip_info.h"
+#include "esp_core_dump.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_log_level.h"
+#include "esp_partition.h"
 #include "esp_wifi.h"
 #include "eth_structs.hpp"
 #include "eventStructs.hpp"
@@ -352,11 +354,18 @@ void WebServerManager::begin() {
   }
 BaseType_t task;
     m_wsTaskGone.store(false);
+    // 6,144 B, not 4,096. Measured on the door board (2026-12-10, same boot, one
+    // variable at a time): fresh boot with no client ever attached, 1,112 B of this
+    // task's stack still unused; one clean 10 s log client, no change; three clients
+    // killed mid-stream, 712 B left - 312 B under this tree's own 1,024 B floor, the
+    // state memdiag's guard names as the one that preceded the 2026-12-05 panic. The
+    // failed-send branch is the deepest path the task has, so the stack has to cover
+    // that, not the ordinary one. 6,144 B leaves 2,760 B clear of the measured worst.
 #ifndef CONFIG_FREERTOS_UNICORE
-    task = xTaskCreatePinnedToCore(ws_send_task, "ws_send_task", 4096, this, 2,
+    task = xTaskCreatePinnedToCore(ws_send_task, "ws_send_task", 6144, this, 2,
                       &m_wsTaskHandle, 1);
 #else
-    task = xTaskCreate(ws_send_task, "ws_send_task", 4096, this, 2,
+    task = xTaskCreate(ws_send_task, "ws_send_task", 6144, this, 2,
                       &m_wsTaskHandle);
 #endif
   if (task != pdPASS) {
@@ -594,6 +603,22 @@ void WebServerManager::setupRoutes() {
       {"/eqiva/webassets", HTTP_GET, handleWebAssets, this},
 
       {"/setup/ready", HTTP_GET, handleSetupReady, this},
+
+#if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH && CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF
+      // The crash report. A board in a sealed door has no cable, and until now the
+      // panic backtrace went only to the console, so every crash discussion in
+      // docs/eqiva/BENCH.md had to reason from heap figures instead of the fault
+      // itself. The panic handler already writes a full ELF coredump to the
+      // `coredump` partition (CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH, 256 KiB in
+      // with_ota_8mb.csv); nothing read it back. These three routes serve it, describe
+      // it, and clear it once it has been collected, so the next crash is unambiguous.
+      {"/debug/coredump", HTTP_GET, handleCoredump, this},
+      {"/debug/coredump", HTTP_DELETE, handleCoredumpErase, this},
+      {"/debug/coredump/info", HTTP_GET, handleCoredumpInfo, this},
+#endif
+      // The cheap half of watching this board, for a poll that runs every few seconds.
+      // See the handler for why this exists separately from /eqiva/status.
+      {"/debug/watch", HTTP_GET, handleWatch, this},
 
       // Catch-all (must be last)
       {"/*", HTTP_GET, handleRootOrHash, this}};
@@ -1685,6 +1710,303 @@ esp_err_t WebServerManager::handleSetupReady(httpd_req_t *req) {
   return httpd_resp_send(req, nullptr, 0);
 }
 
+#if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH && CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF
+namespace {
+// Bounds of the ELF image inside the region IDF wrote to the coredump partition.
+//
+// What sits in that region is IDF's own header, then the ELF image, then a trailing
+// CRC. esp_core_dump_image_get() reports the whole region, and only the ELF in the
+// middle is what `idf.py coredump-info` reads, so its bounds are taken from the ELF
+// itself: find the magic, then the largest (p_offset + p_filesz) over the program
+// headers is where the image ends. IDF's own core_dump_header_t is deliberately not
+// used - it is private to the component and its layout has moved between versions.
+// The ELF fields are addressed by byte offset because ELF32 fixes them, while the
+// host's <elf.h> and IDF's internal elf.h disagree on the member names. p_offset
+// counts from the magic, not from the start of the partition.
+bool coredumpElfBounds(const esp_partition_t *part, size_t region, size_t *offset, size_t *length) {
+  uint8_t head[512] = {0};
+  if (esp_partition_read(part, 0, head, sizeof head) != ESP_OK) {
+    return false;
+  }
+  size_t magic = 0;
+  bool found = false;
+  for (size_t i = 0; i + 4 <= sizeof head; i++) {
+    if (head[i] == 0x7f && head[i + 1] == 'E' && head[i + 2] == 'L' && head[i + 3] == 'F') {
+      magic = i;
+      found = true;
+      break;
+    }
+  }
+  if (!found || magic + 54 > sizeof head) {
+    return false;  // the ELF header would not be inside what was read
+  }
+  uint32_t phoff = 0;
+  uint16_t phnum = 0;
+  std::memcpy(&phoff, head + magic + 28, sizeof phoff);  // e_phoff
+  std::memcpy(&phnum, head + magic + 42, sizeof phnum);  // e_phnum
+  if (phnum == 0 || phnum > 64 || magic + phoff + (size_t)phnum * 56 > region) {
+    return false;
+  }
+  size_t end = 0;
+  for (uint16_t i = 0; i < phnum; i++) {
+    uint8_t phdr[56] = {0};
+    if (esp_partition_read(part, (uint32_t)(magic + phoff + (size_t)i * sizeof phdr), phdr, sizeof phdr) != ESP_OK) {
+      return false;
+    }
+    uint32_t poff = 0;
+    uint32_t filesz = 0;
+    std::memcpy(&poff, phdr + 4, sizeof poff);       // p_offset
+    std::memcpy(&filesz, phdr + 16, sizeof filesz);  // p_filesz
+    if ((size_t)poff + filesz > end) {
+      end = (size_t)poff + filesz;
+    }
+  }
+  if (end == 0 || magic + end > region) {
+    return false;
+  }
+  *offset = magic;
+  *length = end;
+  return true;
+}
+}  // namespace
+
+esp_err_t WebServerManager::handleCoredumpInfo(httpd_req_t *req) {
+  WebServerManager *instance = getInstance(req);
+  if (!instance->basicAuth(req)) {
+    return sendAuthFailure(req);
+  }
+
+  const esp_partition_t *part =
+      esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, nullptr);
+  const esp_err_t check = esp_core_dump_image_check();
+  size_t flashAddr = 0;
+  size_t region = 0;
+  if (esp_core_dump_image_get(&flashAddr, &region) != ESP_OK) {
+    region = 0;
+  }
+
+  JsonBuilder response = JsonBuilder::object();
+  // esp_core_dump_image_check() recomputes the CRC over the region, so `false` here
+  // means either no dump or a dump that does not match its own checksum; `check` says
+  // which, and the difference matters: a truncated dump is a flash problem, not an
+  // absence of crashes.
+  response.addBool("present", check == ESP_OK);
+  response.addString("check", esp_err_to_name(check));
+  response.addNumber("checkCode", (int)check);
+  response.addNumber("regionBytes", (double)region);
+  response.addString("partition", part != nullptr ? part->label : "not found");
+  response.addBool("partitionPresent", part != nullptr);
+  if (part != nullptr) {
+    response.addNumber("partitionBytes", (double)part->size);
+    response.addNumber("partitionAddress", (double)part->address);
+  }
+  // The table that is really in this flash, not the one the image was built with:
+  // an update writes an app slot only, never the table at 0x8000, so a board
+  // updated over the air keeps whatever layout its last cable flash wrote. That is
+  // how a board ends up running an app built for a `coredump` partition it does not
+  // have, with the panic handler finding nowhere to write (docs/eqiva/BUILD_RECORD.md
+  // records exactly that on another bench board). Without this list, an absent
+  // coredump partition and an empty one look identical from here.
+  response.withArray("partitions", [&](JsonBuilder &list) {
+    esp_partition_iterator_t it =
+        esp_partition_find(ESP_PARTITION_TYPE_ANY, ESP_PARTITION_SUBTYPE_ANY, nullptr);
+    for (; it != nullptr; it = esp_partition_next(it)) {
+      const esp_partition_t *row = esp_partition_get(it);
+      if (row == nullptr) {
+        continue;
+      }
+      JsonBuilder item = JsonBuilder::object();
+      item.addString("label", row->label);
+      item.addNumber("address", (double)row->address);
+      item.addNumber("bytes", (double)row->size);
+      list.addItemToArray(std::move(item).release());
+    }
+    esp_partition_iterator_release(it);
+  });
+  size_t elfOff = 0;
+  size_t elfLen = 0;
+  const bool located = part != nullptr && coredumpElfBounds(part, region, &elfOff, &elfLen);
+  response.addBool("elfLocated", located);
+  if (located) {
+    response.addNumber("elfBytes", (double)elfLen);
+  }
+
+  if (check == ESP_OK) {
+    // IDF's own read of the ELF notes: the task that faulted, the PC, the backtrace it
+    // unwound on the device, and the SHA of the image that crashed. That SHA is what
+    // makes a decode checkable from the far end: the host compares it against the ELF
+    // its build produced, so a backtrace is never read as belonging to a firmware it
+    // did not come from - which is the trap when a board is one build behind the tree.
+    esp_core_dump_summary_t *summary =
+        static_cast<esp_core_dump_summary_t *>(calloc(1, sizeof(esp_core_dump_summary_t)));
+    if (summary != nullptr && esp_core_dump_get_summary(summary) == ESP_OK) {
+      response.addString("crashTask", summary->exc_task);
+      response.addNumber("crashPc", (double)summary->exc_pc);
+      response.addNumber("coreDumpVersion", (double)summary->core_dump_version);
+      response.addString("crashImageSha256", reinterpret_cast<const char *>(summary->app_elf_sha256));
+      response.addBool("backtraceCorrupted", summary->exc_bt_info.corrupted);
+      const size_t capacity = sizeof summary->exc_bt_info.bt / sizeof summary->exc_bt_info.bt[0];
+      const size_t depth = summary->exc_bt_info.depth < capacity ? summary->exc_bt_info.depth : capacity;
+      std::string trace;
+      for (size_t i = 0; i < depth; i++) {
+        char pc[12];
+        snprintf(pc, sizeof pc, "%s0x%08lx", i == 0 ? "" : " ", (unsigned long)summary->exc_bt_info.bt[i]);
+        trace += pc;
+      }
+      response.addString("backtrace", trace.c_str());
+    }
+    free(summary);
+
+    // The panic handler's own first line, kept as a note in the dump: which exception,
+    // and on which core. It answers "what kind of crash" without opening the ELF.
+    char reason[256] = {0};
+    if (esp_core_dump_get_panic_reason(reason, sizeof reason) == ESP_OK && reason[0] != '\0') {
+      response.addString("panicReason", reason);
+    }
+  }
+
+  response.addBool("success", true);
+  httpd_resp_set_type(req, "application/json");
+  const std::string rendered = response.toStringUnformatted();
+  return httpd_resp_send(req, rendered.c_str(), rendered.length());
+}
+
+esp_err_t WebServerManager::handleCoredump(httpd_req_t *req) {
+  WebServerManager *instance = getInstance(req);
+  if (!instance->basicAuth(req)) {
+    return sendAuthFailure(req);
+  }
+
+  const esp_err_t check = esp_core_dump_image_check();
+  if (check == ESP_ERR_NOT_FOUND) {
+    return sendJsonError(req, "No coredump in flash: no crash since the last erase", "404 Not Found");
+  }
+  if (check != ESP_OK) {
+    return sendJsonError(req,
+                         std::string("The stored coredump failed its own checksum: ") +
+                             esp_err_to_name(check) + " (" + std::to_string((int)check) + ")",
+                         "500 Internal Server Error");
+  }
+
+  const esp_partition_t *part =
+      esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, nullptr);
+  size_t flashAddr = 0;
+  size_t region = 0;
+  if (part == nullptr || esp_core_dump_image_get(&flashAddr, &region) != ESP_OK) {
+    return sendJsonError(req, "The coredump partition is not readable", "500 Internal Server Error");
+  }
+  size_t elfOff = 0;
+  size_t elfLen = 0;
+  if (!coredumpElfBounds(part, region, &elfOff, &elfLen)) {
+    return sendJsonError(req, "No ELF image located inside the coredump region", "500 Internal Server Error");
+  }
+
+  // Mapped rather than copied. The dump is up to a quarter of a megabyte and internal
+  // RAM is the resource every other change in this tree fights over; mapping is the
+  // same read esp_core_dump_get_summary() performs, and it costs no heap at all.
+  const void *mapped = nullptr;
+  esp_partition_mmap_handle_t handle = 0;
+  if (esp_partition_mmap(part, 0, region, ESP_PARTITION_MMAP_DATA, &mapped, &handle) != ESP_OK) {
+    return sendJsonError(req, "Could not map the coredump partition", "500 Internal Server Error");
+  }
+  httpd_resp_set_type(req, "application/octet-stream");
+  httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"coredump.elf\"");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  const esp_err_t sent = httpd_resp_send(req, static_cast<const char *>(mapped) + elfOff, (int)elfLen);
+  esp_partition_munmap(handle);
+  if (sent != ESP_OK) {
+    // A client that hangs up mid-transfer is the normal case when a watcher pulls
+    // this over a weak link, so it is recorded rather than treated as a fault.
+    ESP_LOGW(TAG, "Coredump transfer did not complete (%s), %zu B offered from %s",
+             esp_err_to_name(sent), elfLen, part->label);
+  } else {
+    ESP_LOGI(TAG, "Served the crash report: %zu B of ELF from '%s' (region %zu B)", elfLen, part->label, region);
+  }
+  return sent;
+}
+
+esp_err_t WebServerManager::handleCoredumpErase(httpd_req_t *req) {
+  WebServerManager *instance = getInstance(req);
+  if (!instance->basicAuth(req)) {
+    return sendAuthFailure(req);
+  }
+  // Erasing is the collector's job once a dump is safely on a host: with it left in
+  // place, the next crash is indistinguishable from the one already fetched. It is a
+  // DELETE rather than a GET for exactly that reason - a poll must never destroy it.
+  const esp_err_t err = esp_core_dump_image_erase();
+  // Name and number: the name depends on CONFIG_ESP_ERR_TO_NAME_LOOKUP, which the
+  // top config layer turns off and this board's profile turns back on.
+  ESP_LOGW(TAG, "Coredump erased over HTTP: %s (%d)", esp_err_to_name(err), (int)err);
+
+  JsonBuilder response = JsonBuilder::object();
+  response.addBool("erased", err == ESP_OK);
+  response.addString("result", esp_err_to_name(err));
+  response.addBool("success", err == ESP_OK);
+  httpd_resp_set_type(req, "application/json");
+  if (err != ESP_OK) {
+    httpd_resp_set_status(req, "500 Internal Server Error");
+  }
+  const std::string rendered = response.toStringUnformatted();
+  return httpd_resp_send(req, rendered.c_str(), rendered.length());
+}
+#endif
+
+esp_err_t WebServerManager::handleWatch(httpd_req_t *req) {
+  WebServerManager *instance = getInstance(req);
+  if (!instance->basicAuth(req)) {
+    return sendAuthFailure(req);
+  }
+  if (!instance->m_eqivaController) {
+    return sendJsonError(req, "EQIVA controller is not running", "503 Service Unavailable");
+  }
+
+  // A status read asked of this board several times a minute is not free, and the
+  // expensive part of /eqiva/status is not the numbers - it is the per-task stack
+  // table, which enumerates every task on the board (uxTaskGetSystemState, in
+  // main/MemReport.cpp) and renders a row for each of them. So anything watching this
+  // board asks here for the reset decision, the lock state, the memory watermarks and
+  // the counters, and takes the full task table from /eqiva/status once a minute and
+  // after an event. Everything below comes out of the controller's own snapshot, so
+  // answering costs no measurement work beyond building the JSON.
+  const EqivaController::Snapshot snap = instance->m_eqivaController->snapshot();
+
+  JsonBuilder response = JsonBuilder::object();
+  response.addNumber("bootId", instance->m_eqivaController->bootId());
+  const esp_reset_reason_t why = esp_reset_reason();
+  response.addString("resetReason", resetReasonName(why));
+  response.addBool("resetUnexpected", resetReasonUnexpected(why));
+  response.addBool("calibrationNeeded", snap.calibrationNeeded);
+  response.addString("calibrationReason", snap.calibrationReason.c_str());
+  response.addNumber("calibrationUnknownReads", snap.calibrationUnknownReads);
+  response.addNumber("verifiedState", snap.verifiedState);
+  response.addBool("linkUp", snap.linkUp);
+  response.addBool("bleHostUp", snap.bleHostUp);
+  response.addNumber("jobQueueBacklog", snap.jobQueueBacklog);
+  response.addNumber("lastJobAgeMs", snap.lastJobAgeMs);
+  response.withObject("counters", [&](JsonBuilder &counters) {
+    counters.addNumber("jobsRun", snap.jobsRun);
+    counters.addNumber("jobsFailed", snap.jobsFailed);
+    counters.addNumber("jobsDropped", snap.jobsDropped);
+    counters.addNumber("commandsSent", snap.commandsSent);
+    counters.addNumber("writesSkipped", snap.writesSkipped);
+  });
+  response.withObject("memory", [&](JsonBuilder &memory) {
+    memory.addNumber("internalFree", snap.heapInternalFree);
+    memory.addNumber("internalLargestBlock", snap.heapInternalLargest);
+    memory.addNumber("internalLowWater", snap.heapInternalLowWater);
+    memory.addNumber("workerStackFreeBytes", snap.workerStackFreeBytes);
+  });
+  // The pair that decides whether ws_send_task's failed-send path was in play when the
+  // board reset: was a socket attached, and had one of them vanished.
+  response.addNumber("wsClients", instance->m_wsClientsCount.load(std::memory_order_relaxed));
+  response.addNumber("wsClientsRemoved", instance->m_wsClientsRemoved.load(std::memory_order_relaxed));
+
+  response.addBool("success", true);
+  httpd_resp_set_type(req, "application/json");
+  const std::string rendered = response.toStringUnformatted();
+  return httpd_resp_send(req, rendered.c_str(), rendered.length());
+}
+
 esp_err_t WebServerManager::handleCaptivePortal(httpd_req_t *req) {
   // Logged on each change of answer, and not per request: iOS probes every ~40 s
   // while it is attached, so this is the trace of what the phone thought of the
@@ -2397,12 +2719,12 @@ void WebServerManager::addWebSocketClient(int fd) {
       [fd](const std::unique_ptr<WsClient> &c) { return c->fd == fd; });
   if (it == m_wsClients.end()) {
     m_wsClients.emplace_back(std::make_unique<WsClient>(fd));
+    m_wsClientsCount.store(static_cast<uint32_t>(m_wsClients.size()), std::memory_order_relaxed);
   }
 }
 
 void WebServerManager::removeWebSocketClient(int fd) {
   bool stopTimer = false;
-  size_t remaining = 0;
   bool removed = false;
   {
     std::scoped_lock lock(m_wsClientsMutex);
@@ -2411,14 +2733,23 @@ void WebServerManager::removeWebSocketClient(int fd) {
         [fd](const std::unique_ptr<WsClient> &c) { return c->fd == fd; });
     if (it != m_wsClients.end()) {
       m_wsClients.erase(it);
-      remaining = m_wsClients.size();
+      m_wsClientsCount.store(static_cast<uint32_t>(m_wsClients.size()), std::memory_order_relaxed);
       stopTimer = m_wsClients.empty();
       removed = true;
     }
   }
+  // Counted, not logged. One of this function's callers is ws_send_task, on the branch
+  // taken when a send failed - a socket that closed abnormally - and that branch is the
+  // deepest thing the task does. Measured on the door board, 2026-12-10, on one boot:
+  // fresh boot with no client ever attached, 1,112 B of the task's stack still unused;
+  // one clean 10 s log client, no change at all; three clients killed mid-stream, 712 B
+  // left. A stack line here therefore formatted itself and fed the log sinkers - which
+  // queue another WebSocket frame - on the task with the least stack on the board. The
+  // same fact is now readable on /eqiva/status as wsClients/wsClientsRemoved, which is
+  // also what the watcher needs: whether a socket was attached, and whether one had just
+  // vanished, when the board reset.
   if (removed) {
-    ESP_LOGI(TAG, "Removed WebSocket client fd=%d, remaining: %zu", fd,
-             remaining);
+    m_wsClientsRemoved.fetch_add(1, std::memory_order_relaxed);
   }
   if (stopTimer && m_statusTimer && esp_timer_is_active(m_statusTimer)) {
     esp_timer_stop(m_statusTimer);
@@ -3514,6 +3845,11 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
   // nothing restarts it, looks from here exactly like a lock that is out of range.
   response.addBool("bleHostUp", snap.bleHostUp);
   response.addNumber("jobQueueBacklog", snap.jobQueueBacklog);
+  // WebSocket traffic state, reported rather than logged: an abnormally closed socket
+  // is what drives ws_send_task into its failed-send path, so "was a client attached,
+  // and had one just vanished" is the pair that decides whether a reset was that path.
+  response.addNumber("wsClients", instance->m_wsClientsCount.load(std::memory_order_relaxed));
+  response.addNumber("wsClientsRemoved", instance->m_wsClientsRemoved.load(std::memory_order_relaxed));
   response.addNumber("lastJobAgeMs", snap.lastJobAgeMs);
   if (snap.followUpInMs != 0) {
     // The worker already decided it needs to look at the lock again; showing the

@@ -13,6 +13,7 @@
 #include <esp_wifi.h>
 #include <esp_heap_caps.h>
 #include <esp_netif.h>
+#include <esp_ota_ops.h>
 #include <esp_timer.h>
 #include <nvs.h>
 #include "dns_server.h"
@@ -854,6 +855,47 @@ static void link_up_housekeeping(void)
   }
 }
 
+/**
+ * @brief Keep the image this boot is running, once it has proved it serves HTTP.
+ *
+ * CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y arms every over-the-air update: the new
+ * image starts in ESP_OTA_IMG_PENDING_VERIFY and stays there until the app says it
+ * works. Nothing in this tree ever said so, so a successfully flashed image stayed
+ * pending for its whole life and every reboot counted against
+ * CONFIG_BOOTLOADER_APP_MAX_RETRY_COUNT (IDF's default, 10) - after which the
+ * bootloader puts the previous slot back on its own, over the network, with nothing
+ * to see it. On a board that crashes as often as this one (docs/eqiva/BENCH.md), a
+ * fix aimed at the crashes therefore quietly uninstalls itself during them, and the
+ * board ends up running firmware without the endpoint that was added to diagnose it.
+ *
+ * Confirmed where the web server has just started, which is the case rollback is
+ * actually meant to catch: an image that boots but cannot serve anything. HomeSpan's
+ * own rollback call (components/HomeSpan/upstream/src/HomeSpan.cpp) is a separate
+ * path, gated on its OTA_REQUIRED marker, and is not involved.
+ */
+static void confirm_running_image(void)
+{
+  static std::atomic<bool> done{false};
+  if (done.exchange(true)) {
+    return;
+  }
+  const esp_partition_t *running = esp_ota_get_running_partition();
+  esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+  if (running == nullptr || esp_ota_get_state_partition(running, &state) != ESP_OK) {
+    // No otadata record for this slot: nothing is armed, so there is nothing to cancel.
+    return;
+  }
+  if (state == ESP_OTA_IMG_PENDING_VERIFY) {
+    ESP_LOGW("Main", "Cancelling the rollback armed for '%s': this image serves its web server.",
+             running->label);
+  }
+  const esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+  if (err != ESP_OK) {
+    ESP_LOGE("Main", "Could not confirm the running image (%s); a later reboot may revert to the other slot.",
+             esp_err_to_name(err));
+  }
+}
+
 std::function<void(int)> lambda = [](int status) {
   // HomeSpan reports (connected + 1) / 2, where `connected` counts up across the
   // process's life: the first connection is 1, the next one 2, then 3. Treating only
@@ -865,6 +907,7 @@ std::function<void(int)> lambda = [](int status) {
     // not subscribe MQTT twice or start a second listener on port 80.
     if (!webServerUp.exchange(true)) {
       webServerManager.begin();
+      confirm_running_image();
     }
     if (!mqttUp.exchange(true)) {
       char identifier[18];
