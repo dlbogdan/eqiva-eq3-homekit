@@ -16,8 +16,9 @@
 source "$(dirname "${BASH_SOURCE[0]}")/_eq3_profiles.sh"
 
 # Sets IDF_PATH, IDF_PYTHON_ENV_PATH and PATH from the pinned activation script,
-# and leaves IDF_CMD / VENV_PY set for the caller. EQ3_IDF_EXPORT names the
-# activation script for the pinned IDF version.
+# or - for a hand-set IDF_PATH - from a probe of the two known Python-env layouts
+# plus export.sh, and leaves IDF_CMD / VENV_PY set for the caller. EQ3_IDF_EXPORT
+# names the activation script for the pinned IDF version.
 eq3_idf_env() {
   local idf_export=${EQ3_IDF_EXPORT:-$HOME/.espressif/tools/activate_idf_v5.5.5.sh}
 
@@ -51,6 +52,25 @@ eq3_idf_env() {
   # (`eqiva-bolt-decide-2026-12-05-12` on app1), started the build, and failed there.
   # IDF's `export.sh` sets the rest of what idf.py needs and is sourceable, unlike
   # the install.sh-generated activate script above, so it is the fallback here.
+  #
+  # export.sh has a second, quieter trap of the same kind: idf_tools.py resolves
+  # the Python environment from IDF_PYTHON_ENV_PATH or from the install default
+  # (~/.espressif/python_env/idf<ver>_py<ver>_env) and fatals when neither
+  # exists, which lands in the build log as ".../bin/python doesn't exist! Please
+  # run the install script". A tree whose IDF was installed beside its Python
+  # environment - $IDF_PATH/../python_env, this machine's layout - hits exactly
+  # that. Measured 2026-12-11: ota-eq3.sh --target pico32 announced the build and
+  # died in that check, while a working py3.12 env (esptool 4.14.0) sat one
+  # directory up from IDF_PATH and nothing had pointed at it. Probe the two known
+  # layouts before sourcing export.sh; a hit must be a real executable, and the
+  # VENV_PY resolution below re-checks it anyway.
+  if [ -z "${IDF_PYTHON_ENV_PATH:-}" ] && [ -n "${IDF_PATH:-}" ]; then
+    local env_cand
+    for env_cand in "${IDF_PATH%/*}/python_env" "$HOME"/.espressif/python_env/idf*_env; do
+      [ -x "$env_cand/bin/python" ] && { export IDF_PYTHON_ENV_PATH=$env_cand; break; }
+    done
+  fi
+
   if [ -n "${IDF_PATH:-}" ] && [ -f "$IDF_PATH/tools/idf.py" ] && [ -f "$IDF_PATH/export.sh" ]; then
     local missing='' tool
     for tool in cmake ninja; do
