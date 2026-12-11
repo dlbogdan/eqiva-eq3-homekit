@@ -2989,9 +2989,11 @@ namespace {
 
 /**
  * Ceiling for one web asset pushed through /ota/file. The largest file in the
- * bundle is 83,472 B (vendor-B_jk2DRW.js.gz, measured 2026-12-06) and the whole
- * partition is 917,504 B, so 256 KB is room to grow without letting a client
- * fill the web partition one file at a time.
+ * bundle is 57,969 B (components-P64Lo1-n.js.gz, measured 2026-12-11: since
+ * jsQR moved to its own 46,365 B lazy chunk, vendor fell from the 83,472 B
+ * that was the largest at the 2026-12-06 measurement to 38,315 B) and the
+ * whole partition is 917,504 B, so 256 KB is room to grow without letting a
+ * client fill the web partition one file at a time.
  */
 constexpr size_t kMaxAssetBytes = 256 * 1024;
 
