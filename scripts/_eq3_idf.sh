@@ -42,6 +42,27 @@ eq3_idf_env() {
     [ -z "$idf_new_path" ] || PATH="$idf_new_path${idf_sys_path:+:$idf_sys_path}:$PATH"
   fi
 
+  # A half-configured environment is the common way this fails, and it fails late.
+  # IDF_PATH set by hand - inherited from a shell, or exported to run one script -
+  # gives idf.py somewhere to look but leaves cmake, ninja and the xtensa toolchain
+  # off PATH, so idf.py dies with `"cmake" must be available on the PATH` *after*
+  # eq3_build has already announced the build. Measured 2026-12-11:
+  # `ota-eq3.sh --target pico32` got as far as the board's own version check
+  # (`eqiva-bolt-decide-2026-12-05-12` on app1), started the build, and failed there.
+  # IDF's `export.sh` sets the rest of what idf.py needs and is sourceable, unlike
+  # the install.sh-generated activate script above, so it is the fallback here.
+  if [ -n "${IDF_PATH:-}" ] && [ -f "$IDF_PATH/tools/idf.py" ] && [ -f "$IDF_PATH/export.sh" ]; then
+    local missing='' tool
+    for tool in cmake ninja; do
+      command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+    done
+    if [ -n "$missing" ]; then
+      echo "sourcing $IDF_PATH/export.sh for:${missing}" >&2
+      # shellcheck source=/dev/null
+      . "$IDF_PATH/export.sh" >/dev/null 2>&1 || true
+    fi
+  fi
+
   VENV_PY=${IDF_PYTHON_ENV_PATH:+$IDF_PYTHON_ENV_PATH/bin/python}
   [ -n "$VENV_PY" ] && [ -x "$VENV_PY" ] || VENV_PY=$(command -v python3 || true)
   if [ -n "${IDF_PATH:-}" ] && [ -f "$IDF_PATH/tools/idf.py" ] && [ -n "$VENV_PY" ]; then
