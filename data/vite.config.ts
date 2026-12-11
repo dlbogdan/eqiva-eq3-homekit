@@ -45,6 +45,17 @@ export default defineConfig(({ mode }) => {
             minSize: 10000,
             groups: [
               {
+                // jsQR has to stay out of the eagerly-loaded vendor chunk: it is
+                // ~46 kB gzipped, the heaviest dependency here, and only the EQIVA
+                // pairing photo flow reaches it - via the dynamic import in
+                // qrDecode.ts. Without a group of its own the vendor group below
+                // swallows the module back into the static chunk and every page
+                // pays for it, whatever the import site does.
+                name: 'jsqr',
+                test: /node_modules\/jsqr\//,
+                priority: 3,
+              },
+              {
                 name: 'vendor',
                 test: /node_modules/,
                 priority: 2,

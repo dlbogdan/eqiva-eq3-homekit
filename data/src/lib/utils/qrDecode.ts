@@ -1,5 +1,3 @@
-import jsQR from 'jsqr';
-
 /**
  * Turn a phone photo into the text of the QR code it contains.
  *
@@ -8,6 +6,12 @@ import jsQR from 'jsqr';
  * `http://192.168.4.1`, so a continuous camera preview is not available on the
  * page that matters most. What *is* available everywhere is the file input with
  * `capture="environment"`, which hands over the OS camera sheet and a photo.
+ *
+ * The jsQR decoder is a dynamic import, not a static one: measured 2026-12-11
+ * it is 45,735 B gzipped, more than half the vendor chunk and the heaviest
+ * single dependency in the UI, while only this flow needs it. As its own lazy
+ * chunk no other page downloads it; the cost is one extra request, made behind
+ * the camera sheet, the first time someone picks a photo.
  *
  * The photo is downscaled before decoding. An iPhone hands back 4032x3004, and
  * decoding that directly costs seconds and can stall the tab; the QR in that
@@ -28,6 +32,12 @@ export interface QrPhotoResult {
 export class QrImageError extends Error {}
 
 export async function decodeQrFromPhoto(photo: Blob): Promise<QrPhotoResult> {
+  // Start the chunk fetch now so it overlaps the downscale below. The no-op
+  // catch keeps a failed fetch from also surfacing as an unhandled rejection
+  // when image processing throws first; the await still raises it.
+  const decoder = import('jsqr');
+  decoder.catch(() => {});
+
   let bitmap: ImageBitmap;
   try {
     // The browser decodes the container for us, which matters more than it
@@ -58,6 +68,7 @@ export async function decodeQrFromPhoto(photo: Blob): Promise<QrPhotoResult> {
   // jsQR locates the three finder patterns, so a photo rotated by 90, 180 or
   // 270 degrees still decodes. A mirror image does not, which is why the input
   // that feeds this asks for the rear camera.
+  const { default: jsQR } = await decoder;
   const found = jsQR(new Uint8ClampedArray(data.buffer), width, height);
   return { text: found?.data ?? null, width, height };
 }
