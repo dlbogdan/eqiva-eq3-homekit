@@ -2138,3 +2138,68 @@ look but leaves cmake, ninja and the xtensa toolchain off PATH, and it fails
 *after* the board's version check and the build announcement. `_eq3_idf.sh` now
 falls back to sourcing `$IDF_PATH/export.sh` when `cmake` or `ninja` are missing;
 a stripped-environment guard test resolves both.
+
+## The classic bench board took the lazy-jsQR bundle, and the version moved on its own — 2026-12-11
+
+A second OTA the same day moved the bench classic ESP32 (`pico32`/`esp32`, no
+lock registered, `autoActuation=false`) from `eqiva-bolt-decide-2026-12-05-26`
+on `app0` to `eqiva-bolt-decide-2026-12-05-29` on `app1` — the third A/B flip
+demonstrated on this board family. `./scripts/ota-eq3.sh --target pico32
+--host 10.9.30.65 --full-web --yes` was the route: the board held the 6-file,
+166,931 B bundle and every chunk the new build produces has a new name needing
+167,280 B against 95,213 B free, so the per-file route would have met the same
+NOSPC wall the −26 push met mid-flight, with stale chunks left behind besides.
+Erase plus one 262,144 B write left the board holding exactly this build's 7
+files (168,481 B) and zero stale chunks; `webassets-eq3.sh` afterwards exits 0,
+"a web push would move nothing". Both pushes answered
+`{"success":true,"message":"Update Complete"}`, the board came back at the same
+address with 4.9 s of uptime at the first probe, and the app is 1,862,016 of
+1,900,544 B (2 % free). No firmware source changed between the −26 build and
+this one — the commits in between are a script fix (`5f83edc`), the record and
+lock refresh (`f3dab43`), and the web change itself (`d70003e`) — so the image
+differs from the −26 image in its version and build stamps.
+
+- **The split bundle measured on the wire.** Initial page load 166,931 →
+  122,116 B gz (−26.8 %). The jsQR fingerprint ("binarizer") has 0 hits in the
+  served vendor chunk and 0 references in the served `index.html`, while
+  `/assets/jsqr-BI8SJA34.js.gz` answers 200 with its 46,365 B when the pairing
+  photo flow asks for it — and the fetch now overlaps the photo downscale. The
+  UI's own `__VERSION__` reads `d70003e6e6c71770` in the served components
+  chunk. Whole-`dist` grew 1,550 B: the split cuts transfer, not flash, so the
+  classic target's 128 KB littlefs fit problem — the reason `with_ota_4mb.csv`
+  exists — is untouched and stays open. The 256 KB partition now holds 168,481
+  B of content, and the next rename will press the same per-file arithmetic
+  again; `--full-web` remains the route while chunks keep changing names.
+- **The version mechanism, precisely.** IDF v5.5.5's `project()` falls back to
+  `git describe` at *configure* time (the tree's own CMakeLists overrides only
+  for `^dev` describes), and an incremental build never re-runs cmake — that
+  frozen configure-time value is the "stuck" string, and the script's own note
+  names the truncation: `…-29-gd70003e6 -> eqiva-bolt-decide-2026-12-05-29`.
+  The commit moved the counter (N=28 → N=29) and `touch CMakeLists.txt` forced
+  the re-configure; no tag was cut and no waiver was needed. Budget arithmetic,
+  refining check 33's "commits do not move this string": true for the 34-char
+  `eqiva-onboarding-iphone-2026-12-03`, which consumed the descriptor's whole
+  31-character budget, false for today's 28-char tag, which leaves 3 characters
+  for `-NN` — commits move the version up to N=99, where the truncation starts
+  colliding with N=10.
+- **The environment-trap chain the record above opened is closed.** The first
+  attempt this time died before any build with `…/idf5.5_py3.12_env/bin/python
+  doesn't exist!` — `export.sh` resolves the Python env from
+  `IDF_PYTHON_ENV_PATH` or the `~/.espressif` install default, while this
+  machine's env lives beside the IDF checkout at `$IDF_PATH/../python_env`
+  (py3.12, esptool 4.14.0), and activating it by hand is not enough: `idf.py`
+  re-resolves from the variable, not from PATH. `b649cf4` probes the two known
+  layouts before sourcing `export.sh`; a stripped-environment dry run (no venv
+  activated, no IDF variables but `IDF_PATH`) now builds, cold-verifies the
+  image the board runs and exits 0 at "nothing sent". The failed attempt and
+  the dry run both left the board untouched. `06b5187` refreshes the
+  bundle-size comment in `WebServerManager.cpp` that `d70003e` had made stale.
+
+Heap after the push: 96,728 B free / 79,824 B low water of `internalTotal`
+259,052 B — healthy, nowhere near the 8,192 B warn line. Tightest task
+`IDLE0:1424B`, above the 1,024 B floor; the −26 image showed `log_ws:1364B` —
+a different task, both over the floor. `host=DOWN` before and after: the bench
+uplink was already down, and neither the push nor the reboot touches it. The
+lock is untouched throughout (`reg=false` before and after) — the script issues
+no BLE command, by design.
+
