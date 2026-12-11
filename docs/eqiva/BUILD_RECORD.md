@@ -2080,3 +2080,61 @@ The classic ESP32 build (`pico32`, PSRAM disabled) went from 1,860,720 to
 **1,852,496 B**, leaving 48,048 B in its existing 1,900,544-byte OTA slot.
 Its filesystem image passed offline verification. This comparison did not
 flash the classic board or measure its runtime heap.
+
+## The classic bench board took the IDLE-stack fix, and the PHY watch closed — 2026-12-11
+
+The section above ended "did not flash the classic board or measure its runtime
+heap." This is that flash. `./scripts/ota-eq3.sh --target pico32 --host
+10.9.30.65` moved the bench classic ESP32 (`pico32`/`esp32`, no lock registered,
+`autoActuation=false`) from `eqiva-bolt-decide-2026-12-05-12` on `app1` to
+`eqiva-bolt-decide-2026-12-05-26` on `app0`. The board answered
+`{"success":true,"message":"Update Complete"}` to both the littlefs and the app
+push, rebooted, and came back at the same address. The slot moved `app1 → app0`
+(the inactive slot written, the boot target moved) — the second demonstration of
+the A/B machinery on this board family, and the first since the coredump/rollback
+work.
+
+- **The IDLE-stack margin is now measured — the bench read "The portal watchdog"
+  section was waiting for (line 1932).** Before the push the status reported
+  `worst=IDLE1:912B`, the very mark that section recorded: the IDLE task running
+  912 B under this tree's own 1,024 B floor, because that image predated
+  `CONFIG_FREERTOS_IDLE_TASK_STACKSIZE=2048`. After the push the tightest task is
+  `log_ws:1380B` — above the floor — and IDLE1 no longer appears. The 2,048 B idle
+  stack is in place and holding with margin, which closes the "not yet flashed or
+  re-measured" note.
+- **The version moved this time.** The first classic OTA (line 1857) could not move
+  the air-visible string — an uncommitted tree reported the same truncated string
+  as the tagged build, and the script's refusal had to be waived with
+  `--allow-same-version`. Here HEAD is a different commit (`…-26-g3e4503cb`,
+  truncated to `…-2026-12-05-26`) from the board's `…-12`, so the version is
+  evidence of the update again and no waiver was needed.
+- **The per-file web push met a full littlefs and the fallback caught it.** The
+  256 KB spiffs partition is exactly as large as its image (`262144 of 262144,
+  0 % free`), so after writing the first changed asset there was nowhere to put the
+  second: `/assets/components-CWTa4UEH.css.gz: 500 filesystem write failed`. The
+  script saw the per-file push had not finished and fell back to the whole-image
+  littlefs push, which succeeded. That is the documented "write a changed asset
+  before the one it replaces is gone" trap, and the whole-image fallback is now
+  proven on hardware rather than only in offline verification.
+- **The Ethernet/PHY watch item from the lock refresh is closed.** `3e4503c`
+  re-resolved `dependencies.lock`, noted that `espressif/lan867x` and
+  `lan86xx_common` had lost their resolved entries, and asked for a re-check
+  against the map before the next classic flash that the 47,733 B "Ethernet (esp_eth
+  + LAN867x …)" block had not disappeared. This build's map still links it:
+  `esp_eth` appears 3,440 times, with `lan86xx_common` (124), the `lan867x` objects
+  and the full MAC/PHY set (W5500/DM9051/KSZ8851SNL). The refreshed lock also
+  restores both resolved PHY entries. The PHY is being pulled in.
+
+Heap after the push: 96,512 B free / 79,640 B low water of `internalTotal`
+259,052 B — healthy, nowhere near the 8,192 B warn line. `internalTotal` shifted
+−860 B from the old image's 259,912 B; the static internal-RAM footprint moved
+between the `…-12` and `…-26` SDK configurations, which is expected, and the
+low water held near 80 KB across both, so this is not a leak signature.
+
+One environment trap surfaced before the build even ran. The first two OTA
+attempts died with `cannot find the ESP-IDF toolchain`, then `"cmake" must be
+available on the PATH`: a hand-exported `IDF_PATH` gives `idf.py` somewhere to
+look but leaves cmake, ninja and the xtensa toolchain off PATH, and it fails
+*after* the board's version check and the build announcement. `_eq3_idf.sh` now
+falls back to sourcing `$IDF_PATH/export.sh` when `cmake` or `ninja` are missing;
+a stripped-environment guard test resolves both.
