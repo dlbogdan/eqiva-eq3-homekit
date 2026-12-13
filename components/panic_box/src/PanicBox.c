@@ -1,5 +1,6 @@
 #include "panic_box/PanicBox.h"
 
+#include <stdbool.h>
 #include <string.h>
 
 #include "esp_attr.h"
@@ -21,39 +22,24 @@ typedef struct {
 RTC_NOINIT_ATTR static panicbox_rtc_t s_rtc;
 static panicbox_snapshot_t s_snap;
 
-/* Bounded appends - no libc beyond memset on the capture paths. */
-static size_t append_str(char *dst, size_t cap, size_t used, const char *s) {
-  if (s == NULL) {
-    s = "?";
+/* Bounded string ops - no libc printf machinery near a dying board. */
+static bool pb_starts_with(const char *s, const char *prefix) {
+  while (*prefix != '\0') {
+    if (*s++ != *prefix++) {
+      return false;
+    }
   }
-  while (used + 1 < cap && s[0] != '\0') {
-    dst[used] = s[0];
-    ++used;
-    ++s;
-  }
-  return used;
+  return true;
 }
 
-static size_t append_ch(char *dst, size_t cap, size_t used, char c) {
-  if (used + 1 < cap) {
-    dst[used] = c;
-    ++used;
+/* Copy src into dst (cap includes the NUL), stopping at NUL or at `stop`. */
+static void pb_copy_until(char *dst, size_t cap, const char *src, const char *stop) {
+  size_t i = 0;
+  while (i + 1 < cap && src[i] != '\0' && (stop == NULL || !pb_starts_with(src + i, stop))) {
+    dst[i] = src[i];
+    ++i;
   }
-  return used;
-}
-
-static size_t append_u32(char *dst, size_t cap, size_t used, uint32_t v) {
-  char tmp[11];
-  size_t n = 0;
-  do {
-    tmp[n++] = (char)('0' + (v % 10));
-    v /= 10;
-  } while (v > 0 && n < sizeof(tmp));
-  while (n > 0) {
-    --n;
-    used = append_ch(dst, cap, used, tmp[n]);
-  }
-  return used;
+  dst[i] = '\0';
 }
 
 void panicbox_init(void) {
@@ -86,31 +72,28 @@ static void capture_begin(panicbox_record_t *r, uint32_t cause, uint32_t tick) {
   r->diedOnBoot = s_rtc.bootCount;
 }
 
-void panicbox_capture_stack_overflow(const char *taskName, uint32_t tick) {
-  panicbox_record_t *r = &s_rtc.record;
-  capture_begin(r, PANICBOX_CAUSE_STACK_OVERFLOW, tick);
-  size_t i = 0;
-  for (; i + 1 < sizeof(r->task) && taskName != NULL && taskName[i] != '\0'; ++i) {
-    r->task[i] = taskName[i];
-  }
-  r->task[i] = '\0';
-}
+/* The exact strings IDF's own hooks build before calling esp_system_abort. */
+#define PB_OVERFLOW_PREFIX "***ERROR*** A stack overflow in task "
+#define PB_OVERFLOW_SUFFIX " has been detected."
+#define PB_ASSERT_PREFIX "assert failed: "
 
-void panicbox_capture_assert(const char *file, int line, const char *func, const char *expr,
-                             uint32_t tick) {
+void panicbox_capture_abort(const char *details, uint32_t tick) {
   panicbox_record_t *r = &s_rtc.record;
-  capture_begin(r, PANICBOX_CAUSE_ASSERT, tick);
-  size_t used = 0;
-  const size_t cap = sizeof(r->assertion);
-  used = append_str(r->assertion, cap, used, file);
-  used = append_ch(r->assertion, cap, used, ':');
-  used = append_u32(r->assertion, cap, used, (uint32_t)line);
-  used = append_ch(r->assertion, cap, used, ' ');
-  used = append_str(r->assertion, cap, used, func);
-  used = append_ch(r->assertion, cap, used, ':');
-  used = append_ch(r->assertion, cap, used, ' ');
-  used = append_str(r->assertion, cap, used, expr);
-  r->assertion[used] = '\0';
+  if (details == NULL) {
+    return;
+  }
+  if (pb_starts_with(details, PB_OVERFLOW_PREFIX)) {
+    capture_begin(r, PANICBOX_CAUSE_STACK_OVERFLOW, tick);
+    pb_copy_until(r->task, sizeof(r->task), details + (sizeof(PB_OVERFLOW_PREFIX) - 1),
+                  PB_OVERFLOW_SUFFIX);
+  } else if (pb_starts_with(details, PB_ASSERT_PREFIX)) {
+    capture_begin(r, PANICBOX_CAUSE_ASSERT, tick);
+    pb_copy_until(r->assertion, sizeof(r->assertion), details + (sizeof(PB_ASSERT_PREFIX) - 1),
+                  NULL);
+  } else {
+    capture_begin(r, PANICBOX_CAUSE_OTHER, tick);
+    pb_copy_until(r->assertion, sizeof(r->assertion), details, NULL);
+  }
 }
 
 void panicbox_snapshot(panicbox_snapshot_t *out) {
@@ -123,6 +106,7 @@ const char *panicbox_cause_name(uint32_t cause) {
   switch (cause) {
     case PANICBOX_CAUSE_STACK_OVERFLOW: return "stack-overflow";
     case PANICBOX_CAUSE_ASSERT: return "assert";
+    case PANICBOX_CAUSE_OTHER: return "abort";
     default: return "none";
   }
 }

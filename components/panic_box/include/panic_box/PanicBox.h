@@ -2,19 +2,28 @@
  * Panic box: a black box in RTC memory that outlives a panic.
  *
  * Every panic this board has ever logged is a reason-4 CPU abort inside the BLE
- * status job's window, and the panic handler prints the decisive facts - which
- * task, which exception, which backtrace - to a UART nobody can reach: the board
- * is sealed in a door, there is no coredump partition, and
- * CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT reboots with delay 0 keeping nothing.
+ * status job's window, and the one place the firmware says what killed it is the
+ * UART: no one can reach it (sealed door, no coredump partition,
+ * CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT with delay 0).
  *
- * This box writes those facts into RTC slow memory *before* the exit. RTC memory
- * survives every reset but a power cut - the reset-reason hint itself rides an RTC
- * register across the same kind of reset (port/soc/esp32s3/reset_reason.c) - so
- * the boot after a panic can serve what killed the boot before it on /debug/watch.
+ * This box writes the decisive fact into RTC slow memory *before* the exit. RTC
+ * memory survives every reset but a power cut - the reset-reason hint itself
+ * rides an RTC register across the same kind of reset
+ * (port/soc/esp32s3/reset_reason.c) - so the boot after a panic can serve on
+ * /debug/watch what killed the boot before it.
  *
- * Capture points live in main/PanicBoxHooks.cpp (the two hooks IDF leaves weak or
- * link-time overridable); the job-phase mirror is stamped by the BLE runner as a
- * job progresses, so even a death nothing could hook still leaves a "where".
+ * The capture point is a single --wrap around esp_system_abort (see
+ * main/PanicBoxHooks.cpp for why a wrap and not hook overrides): both of IDF's
+ * panic hooks funnel into it - the weak vApplicationStackOverflowHook
+ * ("***ERROR*** A stack overflow in task X has been detected.", port.c) and
+ * IDF's own __assert_func ("assert failed: func file:line (expr)",
+ * newlib/src/assert.c) - and so does __stack_chk_fail ("Stack smashing protect
+ * failure!"). The wrapper stores the abort string, infers the cause from its
+ * prefix, and lets the board exit exactly the way IDF would.
+ *
+ * The runner additionally mirrors the job phase as a job progresses
+ * (panicbox_set_phase), so even a bare fault with no abort call leaves a
+ * "where" behind.
  */
 #pragma once
 
@@ -25,22 +34,24 @@ extern "C" {
 #endif
 
 #define PANICBOX_MAGIC 0x50424B31u /* "PBK1" */
-#define PANICBOX_VERSION 1u
+#define PANICBOX_VERSION 2u
 #define PANICBOX_TASK_LEN 24u
-#define PANICBOX_ASSERT_LEN 96u
+#define PANICBOX_ASSERT_LEN 192u /* IDF builds assert strings up to 200 B */
 
-/* What ended the boot. */
+/* What ended the boot - inferred from the abort string's prefix. */
 enum {
   PANICBOX_CAUSE_NONE = 0,
   PANICBOX_CAUSE_STACK_OVERFLOW = 1, /* the FreeRTOS canary hook caught a task overrun */
-  PANICBOX_CAUSE_ASSERT = 2,         /* __assert_func: file/line/func/expr captured */
+  PANICBOX_CAUSE_ASSERT = 2,         /* configASSERT/libc assert: func file:line (expr) */
+  PANICBOX_CAUSE_OTHER = 3,          /* any other esp_system_abort caller; raw string */
 };
 
 /*
  * Job phases, mirrored by the BLE runner as a job progresses. Two uses: the phase
- * stored with a capture ("died here"), and the phase live at the last mirror before
- * death ("died here" even when nothing could capture - the runner stamps every
- * stage transition, so a board dying mid-job always left its phase stamped).
+ * stored with a capture ("died here"), and the phase live at the last mirror
+ * before death ("died here" even when nothing could capture - the runner stamps
+ * every stage transition, so a board dying mid-job always left its phase
+ * stamped).
  */
 enum {
   PANICBOX_PHASE_NONE = 0,
@@ -63,7 +74,7 @@ typedef struct {
   uint32_t tick;       /* FreeRTOS tick at capture (0 when unavailable) */
   uint32_t diedOnBoot; /* bootCount of the boot that died */
   char task[PANICBOX_TASK_LEN];
-  char assertion[PANICBOX_ASSERT_LEN]; /* "file:line func: expr", truncated */
+  char assertion[PANICBOX_ASSERT_LEN]; /* abort string, truncated */
 } panicbox_record_t;
 
 /* The RAM-side view taken at boot and served on /debug/watch. */
@@ -82,10 +93,9 @@ void panicbox_init(void);
 /* Mirror the job phase. One aligned store to RTC memory; safe from any task. */
 void panicbox_set_phase(uint32_t phase);
 
-/* Capture points - see main/PanicBoxHooks.cpp for who calls these and why. */
-void panicbox_capture_stack_overflow(const char *taskName, uint32_t tick);
-void panicbox_capture_assert(const char *file, int line, const char *func, const char *expr,
-                             uint32_t tick);
+/* The capture point - called from main/PanicBoxHooks.cpp's
+ * __wrap_esp_system_abort with IDF's abort string. */
+void panicbox_capture_abort(const char *details, uint32_t tick);
 
 /* The copy init took. */
 void panicbox_snapshot(panicbox_snapshot_t *out);
