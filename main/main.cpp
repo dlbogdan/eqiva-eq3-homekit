@@ -38,6 +38,7 @@
 #include "EqivaController.hpp"
 #include "EqivaStore.hpp"
 #include "ResetReason.hpp"
+#include "panic_box/PanicBox.h"
 #include "SetupAp.hpp"
 #include "WifiLossRecovery.hpp"
 
@@ -969,6 +970,9 @@ bool initLogging(){
  *       GPIO pin configuration based on persisted settings.
  */
 void setup() {
+  // The panic box first: snapshot whatever the previous boot left in RTC memory
+  // before anything else runs (the NimBLE host comes up with eqivaStore.begin()).
+  panicbox_init();
   #ifdef CONFIG_IDF_TARGET_ESP32
   gpio_set_pull_mode(GPIO_NUM_3, GPIO_PULLUP_ONLY); // U0RXD idle-HIGH in case UART-bridge not present
   #endif
@@ -1007,6 +1011,28 @@ void setup() {
     // tell that reboot from a web-UI reboot is to have been watching for it.
     if (portal_watchdog_flagged()) {
       ESP_LOGW("Boot", "The portal watchdog has rebooted this board since the link last came up.");
+    }
+    // What the previous death left in RTC memory: which task, in which job phase,
+    // with which assert location. A reason-4 panic prints all of that to the UART
+    // and nowhere else; this board is sealed in a door, so the box is how it gets
+    // out. Logged at E level because that is what the boot ws capture carries.
+    {
+      panicbox_snapshot_t box{};
+      panicbox_snapshot(&box);
+      if (box.present) {
+        ESP_LOGE("Boot",
+                 "*** PANIC BOX (boot #%lu): death of boot #%lu - cause=%s task='%s' phase=%s "
+                 "assert='%s' tick=%lu serial=%lu ***",
+                 (unsigned long)box.bootCount, (unsigned long)box.record.diedOnBoot,
+                 panicbox_cause_name(box.record.cause), box.record.task,
+                 panicbox_phase_name(box.record.phase), box.record.assertion,
+                 (unsigned long)box.record.tick, (unsigned long)box.record.serial);
+      }
+      if (resetReasonUnexpected(why) && box.lastPhaseAtBoot != PANICBOX_PHASE_NONE) {
+        ESP_LOGE("Boot",
+                 "*** PANIC BOX: unexpected reset; previous boot's last mirrored job phase was %s ***",
+                 panicbox_phase_name(box.lastPhaseAtBoot));
+      }
     }
   }
 

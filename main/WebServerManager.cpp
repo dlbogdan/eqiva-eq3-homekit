@@ -20,6 +20,7 @@
 #include "NfcManager.hpp"
 #include "ReaderDataManager.hpp"
 #include "ResetReason.hpp"
+#include "panic_box/PanicBox.h"
 #include "SetupAp.hpp"
 #include "SetupFinish.hpp"
 #include "cJSON.h"
@@ -1995,6 +1996,23 @@ esp_err_t WebServerManager::handleWatch(httpd_req_t *req) {
     memory.addNumber("internalLargestBlock", snap.heapInternalLargest);
     memory.addNumber("internalLowWater", snap.heapInternalLowWater);
     memory.addNumber("workerStackFreeBytes", snap.workerStackFreeBytes);
+  });
+  // The RTC panic box: what the previous death left behind - task, job phase, assert
+  // location - and the phase the previous boot mirrored last. See main/PanicBoxHooks.cpp.
+  panicbox_snapshot_t panicBox{};
+  panicbox_snapshot(&panicBox);
+  response.withObject("panicBox", [&](JsonBuilder &box) {
+    box.addBool("present", panicBox.present != 0);
+    box.addNumber("bootCount", panicBox.bootCount);
+    box.addNumber("resetReason", panicBox.resetReason);
+    box.addString("lastPhaseAtBoot", panicbox_phase_name(panicBox.lastPhaseAtBoot));
+    box.addNumber("serial", panicBox.record.serial);
+    box.addString("cause", panicbox_cause_name(panicBox.record.cause));
+    box.addString("task", panicBox.record.task);
+    box.addString("phase", panicbox_phase_name(panicBox.record.phase));
+    box.addString("assertion", panicBox.record.assertion);
+    box.addNumber("tick", panicBox.record.tick);
+    box.addNumber("diedOnBoot", panicBox.record.diedOnBoot);
   });
   // The pair that decides whether ws_send_task's failed-send path was in play when the
   // board reset: was a socket attached, and had one of them vanished.

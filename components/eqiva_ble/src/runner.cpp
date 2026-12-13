@@ -18,6 +18,7 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "panic_box/PanicBox.h"
 
 #include "eqiva/gap.hpp"
 #include "eqiva/key_card.hpp"
@@ -404,6 +405,7 @@ public:
     }
 
     beginJob();
+    panicbox_set_phase(PANICBOX_PHASE_START);
     result.timings.wifiRssi = readWifiRssi();
     const int64_t jobStart = nowUs();
     Stage failure = Stage::None;
@@ -416,12 +418,14 @@ public:
         // spread because the lock stops advertising for a while after every
         // connection. If the direct attempt takes, the whole stage disappears.
         int64_t stageStart = nowUs();
+        panicbox_set_phase(PANICBOX_PHASE_CONNECT);
         bool connected = connectPeer(address, budget, budget.connectFastMs);
         if (connected) {
           result.timings.connectMs = elapsedMs(stageStart);
           ESP_LOGI(TAG, "connected without scanning (%" PRIu32 " ms)", result.timings.connectMs);
         } else {
           stageStart = nowUs();
+          panicbox_set_phase(PANICBOX_PHASE_SCAN);
           const ScanOutcome found = scanPeer(address, budget);
           // Recorded whether or not it worked: a scan/peer-not-found row with
           // scan=0 is useless in the timing tables, and the scan is exactly the
@@ -438,6 +442,7 @@ public:
           }
 
           stageStart = nowUs();
+          panicbox_set_phase(PANICBOX_PHASE_LINK);
           if (!connectPeer(address, budget, budget.connectMs)) {
             failure = Stage::Connect;
             result.error = m_connectStatus == BLE_HS_ETIMEOUT ? ErrorCode::Timeout : ErrorCode::ConnectFailed;
@@ -447,6 +452,7 @@ public:
         }
 
         stageStart = nowUs();
+        panicbox_set_phase(PANICBOX_PHASE_DISCOVER);
         if (!discoverService(budget)) {
           failure = Stage::Discover;
           result.error = m_discoverError;
@@ -455,6 +461,7 @@ public:
         result.timings.discoverMs = elapsedMs(stageStart);
 
         stageStart = nowUs();
+        panicbox_set_phase(PANICBOX_PHASE_SUBSCRIBE);
         if (!subscribe(budget)) {
           failure = Stage::Subscribe;
           result.error = m_subscribeError;
@@ -475,11 +482,13 @@ public:
       m_positionCounts.fill(0);
       m_lastPosition = LockStatus::Unknown;
       m_positionSeen = false;
+      panicbox_set_phase(PANICBOX_PHASE_ACTION);
       failure = drive(action, credentials, budget, cardKey, userName, newUserKey, result);
       m_session = nullptr;
       m_deframer = nullptr;
     } while (false);
 
+    panicbox_set_phase(PANICBOX_PHASE_CLOSE);
     result.timings.closeMs = teardown(budget);
     result.timings.totalMs = elapsedMs(jobStart);
     result.timings.notifyFragments = m_notifyFragments;
@@ -540,6 +549,10 @@ public:
                lowWater, heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     }
 
+    // Between jobs now: a death from here to the next beginJob() is not a job
+    // death, and the box should say phase=none rather than blame the last job's
+    // teardown for it.
+    panicbox_set_phase(PANICBOX_PHASE_NONE);
     xSemaphoreGive(m_jobMutex);
     return result;
   }
