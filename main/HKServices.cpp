@@ -49,7 +49,7 @@ Service::AccessCode::AccessCode() : SpanService{ "260","AccessCode",true } {
  *
  * Initializes accessory information characteristics for an NFC HomeKit accessory:
  * sets identify, manufacturer ("rednblkx"), model ("HomeKey-ESP32"), name (from config.deviceName),
- * firmware revision (trimmed app version), and serial number (derived from the device BT MAC as "HK-<MAC>");
+ * firmware revision (app version, less a leading `v`), and serial number (derived from the device BT MAC as "HK-<MAC>");
  * selects a HardwareFinish TLV from hk_color_vals using config.hk_key_color (defaults to index 0 on out-of-range)
  * and applies it to the HardwareFinish characteristic.
  *
@@ -65,7 +65,11 @@ HomeKitLock::NFCAIS::NFCAIS(const espConfig::misc_config_t& config) {
     new Characteristic::Model("HomeKey-ESP32");
     new Characteristic::Name(config.deviceName.c_str());
     std::string app_desc = esp_app_get_description()->version;
-    app_desc.erase(0, 1);
+    // Only a leading "v" comes off (upstream tags read like v1.2.3); the bench
+    // stamp eqiva-eq3-homekit-<sha>[-dirty] must keep every character.
+    if (!app_desc.empty() && (app_desc[0] == 'v' || app_desc[0] == 'V')) {
+        app_desc.erase(0, 1);
+    }
     new Characteristic::FirmwareRevision(app_desc.c_str());
     uint8_t mac[6];
     esp_read_mac(mac, ESP_MAC_BT);

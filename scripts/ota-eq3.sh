@@ -34,13 +34,15 @@
 #      version), and the asset names it is actually serving for the UI (plain HTTP,
 #      compared against what the build produced). "Update Complete" from the board
 #      only means the bytes were written.
-#   4. A version that has not moved is refused. Measured on the live board
-#      2026-12-04: the version the board can report is the nearest git tag truncated
-#      to the 31 characters the image descriptor holds, so commits since a tag do not
-#      move it, uncommitted work is invisible from the network, and two tags sharing a
-#      31-character prefix cannot be told apart. After a same-version push the only
-#      evidence anything changed is the slot flipping - and the next push flips it
-#      back. Tag what you push.
+#   4. A version that has not moved is refused. The version is stamped by the
+#      root CMakeLists.txt - eqiva-eq3-homekit-<short sha>, plus -dirty when the
+#      tree has changes - and always fits the 31 characters the image descriptor
+#      holds, so it names the commit the image was built from and moves with
+#      every commit. (Historical note, measured on the live board 2026-12-04:
+#      before that the version was the nearest git tag truncated to 31
+#      characters, so commits since a tag did not move it, uncommitted work was
+#      invisible from the network, and two tags sharing a 31-character prefix
+#      could not be told apart.)
 #   5. Nothing is sent that the partition cannot hold. Sizes are read from the table
 #      the build resolved, and the margin is not symmetric: the app has 37 % of its
 #      slot free, the web image is 917,504 bytes in a partition of exactly
@@ -180,24 +182,19 @@ else
   echo "note: cannot tell which partition table $BUILD used; the board itself refuses an oversized image" >&2
 fi
 
-# The version the board can tell you is the nearest git tag, truncated: measured
-# 2026-12-04, the image built 6 commits past the tag `eqiva-onboarding-iphone-2026-12-03`
-# and the board's own sysinfo both carry `eqiva-onboarding-iphone-2026-12` - the tag
-# cut to the 31 characters the descriptor's version field holds. Two consequences,
-# both worth knowing before a push: commits do not move this string, tags do, and
-# two tags that share a prefix of 31 characters are indistinguishable over the air.
+# The version stamped into the image: eqiva-eq3-homekit-<short sha>[-dirty], set
+# by the root CMakeLists.txt at configure time. It fits the descriptor's 31
+# characters by construction (25 clean, 31 dirty), so nothing is truncated and
+# the string names the commit. `git describe` is kept only as local context for
+# the refusal below.
 describe=$(git describe --tags 2>/dev/null || echo unknown)
-[ ${#version_new} -ge 31 ] && [ "$describe" != "$version_new" ] &&
-  echo "  note: the air-visible version is truncated to 31 chars: $describe -> $version_new" >&2
 
 if [ -n "$version_now" ] && [ "$version_now" = "$version_new" ] && [ "$ALLOW_SAME_VERSION" != 1 ] && [ "$MODE" != web ]; then
   echo "refusing: the board already reports version $version_new." >&2
-  echo "  That string is the nearest tag, not the commit: $describe. Uncommitted work and" >&2
-  echo "  commits since the tag are invisible from the network, so after this push the only" >&2
-  echo "  thing saying a different image runs is the OTA slot flipping - and a second push" >&2
-  echo "  flips it back. Tag the build you are pushing (git tag eqiva-<what>-<date>) so the" >&2
-  echo "  board can answer which build landed, or pass --allow-same-version if that is what" >&2
-  echo "  you meant." >&2
+  echo "  That version names the commit the image was built from (git describe, local:" >&2
+  echo "  $describe). An equal version means an equal build - with one exception: two" >&2
+  echo "  different dirty trees of the same commit share one -dirty string. Pass" >&2
+  echo "  --allow-same-version if that is what you meant." >&2
   eq3_record "ota host=$host result=refused reason=same-version version=$version_new"
   exit 1
 fi
