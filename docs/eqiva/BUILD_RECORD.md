@@ -38,8 +38,8 @@ db5cb56b  components/pn7160
 
 | Tool | Version | Path |
 | --- | --- | --- |
-| ESP-IDF | v5.5.5 | `~/.espressif/v5.5.5/esp-idf` |
-| Activation | `source ~/.espressif/tools/activate_idf_v5.5.5.sh` | |
+| ESP-IDF | v5.5.6 | `/home/dlbogdan/esp/esp-idf` (git checkout; upgraded from v5.5.5 on 2026-12-14, see below) |
+| Activation | no eim activate script on this machine; builds resolve `IDF_PATH` + the IDF's `export.sh` and the python env beside the checkout (`scripts/_eq3_idf.sh`) | |
 | C compiler (esp32/s3 Xtensa) | `xtensa-esp-elf-gcc` crosstool-NG esp-14.2.0_20260121, GCC 14.2.0 | |
 | CMake | 3.30.2 | `~/.espressif/tools/cmake/3.30.2` |
 | Ninja | 1.12.1 | `~/.espressif/tools/ninja/1.12.1` |
@@ -2202,4 +2202,91 @@ a different task, both over the floor. `host=DOWN` before and after: the bench
 uplink was already down, and neither the push nor the reboot touches it. The
 lock is untouched throughout (`reg=false` before and after) — the script issues
 no BLE command, by design.
+
+## The door board's panic got a name, and the name had a fix — IDF 5.5.6, 2026-12-14
+
+The sealed door board (`HK-EQ3-Curte`, 10.9.30.144) was rebooting every 30–90
+minutes, and the panic box built for the hunt (C-v2, `b3d225b`) caught ten
+consecutive identical deaths (#19–#28): `cause=assert`, caller RA `0x4209190e`
+= `npl_freertos_eventq_remove` in NimBLE's FreeRTOS NPL
+(`npl_os_freertos.c:438`), always `phase=scan`, always +10…+24 s from a job's
+deadline, uptimes from 41 s to 91 m — a per-job race, neither aging nor
+warm-up. Mechanism: the NPL implements "remove one event" by draining the
+FreeRTOS queue and re-adding everything but the target (its own comment calls
+it silly), and the drain is not atomic — a radio ISR on one core raced
+`ble_ll_task` on the other, the pre-read count went stale,
+`xQueueReceiveFromISR` returned `errQUEUE_EMPTY`, and an over-strict
+`BLE_LL_ASSERT` panicked the board. The same file's `eventq_get` already
+tolerated that exact condition; the remove path did not. Full evidence and the
+banked captures live outside the repo, in `~/eq3-watch/panic-hunt.md`.
+
+Upstream had already fixed it. The esp-nimble series starting at `bdc5010`
+"fix(nimble): Add npl locks to avoid race condition" — a *direct child* of the
+pin v5.5.5 shipped (`685675c`) — wraps the whole drain in the static
+`ble_port_mutex` ISR critical section, tolerates EMPTY with `break` on both
+branches, makes the `queued` checks race-aware under a recursive mutex, and
+handles a full-queue send with `npl_eventq_lost_event_clear` instead of an
+assert. It ships as the NimBLE pin of **IDF v5.5.6** (`71a1fd7`, released
+2026-10-16), and is also in v6.1.1 and the current esp-nimble default branch
+(`nimble-1.10.0-idf`); the stale `master` branch still carries the bug, which
+is how this was nearly missed. No IDF PR is needed for the 5.5.x line — the
+fix is already merged there.
+
+Decision (user, 2026-12-14): upgrade the IDF checkout in place rather than
+backporting the fix into 5.5.5 — "instead of backporting I'd just upgrade the
+idf to that". The compiler does not move: `xtensa-esp-elf` is the same
+`esp-14.2.0_20260121` in both tags, and cmake/ninja come from the python env
+beside the checkout, so nothing in the compile path changes. `tools/tools.json`
+does move, but only for two peripheral tools — `openocd-esp32` to
+`v0.12.0-esp32-20260831` and `esp-rom-elfs` to `20260528` — and 5.5.6's
+`export.sh` validates every tool in that file at activation, so the first build
+attempt died before compiling with `"cmake" must be available on the PATH`:
+`export.sh` had failed silently (the build script swallows its output) because
+those two versions were not installed. `idf_tools.py install` added them (and
+the likewise-missing `riscv32-esp-elf-gdb`), export went green, and the build
+restarted. The python env itself (`/home/dlbogdan/esp/python_env`, py 3.12,
+`idf_version.txt` 5.5) is a 5.5.x env and stays; `dependencies.lock` is
+hash-pinned registry components and `idf: >=5.5.5` in `main/idf_component.yml`
+is satisfied by 5.5.6, so dependency resolution does not move (the constraint
+was deliberately left at `>=5.5.5` — the README now names 5.5.6 as the install
+target). Submodules moved to their v5.5.6 pins, nimble included: `685675c` →
+`71a1fd7`.
+
+Pre-upgrade state is archived for rollback: the running image's
+`HomeKey-ESP32.bin`/`.elf` plus the pin list are in
+`~/eq3-watch/fw-archive/idf555-v34/`, and the IDF tree rolls back with
+`git checkout v5.5.5 && git submodule update --init --recursive`. The build is
+a full clean rebuild against the new tree; the version moves with the commit
+counter as on 2026-12-11 (`eqiva-bolt-decide-2026-12-05-34` → `-35`, no tag
+cut).
+
+Results: the push landed at 02:38 UTC — `version=eqiva-bolt-decide-2026-12-05-35`
+built from `g8ec94f31`, image 1,871,648 B of the 3,145,728 B slot (40 % free,
++11.6 KB over the 5.5.5 image), slot flipped app0 → app1, board back within
+the script's first waits on `bootId 4235022344`, `reset=software`. Heap after
+the push 129,735 B free / 85,384 B low of 369,739 — in line with the pre-
+upgrade figures (131k/86k), no regression. The panic box banked the OTA
+reboot as what it was (`resetReason=software`, `resetUnexpected=false`) while
+still holding the #28 capture (`serial=10`, RA `0x4209190e`) for the next
+death to overwrite; the logger logged the transition. The fix is confirmed in
+the image itself: the ELF carries `npl_eventq_lock` and `npl_eventq_sync`,
+symbols that only exist in the fixed NPL. The lock is untouched throughout
+(`reg=true` before and after, `auto=off`). The real test is the job cadence:
+under 5.5.5 the board died every ~80 jobs, 30–90 min apart, +10…+24 s from a
+job's due time, always `phase=scan`. The watcher and the 15-min tripwire keep
+banking every death; if the fix holds, `0x4209190e` does not come back.
+
+All three targets are config-ready for 5.5.6: `pico32` and `pros3` reconfigure
+clean against the new tree (exit 0), and their config deltas are additive only —
+new IDF defaults plus the new NimBLE options, among them
+`BT_NIMBLE_SMP_HARDENED_REPAIRING=y` (5.5.6 ships it on by default: a re-pair
+that would weaken an existing bond is now refused — normal EQ3 pairing and
+reconnect are unaffected), `BT_NIMBLE_SMP_REMOVE_BOND_ON_PAIR_FAIL_AS_CENTRAL=y`
+(the historical Central behaviour), and `BT_NIMBLE_DEFER_CONN_EVENTS_UNTIL_CONNECT=y`
+(part of the fix series). Nothing the project sets was dropped or renamed; the
+GATT-caching memory defaults moved 64 → 8, unused here. The bench build
+directories were rebuilt against 5.5.6 the same night so no stale 5.5.5 image
+can be flashed by accident.
+
+
 

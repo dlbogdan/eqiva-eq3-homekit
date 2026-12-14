@@ -329,9 +329,12 @@ You need GitHub access to this repository and its private
 [`dlbogdan/HomeSpan`](https://github.com/dlbogdan/HomeSpan) submodule. If you
 authenticate with GitHub CLI, `gh auth setup-git` lets Git use the same login.
 
-Install **ESP-IDF 5.5.5** and **Bun**. `main/idf_component.yml` declares the
+Install **ESP-IDF 5.5.6** and **Bun**. `main/idf_component.yml` declares the
 firmware dependencies, `dependencies.lock` records their resolved versions
 (including Arduino-ESP32 3.3.11), and `data/bun.lock` pins the web dependencies.
+The 5.5.6 floor is the NimBLE event-queue race fix below — `BUILD_RECORD.md`
+carries the history; 5.5.5 still satisfies the declared `idf: >=5.5.5` but
+panics on the door board's scan jobs.
 
 ```bash
 # Install dependencies
