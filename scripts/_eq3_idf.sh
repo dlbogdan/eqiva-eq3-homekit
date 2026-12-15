@@ -18,9 +18,13 @@ source "$(dirname "${BASH_SOURCE[0]}")/_eq3_profiles.sh"
 # Sets IDF_PATH, IDF_PYTHON_ENV_PATH and PATH from the pinned activation script,
 # or - for a hand-set IDF_PATH - from a probe of the two known Python-env layouts
 # plus export.sh, and leaves IDF_CMD / VENV_PY set for the caller. EQ3_IDF_EXPORT
-# names the activation script for the pinned IDF version.
+# names the activation script for the pinned IDF version. That script is eim's:
+# it exists only where eim installed the matching IDF version. The Linux build
+# machine has never had one - v5.5.5 included - so the -f check skips it there
+# and the IDF_PATH probe below is the real route; the default names the script
+# an eim install of the pinned floor would generate.
 eq3_idf_env() {
-  local idf_export=${EQ3_IDF_EXPORT:-$HOME/.espressif/tools/activate_idf_v5.5.5.sh}
+  local idf_export=${EQ3_IDF_EXPORT:-$HOME/.espressif/tools/activate_idf_v5.5.6.sh}
 
   if [ -z "${IDF_PATH:-}" ] && [ -f "$idf_export" ]; then
     local idf_new_path='' idf_sys_path='' line name value

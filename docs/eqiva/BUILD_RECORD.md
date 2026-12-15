@@ -45,15 +45,17 @@ db5cb56b  components/pn7160
 | Ninja | 1.12.1 | `~/.espressif/tools/ninja/1.12.1` |
 | Python | 3.14.0 (IDF venv) | |
 
-`v0.9` declares `idf: >=5.5.5` in `main/idf_component.yml` and its
-`dependencies.lock` pins 5.5.5; upstream CI builds with `v5.5.5`. The locally
-pre-existing ESP-IDF v5.5.4 fails dependency solving for this base, so v5.5.5
-was installed with `eim` rather than relaxing the version constraint.
+`main/idf_component.yml` declares `idf: >=5.5.6` — raised from the `v0.9`
+base's `>=5.5.5` on 2026-12-14, because 5.5.5 is the version the panic hunt
+(below; evidence banked in `~/eq3-watch/panic-hunt.md`) showed panicking the
+door board — and CI builds with `v5.5.6`. The locally pre-existing ESP-IDF
+v5.5.4 fails dependency solving for this base, so v5.5.5 was installed with
+`eim` rather than relaxing the version constraint.
 
 ## Commands
 
 ```sh
-source ~/.espressif/tools/activate_idf_v5.5.5.sh
+source ~/.espressif/tools/activate_idf_v5.5.6.sh
 idf.py set-target esp32s3
 idf.py build
 
@@ -2248,8 +2250,9 @@ restarted. The python env itself (`/home/dlbogdan/esp/python_env`, py 3.12,
 `idf_version.txt` 5.5) is a 5.5.x env and stays; `dependencies.lock` is
 hash-pinned registry components and `idf: >=5.5.5` in `main/idf_component.yml`
 is satisfied by 5.5.6, so dependency resolution does not move (the constraint
-was deliberately left at `>=5.5.5` — the README now names 5.5.6 as the install
-target). Submodules moved to their v5.5.6 pins, nimble included: `685675c` →
+was deliberately left at `>=5.5.5` at the time — superseded later the same
+day: the manifest floor is now `>=5.5.6`, and the README names 5.5.6 as the
+install target). Submodules moved to their v5.5.6 pins, nimble included: `685675c` →
 `71a1fd7`.
 
 Pre-upgrade state is archived for rollback: the running image's

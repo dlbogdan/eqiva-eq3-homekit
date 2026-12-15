@@ -53,7 +53,7 @@ The rule for what goes in which layer:
 Three things about ESP-IDF make this fragile, and all three have bitten this tree:
 
 1. **IDF adds only `sdkconfig.defaults` by itself.** `tools/cmake/project.cmake`
-   (v5.5.5, lines 668-674) adds that one file and nothing else, so a
+   (v5.5.6, lines 668-674) adds that one file and nothing else, so a
    per-target or per-board layer applies only if something names it. Nothing in
    this repository used to: `eq3_build` passed `-D SDKCONFIG=` and nothing else,
    so each `build-*/CMakeCache.txt` carried whatever a hand-run `idf.py -D

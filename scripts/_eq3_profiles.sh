@@ -5,7 +5,7 @@
 #
 # Why this exists as a file rather than as whatever each build happens to do.
 # ESP-IDF only ever reads `sdkconfig.defaults` by itself: tools/cmake/project.cmake
-# (lines 668-674 in the pinned v5.5.5) adds that one file and nothing else, so
+# (lines 668-674 in the pinned v5.5.6) adds that one file and nothing else, so
 # `sdkconfig.defaults.esp32s3` or `sdkconfig.defaults.tinys3` apply only if someone
 # names them on the command line. Nothing in this repository used to name them:
 # `eq3_build` passed only `-D SDKCONFIG=`, so the layer set a build used was

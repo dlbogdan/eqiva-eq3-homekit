@@ -333,7 +333,7 @@ Install **ESP-IDF 5.5.6** and **Bun**. `main/idf_component.yml` declares the
 firmware dependencies, `dependencies.lock` records their resolved versions
 (including Arduino-ESP32 3.3.11), and `data/bun.lock` pins the web dependencies.
 The 5.5.6 floor is the NimBLE event-queue race fix below — `BUILD_RECORD.md`
-carries the history; 5.5.5 still satisfies the declared `idf: >=5.5.5` but
+carries the history — and the manifest now declares `idf: >=5.5.6`: 5.5.5
 panics on the door board's scan jobs.
 
 ```bash

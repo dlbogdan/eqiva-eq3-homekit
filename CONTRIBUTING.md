@@ -32,7 +32,7 @@ Clone the project locally. Git must have access to the private
 
 ### Development Setup
 
-1. **Install ESP-IDF 5.5.5** (see the [ESP-IDF Installation Guide](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/get-started/index.html#what-you-need) for details):
+1. **Install ESP-IDF 5.5.6** (see the [ESP-IDF Installation Guide](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/get-started/index.html#what-you-need) for details):
 
 2. **Install web development dependencies**:
    ```bash
