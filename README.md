@@ -50,11 +50,12 @@ verified on a real door and the outstanding actuation and status fixes, see the
 | Home Assistant bridge: diagnostics document, battery sensor | `main/MqttManager.cpp` |
 | Plan, bench results, protocol facts, at-the-door procedure | `docs/eqiva/` |
 
-The bench targets are **ESP32-S3** (8 MB TinyS3 or 16 MB) and **classic ESP32**
-(4 MB, using `with_ota_4mb.csv`). The pinned HomeSpan submodule contains the HAP
-output changes that let the classic build fit with Bluetooth enabled.
-See [RAM and flash savings](docs/eqiva/MEMORY_OPTIMIZATIONS.md) for the changes
-shared by both targets, TinyS3-specific PSRAM settings, and measured results.
+The bench profiles are **ESP32-S3** — `tinys3` (8 MB, TinyS3) and `pros3`
+(16 MB, ProS3) — and **classic ESP32** `pico32` (4 MB, using `with_ota_4mb.csv`).
+The pinned HomeSpan submodule contains the HAP output changes that let the classic
+build fit with Bluetooth enabled. See [RAM and flash savings](docs/eqiva/MEMORY_OPTIMIZATIONS.md)
+for the changes shared by both targets, TinyS3-specific PSRAM settings, and measured
+results.
 
 ## Getting Started
 
@@ -120,7 +121,7 @@ The following chips are supported for Ethernet:
    **Prefer a GUI?** Use the [browser-based flasher](https://espressif.github.io/esptool-js/) - no command line needed!
 
 4. **Initial Setup**
-   - Connect to the device's WiFi AP (`HomeSpan-Setup` / `homespan`)
+   - Connect to the device's WiFi AP (`HK_` plus 8 hex digits; default password `HomeKey$123$`)
    - Access the web interface at `http://192.168.4.1`
    - Configure your WiFi credentials and HomeKit setup code
    - Pair with Apple Home using code: `466-37-726`
@@ -301,10 +302,11 @@ eqiva-eq3-homekit/
 │   ├── HomeSpan/          # HomeKit framework
 │   ├── DigitalDoorKey/    # HomeKey implementation
 │   ├── pn532_cxx/ pn532_hal/ pn7160/  # NFC backends
+│   ├── panic_box/         # Panic capture at esp_system_abort
 │   └── loggable/ loggable_espidf/ msgpack-c/ dns_server/
 └── docs/                 # Documentation
     ├── content/          # Setup, configuration, and update guides
-    └── eqiva/            # this branch: plan, bench results, protocol facts, field procedure
+    └── eqiva/            # Plan, bench results, protocol facts, field procedure, profiles, build record
 ```
 
 ### Core Components
@@ -329,26 +331,34 @@ You need GitHub access to this repository and its private
 [`dlbogdan/HomeSpan`](https://github.com/dlbogdan/HomeSpan) submodule. If you
 authenticate with GitHub CLI, `gh auth setup-git` lets Git use the same login.
 
-Install **ESP-IDF 5.5.6** and **Bun**. `main/idf_component.yml` declares the
+Install **ESP-IDF 5.5.6 or newer** and **Bun**. `main/idf_component.yml` declares the
 firmware dependencies, `dependencies.lock` records their resolved versions
 (including Arduino-ESP32 3.3.11), and `data/bun.lock` pins the web dependencies.
 The 5.5.6 floor is the NimBLE event-queue race fix below — `BUILD_RECORD.md`
 carries the history — and the manifest now declares `idf: >=5.5.6`: 5.5.5
 panics on the door board's scan jobs.
 
+[BUILDING.md](BUILDING.md) is the short ops guide; `scripts/flash-eq3.sh` and
+`scripts/ota-eq3.sh` wrap the full build, verification and flash/OTA flow, and
+[PROFILES.md](docs/eqiva/PROFILES.md) documents the sdkconfig layers. The raw
+`idf.py` commands are:
+
 ```bash
 # Install dependencies
 git submodule update --init --recursive
 
-# Choose a target:
-idf.py -B build-pico32 -D SDKCONFIG=sdkconfig.pico32 -D IDF_TARGET=esp32 build
+# Choose a target/profile (each profile needs all its config layers):
+idf.py -B build-pico32 -D SDKCONFIG=sdkconfig.pico32 -D IDF_TARGET=esp32 \
+  -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.esp32' build
 idf.py -B build-tinys3 -D SDKCONFIG=sdkconfig.tinys3 -D IDF_TARGET=esp32s3 \
-  -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.tinys3' build
+  -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.esp32s3;sdkconfig.defaults.tinys3' build
+idf.py -B build-pros3 -D SDKCONFIG=sdkconfig.pros3 -D IDF_TARGET=esp32s3 \
+  -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.esp32s3;sdkconfig.defaults.pros3' build
 
-# Protocol layer, no hardware needed (246 checks as of 2026-12-05)
+# Protocol layer, no hardware needed (444 checks as of 2026-12-18)
 cmake -S test/host -B build-host && cmake --build build-host && ./build-host/eqiva_host_tests
 
-# Front-end flow logic, no hardware and no browser (72 checks as of 2026-12-05)
+# Front-end flow logic, no hardware and no browser (125 checks as of 2026-12-18)
 ./scripts/check-web-eq3.sh
 
 # Flash to device (use the same build directory and SDKCONFIG as above)
@@ -368,7 +378,7 @@ branches and is only for deliberate dependency updates.
 | Path below `components/` | GitHub source | Commit |
 |---|---|---|
 | `HomeSpan/upstream` | `dlbogdan/HomeSpan` (2.1.6 with the EQ3 HAP/TLV8 changes) | `684adc5` |
-| `DigitalDoorKey` | `rednblkx/DigitalDoorKey` | `28e5a13` |
+| `DigitalDoorKey` | `rednblkx/DigitalDoorKey` | `55dcdef` |
 | `loggable` | `rednblkx/loggable-thing` | `6a7c80d` |
 | `loggable_espidf` | `rednblkx/loggable-espidf` | `49516ba` |
 | `msgpack-c/upstream` | `msgpack/msgpack-c` | `306d59d` |
