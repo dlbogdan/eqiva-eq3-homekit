@@ -1,5 +1,8 @@
 #include "NfcManager.hpp"
+#include "EqivaFlow.hpp"
+#include "HomeKeyOutcome.hpp"
 #include "ReaderDataManager.hpp"
+#include "SnapshotCredentialStore.hpp"
 #include "ddk/homekey/ProfileFactory.h"
 #include "ddk/session/AuthOutcome.h"
 #include "ddk/session/Flow.h"
@@ -41,7 +44,7 @@ void NfcManager::invalidateAuthCache() {
   m_readerDataGeneration.fetch_add(1, std::memory_order_relaxed);
 }
 
-std::unique_ptr<ddk::Session> NfcManager::buildAuthSession() {
+std::unique_ptr<NfcManager::AuthSession> NfcManager::buildAuthSession() {
   std::function<bool(std::vector<uint8_t>&, std::vector<uint8_t>&)> nfcFn =
       [this](std::vector<uint8_t>& send, std::vector<uint8_t>& recv) -> bool {
         if (!m_reader || send.size() > 255) {
@@ -49,12 +52,20 @@ std::unique_ptr<ddk::Session> NfcManager::buildAuthSession() {
         }
         return m_reader->exchangeApdu(send, recv, 1000);
       };
+  uint64_t storeGeneration = 0;
+  auto snapshot = m_readerDataManager.snapshot(&storeGeneration);
+  auto auth = std::make_unique<AuthSession>();
+  auth->store = std::make_unique<SnapshotCredentialStore>(
+      m_readerDataManager, std::move(snapshot));
   ddk::SessionConfig config;
   config.target_flow = authFlow;
   // Constructing the Session runs mbedTLS P-256 ephemeral key generation
   // (~50 ms on ESP32) -- the cost precompute moves off the tap path.
-  return std::make_unique<ddk::Session>(
-      std::make_shared<ddk::NfcChannel>(nfcFn), m_readerDataManager, config);
+  auth->session = std::make_unique<ddk::Session>(
+      std::make_shared<ddk::NfcChannel>(nfcFn), *auth->store, config);
+  auth->storeGeneration = storeGeneration;
+  auth->eventGeneration = m_readerDataGeneration.load(std::memory_order_relaxed);
+  return auth;
 }
 
 /**
@@ -126,7 +137,7 @@ NfcManager::NfcManager(NvsCredentialStore& readerDataManager,
     if(ec) { ESP_LOGE(TAG, "Failed to deserialize HomeKit event: %s", ec.message().c_str()); return; }
     switch(hk_event.type) {
       case ACCESSDATA_CHANGED: {
-        const auto& readerGid = readerDataManager.reader_identity().group_identifier;
+        const auto readerGid = readerDataManager.identitySnapshot().group_identifier;
         if (readerGid.size() == 8) {
             std::copy(ECP_HEAD, ECP_HEAD + 8, m_ecpData.begin());
             memcpy(m_ecpData.data() + 8, readerGid.data(), 8);
@@ -169,7 +180,7 @@ NfcManager::~NfcManager() = default;
  * @return `true` if the NFC polling task was started, `false` otherwise.
  */
 bool NfcManager::begin() {
-    const auto& readerGid = m_readerDataManager.reader_identity().group_identifier;
+    const auto readerGid = m_readerDataManager.identitySnapshot().group_identifier;
     if (readerGid.size() == 8) {
         memcpy(m_ecpData.data() + 8, readerGid.data(), 8);
         Utils::crc16a(m_ecpData.data(), 16, m_ecpData.data() + 16);
@@ -234,11 +245,13 @@ bool NfcManager::initializeReader() {
         return false;
     }
     if (!m_reader->init()) {
-    		err:
         ESP_LOGE(TAG, "Reader initialization failed.");
         return false;
     }
-		if (!m_reader->beginDiscovery()){goto err;}
+    if (!m_reader->beginDiscovery()) {
+        ESP_LOGE(TAG, "Reader initialization failed.");
+        return false;
+    }
     ESP_LOGI(TAG, "Reader initialized. Waiting for tags...");
     return true;
 }
@@ -302,18 +315,22 @@ void NfcManager::pollingTask() {
         }
 
         if (m_hkAuthPrecomputeEnabled) {
-            const auto& identity = m_readerDataManager.reader_identity();
+            const auto identity = m_readerDataManager.identitySnapshot();
             const bool provisioned =
                 identity.group_identifier.size() == 8 &&
                 !identity.sub_identifier.empty() &&
                 !identity.private_key.empty() &&
                 !identity.public_key.empty();
-            if (provisioned &&
-                (!m_cachedSession ||
-                 m_cachedSessionGeneration != m_readerDataGeneration.load(std::memory_order_relaxed))) {
+            const uint32_t eventGen =
+                m_readerDataGeneration.load(std::memory_order_relaxed);
+            const uint64_t storeGen = m_readerDataManager.generation();
+            if (!provisioned) {
+                m_cachedSession.reset();
+            } else if (!m_cachedSession ||
+                       m_cachedSession->eventGeneration != eventGen ||
+                       m_cachedSession->storeGeneration != storeGen) {
                 auto startTime = std::chrono::high_resolution_clock::now();
                 m_cachedSession = buildAuthSession();
-                m_cachedSessionGeneration = m_readerDataGeneration.load(std::memory_order_relaxed);
                 ESP_LOGI(TAG, "Auth session precomputed in %lli ms.",
                          std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::high_resolution_clock::now() - startTime)
@@ -424,12 +441,14 @@ void NfcManager::waitForTagRemoval() {
  */
 void NfcManager::handleHomeKeyAuth(const std::vector<uint8_t>& select_response) {
     auto publishAuthResult = [](
-        const ddk::AuthOutcome& authResult,
+        bool success,
+        const std::vector<uint8_t>& issuerId,
+        const std::vector<uint8_t>& endpointId,
         const std::vector<uint8_t>& readerId
     ) {
-        if (authResult.state != ddk::FlowState::Failed) {
+        if (success) {
             ESP_LOGI(TAG, "HomeKey authentication successful!");
-            EventHKTap s{.status = true, .issuerId = authResult.issuer->id, .endpointId = authResult.endpoint->id, .readerId = readerId };
+            EventHKTap s{.status = true, .issuerId = issuerId, .endpointId = endpointId, .readerId = readerId };
             std::vector<uint8_t> d;
             alpaca::serialize(s, d);
             NfcEvent event{.type=HOMEKEY_TAP, .data=d};
@@ -455,35 +474,56 @@ void NfcManager::handleHomeKeyAuth(const std::vector<uint8_t>& select_response) 
           ESP_LOGE(TAG, "Profile Rejected SELECT Response");
           return;
         }
-        auto state = ddk::FlowState::Selected;
-        while (state != ddk::FlowState::Done && state != ddk::FlowState::Failed) {
-            state = profile.step(session, state);
+        constexpr size_t kMaxAuthFlowSteps = 32;
+        const nfcflow::FlowOutcome flowOutcome =
+            nfcflow::runFlowBounded(profile, session, kMaxAuthFlowSteps);
+        if (flowOutcome == nfcflow::FlowOutcome::StepLimit) {
+            ESP_LOGE(TAG, "HomeKey auth flow exceeded %zu steps; aborting", kMaxAuthFlowSteps);
+            profile.control_flow(session, 0x00, 0x00);
+            return;
         }
 
         auto outcome = profile.finalize(session);
-        if (outcome) {
+        const bool usable = homekey::outcomeUsable(
+            outcome.state == ddk::FlowState::Done,
+            outcome.issuer.has_value(),
+            outcome.endpoint.has_value());
+        if (usable) {
             ESP_LOGI(TAG, "Endpoint authenticated in %lli ms", std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now() - startTime).count());
-            publishAuthResult(outcome, m_readerDataManager.reader_identity().sub_identifier);
+            const std::vector<uint8_t> issuerId = outcome.issuer->id;
+            const std::vector<uint8_t> endpointId = outcome.endpoint->id;
+            const std::vector<uint8_t> readerId = session.store().reader_identity().sub_identifier;
+            publishAuthResult(true, issuerId, endpointId, readerId);
             profile.control_flow(session, 0x01, 0x00);
         } else {
+            if (outcome.state == ddk::FlowState::Done) {
+                ESP_LOGW(TAG, "HomeKey outcome unusable: issuer/endpoint missing from store.");
+            }
             profile.control_flow(session, 0x00, 0x00);
         }
     };
 
     auto authenticateCold = [&]() {
-        auto session = buildAuthSession();
+        auto auth = buildAuthSession();
         auto profile = ddk::homekey::make_profile();
-        runAuth(*profile, *session);
+        runAuth(*profile, *auth->session);
     };
 
     if (m_hkAuthPrecomputeEnabled) {
         const uint32_t genNow = m_readerDataGeneration.load(std::memory_order_relaxed);
-        if (m_cachedSession && m_cachedSessionGeneration == genNow) {
+        const uint64_t storeGenNow = m_readerDataManager.generation();
+        if (m_cachedSession &&
+            m_cachedSession->eventGeneration == genNow &&
+            m_cachedSession->storeGeneration == storeGenNow) {
             ESP_LOGI(TAG, "Auth cache hit (gen=%u).", genNow);
             auto profile = ddk::homekey::make_profile();
-            runAuth(*profile, *m_cachedSession);
+            runAuth(*profile, *m_cachedSession->session);
             m_cachedSession.reset();
             return;
+        }
+        if (m_cachedSession) {
+            ESP_LOGI(TAG, "Auth cache stale (gen=%u) -> discarding.", genNow);
+            m_cachedSession.reset();
         }
         ESP_LOGI(TAG, "Auth cache miss (gen=%u) -> cold init.", genNow);
     }

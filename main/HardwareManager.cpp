@@ -1,4 +1,6 @@
 #include "HardwareManager.hpp"
+#include "HardwarePolicy.hpp"
+#include "ConfigManager.hpp"
 #include "LockManager.hpp"
 #include "Pixel.h"
 #include "config.hpp"
@@ -15,6 +17,47 @@ const char* HardwareManager::TAG = "HardwareManager";
 
 const std::array<const char*, 6> pixelTypeMap = { "RGB", "RBG", "BRG", "BGR", "GBR", "GRB" };
 
+namespace {
+
+void clearGpioIntrStatus(uint8_t pin) {
+  const uint64_t mask = hardwarePolicy::pinBitMask(pin);
+  if ((mask & 0xFFFFFFFFULL) != 0) {
+    gpio_ll_clear_intr_status(&GPIO, static_cast<uint32_t>(mask & 0xFFFFFFFFULL));
+  }
+  if ((mask >> 32) != 0) {
+    gpio_ll_clear_intr_status_high(&GPIO, static_cast<uint32_t>(mask >> 32));
+  }
+}
+
+}  // namespace
+
+bool HardwareManager::ensureInitiatorTask() {
+  if (m_initiatorTaskHandle != nullptr) {
+    return true;
+  }
+  const BaseType_t created = xTaskCreateUniversal(initiator_task_entry, "initiator_task", 3580, this, 3,
+                                                  &m_initiatorTaskHandle, 1);
+  if (created != pdPASS || m_initiatorTaskHandle == nullptr) {
+    ESP_LOGE(TAG, "Failed to create initiator task");
+    m_initiatorTaskHandle = nullptr;
+    return false;
+  }
+  return true;
+}
+
+bool HardwareManager::startTimerOnce(esp_timer_handle_t timer, uint64_t delay_us, const char* name) {
+  if (timer == nullptr) {
+    ESP_LOGE(TAG, "Cannot start %s: timer was not created", name);
+    return false;
+  }
+  const esp_err_t err = esp_timer_start_once(timer, delay_us);
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "Failed to start %s: %s", name, esp_err_to_name(err));
+    return false;
+  }
+  return true;
+}
+
 
 /**
  * @brief Initialize HardwareManager state and register event topics and subscribers.
@@ -27,29 +70,34 @@ const std::array<const char*, 6> pixelTypeMap = { "RGB", "RBG", "BRG", "BGR", "G
  *   configure new pin as output and restore action pin state when applicable);
  * - handle NFC-related events to trigger success/failure feedback and the alternate action.
  *
- * @param miscConfig Configuration values controlling GPIO pins, NeoPixel behavior, and timing.
+ * @param configManager Source of snapshots for GPIO pins, NeoPixel behavior, and timing.
  */
-HardwareManager::HardwareManager(const espConfig::actions_config_t& miscConfig)
-    : m_miscConfig(miscConfig),
+espConfig::actions_config_t HardwareManager::actionsConfig() const {
+  return m_configManager.snapshot<espConfig::actions_config_t>();
+}
+
+HardwareManager::HardwareManager(ConfigManager& configManager)
+    : m_configManager(configManager),
       m_hwEventTaskHandle(nullptr),
       m_hwEventQueue(nullptr)
 {
+  const espConfig::actions_config_t cfg = actionsConfig();
   pinAllocations.emplace(PinFunctions::ACTION,
-      GPIOAllocator::instance().acquire(gpio_num_t(miscConfig.gpioActionPin), GPIO_MODE_OUTPUT, GPIOAllocator::PinRole::GpioOut, GPIOAllocator::PinConsumer::Hardware, "ACTION_PIN"));
+      GPIOAllocator::instance().acquire(gpio_num_t(cfg.gpioActionPin), GPIO_MODE_OUTPUT, GPIOAllocator::PinRole::GpioOut, GPIOAllocator::PinConsumer::Hardware, "ACTION_PIN"));
   pinAllocations.emplace(PinFunctions::SUCCESS,
-      GPIOAllocator::instance().acquire(gpio_num_t(miscConfig.nfcSuccessPin), GPIO_MODE_OUTPUT, GPIOAllocator::PinRole::Led, GPIOAllocator::PinConsumer::Hardware, "SUCCESS_AUTH"));
+      GPIOAllocator::instance().acquire(gpio_num_t(cfg.nfcSuccessPin), GPIO_MODE_OUTPUT, GPIOAllocator::PinRole::Led, GPIOAllocator::PinConsumer::Hardware, "SUCCESS_AUTH"));
   pinAllocations.emplace(PinFunctions::FAIL,
-      GPIOAllocator::instance().acquire(gpio_num_t(miscConfig.nfcFailPin), GPIO_MODE_OUTPUT, GPIOAllocator::PinRole::Led, GPIOAllocator::PinConsumer::Hardware, "FAIL_AUTH"));
+      GPIOAllocator::instance().acquire(gpio_num_t(cfg.nfcFailPin), GPIO_MODE_OUTPUT, GPIOAllocator::PinRole::Led, GPIOAllocator::PinConsumer::Hardware, "FAIL_AUTH"));
   pinAllocations.emplace(PinFunctions::PIXEL,
-      GPIOAllocator::instance().acquire(gpio_num_t(miscConfig.nfcNeopixelPin), GPIO_MODE_OUTPUT, GPIOAllocator::PinRole::GpioOut, GPIOAllocator::PinConsumer::Hardware, "NEOPIXEL_PIN"));
+      GPIOAllocator::instance().acquire(gpio_num_t(cfg.nfcNeopixelPin), GPIO_MODE_OUTPUT, GPIOAllocator::PinRole::GpioOut, GPIOAllocator::PinConsumer::Hardware, "NEOPIXEL_PIN"));
   pinAllocations.emplace(PinFunctions::ALT_ACTION,
-      GPIOAllocator::instance().acquire(gpio_num_t(miscConfig.hkAltActionPin), GPIO_MODE_OUTPUT, GPIOAllocator::PinRole::GpioOut, GPIOAllocator::PinConsumer::Hardware, "ALT_ACTION"));
+      GPIOAllocator::instance().acquire(gpio_num_t(cfg.hkAltActionPin), GPIO_MODE_OUTPUT, GPIOAllocator::PinRole::GpioOut, GPIOAllocator::PinConsumer::Hardware, "ALT_ACTION"));
   pinAllocations.emplace(PinFunctions::ALT_ACTION_LED,
-      GPIOAllocator::instance().acquire(gpio_num_t(miscConfig.hkAltActionInitLedPin), GPIO_MODE_OUTPUT, GPIOAllocator::PinRole::Led, GPIOAllocator::PinConsumer::Hardware, "ALT_ACTION_LED"));
+      GPIOAllocator::instance().acquire(gpio_num_t(cfg.hkAltActionInitLedPin), GPIO_MODE_OUTPUT, GPIOAllocator::PinRole::Led, GPIOAllocator::PinConsumer::Hardware, "ALT_ACTION_LED"));
   pinAllocations.emplace(PinFunctions::ALT_ACTION_INIT,
-      GPIOAllocator::instance().acquire(gpio_num_t(miscConfig.hkAltActionInitPin), GPIO_MODE_INPUT, GPIOAllocator::PinRole::Irq, GPIOAllocator::PinConsumer::Hardware, "INIT_ALT_ACTION"));
+      GPIOAllocator::instance().acquire(gpio_num_t(cfg.hkAltActionInitPin), GPIO_MODE_INPUT, GPIOAllocator::PinRole::Irq, GPIOAllocator::PinConsumer::Hardware, "INIT_ALT_ACTION"));
   pinAllocations.emplace(PinFunctions::TAG_EVENT,
-      GPIOAllocator::instance().acquire(gpio_num_t(miscConfig.tagEventPin), GPIO_MODE_OUTPUT, GPIOAllocator::PinRole::Led, GPIOAllocator::PinConsumer::Hardware, "TAG_EVENT_PIN"));
+      GPIOAllocator::instance().acquire(gpio_num_t(cfg.tagEventPin), GPIO_MODE_OUTPUT, GPIOAllocator::PinRole::Led, GPIOAllocator::PinConsumer::Hardware, "TAG_EVENT_PIN"));
   for(auto &p : pinAllocations){
     if(!p.second.has_value()){
       ESP_LOGW(TAG, "Could not acquire GPIO Pin for '%s' with error '%s'", pin_function_str(p.first), GPIOAllocator::error_str(p.second.error()));
@@ -146,15 +194,16 @@ HardwareManager::HardwareManager(const espConfig::actions_config_t& miscConfig)
         if (m_initiatorQueue == nullptr) {
           m_initiatorQueue = xQueueCreate(1, sizeof(uint8_t));
         }
-        if (m_initiatorTaskHandle == nullptr) {
-          xTaskCreateUniversal(initiator_task_entry, "initiator_task", 3580, this, 3, &m_initiatorTaskHandle, 1);
+        if (m_initiatorQueue == nullptr || !ensureInitiatorTask()) {
+          ESP_LOGE(TAG, "Cannot use ALT_ACTION_INIT pin %d: initiator task/queue unavailable", s.newValue);
+          return;  // new_lease still goes out of scope and releases the pin
         }
         if(!isr_service_installed){
           esp_err_t err = gpio_install_isr_service(0);
           if(err == ESP_OK || err == ESP_ERR_INVALID_STATE) isr_service_installed = true;
         }
         gpio_set_intr_type(gpio_num_t(s.newValue), GPIO_INTR_NEGEDGE);
-        gpio_ll_clear_intr_status(&GPIO, 1U << s.newValue);
+        clearGpioIntrStatus(s.newValue);
         gpio_isr_handler_add(gpio_num_t(s.newValue), initiator_isr_handler, (void*)this);
       }
 
@@ -213,16 +262,17 @@ void HardwareManager::begin() {
     }
   });
     ESP_LOGI(TAG, "Initializing hardware pins...");
+    const espConfig::actions_config_t cfg = actionsConfig();
 
     // --- Initialize GPIO Pins ---
     if(live(pinAllocations.at(SUCCESS))){
-      pinAllocations.at(SUCCESS).value().set_level(!m_miscConfig.nfcSuccessHL);
+      pinAllocations.at(SUCCESS).value().set_level(!cfg.nfcSuccessHL);
     }
     if(live(pinAllocations.at(FAIL))){
-      pinAllocations.at(FAIL).value().set_level(!m_miscConfig.nfcFailHL);
+      pinAllocations.at(FAIL).value().set_level(!cfg.nfcFailHL);
     }
     if(live(pinAllocations.at(TAG_EVENT))){
-      pinAllocations.at(TAG_EVENT).value().set_level(!m_miscConfig.tagEventHL);
+      pinAllocations.at(TAG_EVENT).value().set_level(!cfg.tagEventHL);
     }
     if(live(pinAllocations.at(ALT_ACTION_LED))){
       pinAllocations.at(ALT_ACTION_LED).value().set_level(0);
@@ -231,25 +281,31 @@ void HardwareManager::begin() {
       gpio_num_t init_pin = pinAllocations.at(ALT_ACTION_INIT).value().get_pin();
       pinAllocations.at(ALT_ACTION_INIT).value().set_pullup(true);
       m_initiatorQueue = xQueueCreate(1, sizeof(uint8_t));
-      xTaskCreateUniversal(initiator_task_entry, "initiator_task", 3580, this, 3, &m_initiatorTaskHandle, 1);
-      if(esp_err_t err = gpio_install_isr_service(0); err == ESP_OK || err == ESP_ERR_INVALID_STATE){
-        isr_service_installed = true;
+      if (m_initiatorQueue == nullptr || !ensureInitiatorTask()) {
+        ESP_LOGE(TAG, "ALT_ACTION_INIT pin %d disabled: could not create initiator task/queue", init_pin);
+        // Roll back ownership so the pin is not stranded as claimed with no handler.
+        pinAllocations.at(ALT_ACTION_INIT) =
+            std::unexpected<GPIOAllocator::GPIOAllocatorError>(GPIOAllocator::INVALID_GPIO_NUM);
+      } else {
+        if(esp_err_t err = gpio_install_isr_service(0); err == ESP_OK || err == ESP_ERR_INVALID_STATE){
+          isr_service_installed = true;
+        }
+        gpio_set_intr_type(init_pin, GPIO_INTR_NEGEDGE);
+        clearGpioIntrStatus(static_cast<uint8_t>(init_pin));
+        gpio_isr_handler_add(init_pin, initiator_isr_handler, (void*) this);
       }
-      gpio_set_intr_type(init_pin, GPIO_INTR_NEGEDGE);
-      gpio_ll_clear_intr_status(&GPIO, 1U << init_pin);
-      gpio_isr_handler_add(init_pin, initiator_isr_handler, (void*) this);
     }
 
     // --- Initialize NeoPixel ---
     if (live(pinAllocations.at(PIXEL))) {
-        size_t pixelTypeIndex = m_miscConfig.neoPixelType;
+        size_t pixelTypeIndex = cfg.neoPixelType;
         if (pixelTypeIndex >= pixelTypeMap.size()) {
             ESP_LOGW(TAG, "Invalid NeoPixel type index (%d), defaulting to GRB.", pixelTypeIndex);
             pixelTypeIndex = 5; // GRB
         }
-        m_pixel = new Pixel(m_miscConfig.nfcNeopixelPin, pixelTypeMap[pixelTypeIndex]);
+        m_pixel = new Pixel(cfg.nfcNeopixelPin, pixelTypeMap[pixelTypeIndex]);
         m_pixel->off(); // Ensure pixel is off at startup
-        ESP_LOGI(TAG, "NeoPixel initialized on pin %d with type %s.", m_miscConfig.nfcNeopixelPin, pixelTypeMap[pixelTypeIndex]);
+        ESP_LOGI(TAG, "NeoPixel initialized on pin %d with type %s.", cfg.nfcNeopixelPin, pixelTypeMap[pixelTypeIndex]);
     } else {
         ESP_LOGI(TAG, "NeoPixel disabled, no pin configured.");
     }
@@ -346,15 +402,26 @@ void HardwareManager::begin() {
     create_timer(altActionInit_timer_args, m_altActionInitTimer, "altActionInitTimer");
 
     m_hwEventQueue = xQueueCreate(10, sizeof(HwEvent));
-    // 5,120 B, up from 3,580. The board named the number itself: `GET /eqiva/status` on
-    // the classic ESP32 bench board, 2026-12-06, reports worst-ever free stack per task
-    // and this one had **564 B of 3,580 left** — third tightest on the board, behind only
-    // the two `ipc` tasks, and inside the 1,024 B floor this tree warns at. The task takes
-    // events off `m_hwEventQueue` and calls into HomeSpan, MQTT and the lock layer from
-    // them, so the depth depends on the deepest thing a tag or a GPIO event can trigger,
-    // which is not something the 3,580 was ever measured against. Cost 1,540 B of
-    // internal RAM against 68,156 B free on that board.
-    xTaskCreateUniversal(hwEventTaskEntry, "hw_event_task", 5120, this, 3, &m_hwEventTaskHandle, 1);
+    if (m_hwEventQueue == nullptr) {
+      ESP_LOGE(TAG, "Failed to create hardware event queue; feedback and lock output disabled");
+    } else {
+      // 5,120 B, up from 3,580. The board named the number itself: `GET /eqiva/status` on
+      // the classic ESP32 bench board, 2026-12-06, reports worst-ever free stack per task
+      // and this one had **564 B of 3,580 left** — third tightest on the board, behind only
+      // the two `ipc` tasks, and inside the 1,024 B floor this tree warns at. The task takes
+      // events off `m_hwEventQueue` and calls into HomeSpan, MQTT and the lock layer from
+      // them, so the depth depends on the deepest thing a tag or a GPIO event can trigger,
+      // which is not something the 3,580 was ever measured against. Cost 1,540 B of
+      // internal RAM against 68,156 B free on that board.
+      const BaseType_t created = xTaskCreateUniversal(hwEventTaskEntry, "hw_event_task", 5120, this, 3,
+                                                      &m_hwEventTaskHandle, 1);
+      if (created != pdPASS || m_hwEventTaskHandle == nullptr) {
+        ESP_LOGE(TAG, "Failed to create hardware event task; feedback and lock output disabled");
+        m_hwEventTaskHandle = nullptr;
+        vQueueDelete(m_hwEventQueue);
+        m_hwEventQueue = nullptr;
+      }
+    }
     ESP_LOGI(TAG, "Hardware initialization complete.");
 }
 
@@ -414,30 +481,38 @@ void HardwareManager::handleTimer(void* arg){
   TimerSources t = context->timer_source;
 
   switch (t) {
-    case TimerSources::GPIO_S:
-      if(live(i->pinAllocations.at(SUCCESS))) i->pinAllocations.at(SUCCESS).value().set_level(!i->m_miscConfig.nfcSuccessHL);
+    case TimerSources::GPIO_S: {
+      const auto cfg = i->actionsConfig();
+      if(live(i->pinAllocations.at(SUCCESS))) i->pinAllocations.at(SUCCESS).value().set_level(!cfg.nfcSuccessHL);
       ESP_LOGD(TAG, "GPIO_S");
       break;
-    case TimerSources::GPIO_F:
-      if(live(i->pinAllocations.at(FAIL))) i->pinAllocations.at(FAIL).value().set_level(!i->m_miscConfig.nfcFailHL);
+    }
+    case TimerSources::GPIO_F: {
+      const auto cfg = i->actionsConfig();
+      if(live(i->pinAllocations.at(FAIL))) i->pinAllocations.at(FAIL).value().set_level(!cfg.nfcFailHL);
       ESP_LOGD(TAG, "GPIO_F");
       break;
-    case TimerSources::TAG_EVENT:
-      if(live(i->pinAllocations.at(TAG_EVENT))) i->pinAllocations.at(TAG_EVENT).value().set_level(!i->m_miscConfig.tagEventHL);
+    }
+    case TimerSources::TAG_EVENT: {
+      const auto cfg = i->actionsConfig();
+      if(live(i->pinAllocations.at(TAG_EVENT))) i->pinAllocations.at(TAG_EVENT).value().set_level(!cfg.tagEventHL);
       ESP_LOGD(TAG, "TAG_EVENT");
       break;
+    }
     case TimerSources::PIXEL_S:
     case TimerSources::PIXEL_F:
     case TimerSources::PIXEL_TAG_EVENT:
       i->m_pixel->off();
       ESP_LOGD(TAG, "PIXEL");
       break;
-    case TimerSources::ALT_GPIO:
-      if(live(i->pinAllocations.at(ALT_ACTION))) i->pinAllocations.at(ALT_ACTION).value().set_level(!i->m_miscConfig.hkAltActionGpioState);
+    case TimerSources::ALT_GPIO: {
+      const auto cfg = i->actionsConfig();
+      if(live(i->pinAllocations.at(ALT_ACTION))) i->pinAllocations.at(ALT_ACTION).value().set_level(!cfg.hkAltActionGpioState);
       ESP_LOGD(TAG, "ALT_GPIO");
       break;
+    }
     case TimerSources::ALT_GPIO_INIT:
-      i->m_altActionArmed = false;
+      i->m_altActionArmed.store(false);
       if(live(i->pinAllocations.at(ALT_ACTION_LED))) i->pinAllocations.at(ALT_ACTION_LED).value().set_level(0);
       ESP_LOGD(TAG, "ALT_GPIO_INIT");
       break;
@@ -480,19 +555,23 @@ void IRAM_ATTR HardwareManager::initiator_isr_handler(void* arg) {
  *
  * Side effects:
  * - Sets `m_altActionArmed` to true.
- * - Writes HIGH to `m_miscConfig.hkAltActionInitLedPin` when that pin is not 255.
- * - Starts `m_altActionInitTimer` for `m_miscConfig.hkAltActionInitTimeout` milliseconds.
+ * - Writes HIGH to the configured `hkAltActionInitLedPin` when that pin is not 255.
+ * - Starts `m_altActionInitTimer` for the configured `hkAltActionInitTimeout` milliseconds.
  */
 void HardwareManager::initiator_task() {
     uint8_t dummy;
     while (true) {
         if (xQueueReceive(m_initiatorQueue, &dummy, portMAX_DELAY)) {
-            if (!m_altActionArmed) {
-                ESP_LOGI(TAG, "Alt action armed for %dms", m_miscConfig.hkAltActionInitTimeout);
-                m_altActionArmed = true;
+            if (!m_altActionArmed.exchange(true)) {
+                const espConfig::actions_config_t cfg = actionsConfig();
+                ESP_LOGI(TAG, "Alt action armed for %dms", cfg.hkAltActionInitTimeout);
                 if(live(pinAllocations.at(ALT_ACTION_LED))) pinAllocations.at(ALT_ACTION_LED).value().set_level(1);
 
-                if (m_altActionInitTimer) esp_timer_start_once(m_altActionInitTimer, m_miscConfig.hkAltActionInitTimeout * 1000);
+                if (!startTimerOnce(m_altActionInitTimer, cfg.hkAltActionInitTimeout * 1000ULL,
+                                    "altActionInitTimer")) {
+                    m_altActionArmed.store(false);
+                    if(live(pinAllocations.at(ALT_ACTION_LED))) pinAllocations.at(ALT_ACTION_LED).value().set_level(0);
+                }
             }
         }
     }
@@ -504,7 +583,8 @@ void HardwareManager::initiator_task() {
  * If a GPIO action pin is configured the function sets that pin to the configured lock or unlock level and publishes an EventLockState whose `currentState` equals the received state, `targetState` is `UNKNOWN`, and `source` is `INTERNAL` to the lock update topic. If no action pin is configured (pin value 255), the command is ignored.
  */
 void HardwareManager::applyLockState(int receivedState) {
-    if (m_miscConfig.gpioActionPin == 255) {
+    const espConfig::actions_config_t cfg = actionsConfig();
+    if (cfg.gpioActionPin == 255) {
         ESP_LOGI(TAG, "Received lock command but no action pin is configured.");
         return;
     }
@@ -518,9 +598,9 @@ void HardwareManager::applyLockState(int receivedState) {
       return;
     }
     if (receivedState == LockManager::LOCKED) {
-        action->set_level(m_miscConfig.gpioActionLockState);
+        action->set_level(cfg.gpioActionLockState);
     } else if (receivedState == LockManager::UNLOCKED) {
-        action->set_level(m_miscConfig.gpioActionUnlockState);
+        action->set_level(cfg.gpioActionUnlockState);
     }
     gpio_hold_en(action->get_pin());
     EventLockState s{
@@ -542,12 +622,13 @@ void HardwareManager::applyLockState(int receivedState) {
  * @note The timer is started for @c hkAltActionTimeout milliseconds.
  */
 void HardwareManager::triggerAltAction() {
-  if (m_altActionArmed) { 
+  if (m_altActionArmed.load()) {
       AppEventLoop::publish(HW_EVENT, HW_ALT_ACTION, nullptr, 0);
       if (live(pinAllocations.at(ALT_ACTION))) {
-          ESP_LOGI(TAG, "Triggering alt action on pin %d for %dms", m_miscConfig.hkAltActionPin, m_miscConfig.hkAltActionTimeout);
-          pinAllocations.at(ALT_ACTION)->set_level(m_miscConfig.hkAltActionGpioState);
-          if (m_altActionTimer) esp_timer_start_once(m_altActionTimer, m_miscConfig.hkAltActionTimeout * 1000);
+          const espConfig::actions_config_t cfg = actionsConfig();
+          ESP_LOGI(TAG, "Triggering alt action on pin %d for %dms", cfg.hkAltActionPin, cfg.hkAltActionTimeout);
+          pinAllocations.at(ALT_ACTION)->set_level(cfg.hkAltActionGpioState);
+          startTimerOnce(m_altActionTimer, cfg.hkAltActionTimeout * 1000ULL, "altActionTimer");
       }
   }
 }
@@ -606,26 +687,27 @@ void HardwareManager::hwEventTask() {
  * duration (via SharedLed arbitration when the pin is shared with the status LED).
  */
 void HardwareManager::runFeedbackSequence(HwEventType feedback) {
+    const espConfig::actions_config_t cfg = actionsConfig();
     switch (feedback) {
         case HwEventType::FEEDBACK_SUCCESS:
             ESP_LOGD(TAG, "Executing SUCCESS feedback sequence.");
             if(m_gpioSuccessTimer && esp_timer_is_active(m_gpioSuccessTimer)) esp_timer_stop(m_gpioSuccessTimer);
             if(m_pixelSuccessTimer && esp_timer_is_active(m_pixelSuccessTimer)) esp_timer_stop(m_pixelSuccessTimer);
             if (m_pixel != nullptr) {
-                auto color = m_miscConfig.neopixelSuccessColor;
+                auto color = cfg.neopixelSuccessColor;
                 m_pixel->set(m_pixel->RGB(color[espConfig::actions_config_t::colorMap::R], color[espConfig::actions_config_t::colorMap::G], color[espConfig::actions_config_t::colorMap::B]));
 
-                if (m_pixelSuccessTimer) esp_timer_start_once(m_pixelSuccessTimer, m_miscConfig.neopixelSuccessTime * 1000);
+                startTimerOnce(m_pixelSuccessTimer, cfg.neopixelSuccessTime * 1000ULL, "pixelSuccessTimer");
             }
             if (live(pinAllocations.at(SUCCESS))) {
                 auto& success_lease = pinAllocations.at(SUCCESS).value();
                 // Shared LED (e.g. HomeSpan status pin): the arbiter
                 // drives the flash and restores the blink afterwards.
                 if (!SharedLed::preempt_pin(static_cast<int>(success_lease.get_pin()),
-                                            m_miscConfig.nfcSuccessHL,
-                                            m_miscConfig.nfcSuccessTime)) {
-                    success_lease.set_level(m_miscConfig.nfcSuccessHL);
-                    if (m_gpioSuccessTimer) esp_timer_start_once(m_gpioSuccessTimer, m_miscConfig.nfcSuccessTime * 1000);
+                                            cfg.nfcSuccessHL,
+                                            cfg.nfcSuccessTime)) {
+                    success_lease.set_level(cfg.nfcSuccessHL);
+                    startTimerOnce(m_gpioSuccessTimer, cfg.nfcSuccessTime * 1000ULL, "gpioSuccessTimer");
                 }
             }
             break;
@@ -635,18 +717,18 @@ void HardwareManager::runFeedbackSequence(HwEventType feedback) {
             if(m_gpioFailTimer && esp_timer_is_active(m_gpioFailTimer)) esp_timer_stop(m_gpioFailTimer);
             if(m_pixelFailTimer && esp_timer_is_active(m_pixelFailTimer)) esp_timer_stop(m_pixelFailTimer);
             if (m_pixel != nullptr) {
-                auto color = m_miscConfig.neopixelFailureColor;
+                auto color = cfg.neopixelFailureColor;
                 m_pixel->set(m_pixel->RGB(color[espConfig::actions_config_t::colorMap::R], color[espConfig::actions_config_t::colorMap::G], color[espConfig::actions_config_t::colorMap::B]));
 
-                if (m_pixelFailTimer) esp_timer_start_once(m_pixelFailTimer, m_miscConfig.neopixelFailTime * 1000);
+                startTimerOnce(m_pixelFailTimer, cfg.neopixelFailTime * 1000ULL, "pixelFailTimer");
             }
             if (live(pinAllocations.at(FAIL))) {
                 auto& fail_lease = pinAllocations.at(FAIL).value();
                 if (!SharedLed::preempt_pin(static_cast<int>(fail_lease.get_pin()),
-                                            m_miscConfig.nfcFailHL,
-                                            m_miscConfig.nfcFailTime)) {
-                    fail_lease.set_level(m_miscConfig.nfcFailHL);
-                    if (m_gpioFailTimer) esp_timer_start_once(m_gpioFailTimer, m_miscConfig.nfcFailTime * 1000);
+                                            cfg.nfcFailHL,
+                                            cfg.nfcFailTime)) {
+                    fail_lease.set_level(cfg.nfcFailHL);
+                    startTimerOnce(m_gpioFailTimer, cfg.nfcFailTime * 1000ULL, "gpioFailTimer");
                 }
             }
             break;
@@ -655,18 +737,18 @@ void HardwareManager::runFeedbackSequence(HwEventType feedback) {
             if(m_tagEventTimer && esp_timer_is_active(m_tagEventTimer)) esp_timer_stop(m_tagEventTimer);
             if(m_pixelTagEventTimer && esp_timer_is_active(m_pixelTagEventTimer)) esp_timer_stop(m_pixelTagEventTimer);
             if (m_pixel != nullptr) {
-                auto color = m_miscConfig.neopixelTagEventColor;
+                auto color = cfg.neopixelTagEventColor;
                 m_pixel->set(m_pixel->RGB(color[espConfig::actions_config_t::colorMap::R], color[espConfig::actions_config_t::colorMap::G], color[espConfig::actions_config_t::colorMap::B]));
 
-                if (m_pixelTagEventTimer) esp_timer_start_once(m_pixelTagEventTimer, m_miscConfig.neopixelTagEventTime * 1000);
+                startTimerOnce(m_pixelTagEventTimer, cfg.neopixelTagEventTime * 1000ULL, "pixelTagEventTimer");
             }
             if (live(pinAllocations.at(TAG_EVENT))) {
                 auto& tag_lease = pinAllocations.at(TAG_EVENT).value();
                 if (!SharedLed::preempt_pin(static_cast<int>(tag_lease.get_pin()),
-                                            m_miscConfig.tagEventHL,
-                                            m_miscConfig.tagEventTimeout)) {
-                    tag_lease.set_level(m_miscConfig.tagEventHL);
-                            if (m_tagEventTimer) esp_timer_start_once(m_tagEventTimer, m_miscConfig.tagEventTimeout * 1000);
+                                            cfg.tagEventHL,
+                                            cfg.tagEventTimeout)) {
+                    tag_lease.set_level(cfg.tagEventHL);
+                            startTimerOnce(m_tagEventTimer, cfg.tagEventTimeout * 1000ULL, "tagEventTimer");
                         }
                     }
                     break;

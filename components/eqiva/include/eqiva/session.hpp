@@ -136,6 +136,7 @@ public:
 private:
   std::vector<std::vector<uint8_t>> sendSecure(uint8_t messageId, std::span<const uint8_t> body);
   Event handleSecure(uint8_t messageId, std::span<const uint8_t> body);
+  void rejectCandidate();
 
   Credentials m_credentials;
   message::ConnectionInfo m_connectionInfo{};
@@ -145,7 +146,11 @@ private:
   uint16_t m_remoteCounter = 0;
 
   // Set while a PAIRING_REQUEST is outstanding, i.e. the session is already
-  // encrypting with a key the lock has not confirmed yet.
-  bool m_haveCandidateKey = false;};
+  // encrypting with a key the lock has not confirmed yet. The credentials from
+  // before the attempt are kept so a rejection or security failure can restore
+  // the working key instead of leaving the session on an unconfirmed one.
+  bool m_haveCandidateKey = false;
+  Credentials m_previousCredentials{};
+};
 
 }  // namespace eqiva

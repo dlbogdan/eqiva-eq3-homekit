@@ -1,6 +1,7 @@
 #include "eqiva_ble/runner.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
@@ -62,17 +63,13 @@ constexpr std::array<uint8_t, 16> kWriteUuid = {0x31, 0x41, 0xdd, 0x40, 0x15, 0x
 constexpr std::array<uint8_t, 16> kNotifyUuid = {0x35, 0x9d, 0x48, 0x20, 0x15, 0xdb, 0x11, 0xe6,
                                                  0x82, 0xbd, 0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b};
 
-/**
- * Scan at full duty cycle while a session is waiting for the lock: the window
- * equals the interval, so the receiver is never deliberately deaf. This is not a
- * power setting - it only applies for the second or two a scan takes - and it
- * halves the latency floor, because with a half-duty scan the lock's next
- * advertisement can fall in a blind slot.
- */
-constexpr uint16_t kScanIntervalUnits = 0x0030;
-constexpr uint16_t kScanWindowUnits = 0x0030;
-/** Settle time between one scan pass ending and the next starting. */
-constexpr uint16_t kScanRetryGapMs = 150;
+/** Sentinel for "no tx power was ever configured" (startHost not called yet). */
+constexpr int kTxPowerUnset = -1000;
+std::atomic<int> g_txPowerDbm{kTxPowerUnset};
+
+esp_power_level_t blePowerLevelForDbm(int dbm);
+void applyHostTxPower(int txPowerDbm);
+void applyConnectionTxPower(uint16_t connHandle);
 
 /**
  * How long a cancelled GAP procedure is given to unwind before the next one is
@@ -86,15 +83,30 @@ constexpr uint16_t kScanRetryGapMs = 150;
 constexpr uint16_t kGapSettleMs = 1000;
 /** Poll interval while waiting for GAP to report nothing in flight. */
 constexpr uint16_t kGapSettlePollMs = 20;
-/**
- * Refusals to start a scan that are tolerated inside one scan stage. The budget,
- * not this count, bounds the stage: a refusal costs at most kGapSettleMs of it, so
- * four of them cannot eat the 10 s the stage is meant to spend listening.
- */
-constexpr unsigned kScanRefusalMax = 4;
-
 /** A lock fragment is one status byte plus at most 15 payload bytes. */
 constexpr size_t kMaxFragment = 32;
+
+/**
+ * Connection parameters for the link to the lock, matching what Bluedroid
+ * (and therefore the working ESPHome reference) negotiates by default.
+ *
+ * NimBLE's defaults (`nullptr` passed to ble_gap_connect) are 30-50 ms
+ * connection interval and a 2.56 s supervision timeout. At the edge of range
+ * that is a much weaker link than Bluedroid's 12.5-15 ms / 6 s: fewer
+ * retransmission opportunities per second, and the link is declared dead
+ * after 2.56 s of loss instead of 6 s. The lock only holds a connection for
+ * one session, so the faster interval costs nothing when idle.
+ */
+constexpr struct ble_gap_conn_params kLinkConnParams = {
+    .scan_itvl = 0x0010,            // 10 ms
+    .scan_window = 0x0010,          // 10 ms (full duty while initiating)
+    .itvl_min = 10,                 // 12.5 ms
+    .itvl_max = 12,                 // 15 ms
+    .latency = 0,
+    .supervision_timeout = 600,     // 6 s (10 ms units)
+    .min_ce_len = 0,
+    .max_ce_len = 0,
+};
 
 ble_uuid_any_t uuid128(const std::array<uint8_t, 16> &displayOrder) {
   ble_uuid_any_t uuid;
@@ -342,7 +354,22 @@ const char *cccdModeName(CccdMode mode) {
  * codes (0x200 + HCI error), not the plain 0x13 a peer normally sends.
  */
 const char *disconnectReasonName(int reason) {
-  switch (reason) {
+  // Disconnect events carry BLE_HS_HCI_ERR(code) (0x200 + HCI error), while the
+  // HCI error constants themselves are bare. Normalise both to the HCI code.
+  const int hci = reason >= 0x200 ? reason - 0x200 : reason;
+  switch (hci) {
+    case 0x0000:
+      return "unspecified";
+    case 0x0008:  // BLE_ERR_CONN_SPVN_TMO
+      return "supervision timeout";
+    case 0x000a:  // BLE_ERR_CONN_LIMIT
+      return "connection limit";
+    case 0x000c:  // BLE_ERR_CMD_DISALLOWED
+      return "command disallowed";
+    case 0x000d:  // BLE_ERR_CONN_REJ_RESOURCES
+      return "rejected, resources";
+    case 0x000e:  // BLE_ERR_CONN_REJ_SECURITY
+      return "rejected for security reasons";
     case 0x0013:  // BLE_ERR_REM_USER_CONN_TERM
       return "remote terminated";
     case 0x0014:  // BLE_ERR_RD_CONN_TERM_RESRCS
@@ -350,21 +377,9 @@ const char *disconnectReasonName(int reason) {
     case 0x0015:  // BLE_ERR_RD_CONN_TERM_PWROFF
       return "remote terminated, power off";
     case 0x0016:  // BLE_ERR_CONN_TERM_LOCAL
-      return "local terminated";
-    case 0x0008:  // BLE_ERR_CONN_SPVN_TMO
-      return "supervision timeout";
-    case 0x0200:  // BLE_HS_HCI_ERR(BLE_ERR_SUCCESS)
-      return "unspecified";
-    case 0x020a:  // BLE_ERR_CONN_LIMIT
-      return "connection limit";
-    case 0x020c:  // BLE_ERR_CMD_DISALLOWED
-      return "command disallowed";
-    case 0x020d:  // BLE_ERR_CONN_REJ_RESOURCES
-      return "rejected, resources";
-    case 0x020e:  // BLE_ERR_CONN_REJ_SECURITY
-      return "rejected for security reasons";
-    case 0x0216:  // BLE_ERR_CONN_TERM_LOCAL
       return "terminated locally";
+    case 0x003e:  // BLE_ERR_CONN_ESTABLISHMENT
+      return "connection establishment failed";
     default:
       return "other reason";
   }
@@ -404,74 +419,98 @@ public:
       return result;
     }
 
+    // A persistent-link disable requested from another task is applied here,
+    // on the worker that owns the NimBLE session, before the next job starts.
+    processPendingLinkDrop();
     beginJob();
     panicbox_set_phase(PANICBOX_PHASE_START);
     result.timings.wifiRssi = readWifiRssi();
     const int64_t jobStart = nowUs();
     Stage failure = Stage::None;
+    bool usedCachedGatt = false;
 
     do {
-      if (!m_persistent || !linkUp()) {
-        // Try connecting straight away before scanning anything. The address is
-        // already known from the credential, and a scan is pure cost here:
-        // measured 0.008-7.0 s of the 4.7-13.5 s a session takes, with the wide
-        // spread because the lock stops advertising for a while after every
-        // connection. If the direct attempt takes, the whole stage disappears.
-        int64_t stageStart = nowUs();
+      if (abortRequested()) {
+        failure = Stage::Local;
+        result.error = ErrorCode::LocalAbort;
+        break;
+      }
+      if (!m_persistent.load() || !linkUp()) {
+        // One GAP connect procedure both listens for the lock's advertisement and
+        // initiates the link. The old flow scanned until it heard the lock, then
+        // cancelled the scan and asked for a fresh connect - which on this lock waits
+        // for a second advertisement interval, measured at 1-6 s on top of the scan.
+        // Keeping the initiating scan running means the first advertisement is used
+        // to connect instead of only to prove the lock is there.
+        if (m_connHandle.load() != BLE_HS_CONN_HANDLE_NONE) {
+          // A link left over from an earlier failed/discovered-poorly job cannot be
+          // reused and would make ble_gap_connect fail with no free connection slot.
+          dropLink();
+        }
+        clearLink();
+        const int64_t connectStart = nowUs();
         panicbox_set_phase(PANICBOX_PHASE_CONNECT);
-        bool connected = connectPeer(address, budget, budget.connectFastMs);
-        if (connected) {
-          result.timings.connectMs = elapsedMs(stageStart);
-          ESP_LOGI(TAG, "connected without scanning (%" PRIu32 " ms)", result.timings.connectMs);
+        if (connectPeer(address, budget.connectMs)) {
+          result.timings.connectMs = elapsedMs(connectStart);
+          ESP_LOGI(TAG, "connected (%" PRIu32 " ms)", result.timings.connectMs);
+        } else if (abortRequested()) {
+          failure = Stage::Local;
+          result.error = ErrorCode::LocalAbort;
+          break;
         } else {
-          stageStart = nowUs();
-          panicbox_set_phase(PANICBOX_PHASE_SCAN);
-          const ScanOutcome found = scanPeer(address, budget);
-          // Recorded whether or not it worked: a scan/peer-not-found row with
-          // scan=0 is useless in the timing tables, and the scan is exactly the
-          // stage that explains a long failed session.
-          result.timings.scanMs = elapsedMs(stageStart);
-          if (found != ScanOutcome::Found) {
+          const int startRc = m_connectStartRc.load();
+          const int connectStatus = m_connectStatus.load();
+          if (startRc != 0) {
+            // GAP refused to start the only procedure we had: our radio, not the lock.
             failure = Stage::Scan;
-            // Three outcomes, two sentences. `scan/peer-not-found` now always
-            // means the radio listened for the budget and the lock said nothing;
-            // a scan GAP refused is `scan/radio-unavailable`, which is our
-            // problem, not the lock's absence.
-            result.error = scanError(found);
+            result.error = ErrorCode::RadioUnavailable;
+            result.timings.scanMs = elapsedMs(connectStart);
+          } else if (connectStatus == 0 || connectStatus == BLE_HS_EAPP || connectStatus == BLE_HS_ETIMEOUT) {
+            // The initiating scan listened for the whole budget and never completed a
+            // connection: the lock was not advertising or another central held it.
+            failure = Stage::Scan;
+            result.error = ErrorCode::PeerNotFound;
+            result.timings.scanMs = elapsedMs(connectStart);
+          } else {
+            failure = Stage::Connect;
+            result.error = ErrorCode::ConnectFailed;
+            result.timings.connectMs = elapsedMs(connectStart);
+          }
+          break;
+        }
+
+        int64_t stageStart = nowUs();
+        panicbox_set_phase(PANICBOX_PHASE_DISCOVER);
+        if (m_cccdMode.load() == CccdMode::Skip && loadCachedGatt(address)) {
+          // The EQIVA service/characteristics live at fixed handles on a given
+          // lock. Discovery costs ~250 ms per connection, so remember them for
+          // the rest of this boot and skip the two GATT discovery procedures.
+          usedCachedGatt = true;
+          ESP_LOGI(TAG, "using cached GATT handles write=%u notify=%u", static_cast<unsigned>(m_writeHandle.load()),
+                   static_cast<unsigned>(m_notifyHandle.load()));
+        } else {
+          if (!discoverService(budget)) {
+            failure = Stage::Discover;
+            result.error = m_discoverError;
             break;
           }
+          result.timings.discoverMs = elapsedMs(stageStart);
+          rememberGatt(address);
 
           stageStart = nowUs();
-          panicbox_set_phase(PANICBOX_PHASE_LINK);
-          if (!connectPeer(address, budget, budget.connectMs)) {
-            failure = Stage::Connect;
-            result.error = m_connectStatus == BLE_HS_ETIMEOUT ? ErrorCode::Timeout : ErrorCode::ConnectFailed;
+          panicbox_set_phase(PANICBOX_PHASE_SUBSCRIBE);
+          if (!subscribe(budget)) {
+            failure = Stage::Subscribe;
+            result.error = m_subscribeError;
             break;
           }
-          result.timings.connectMs = elapsedMs(stageStart);
+          result.timings.subscribeMs = elapsedMs(stageStart);
         }
-
-        stageStart = nowUs();
-        panicbox_set_phase(PANICBOX_PHASE_DISCOVER);
-        if (!discoverService(budget)) {
-          failure = Stage::Discover;
-          result.error = m_discoverError;
-          break;
-        }
-        result.timings.discoverMs = elapsedMs(stageStart);
-
-        stageStart = nowUs();
-        panicbox_set_phase(PANICBOX_PHASE_SUBSCRIBE);
-        if (!subscribe(budget)) {
-          failure = Stage::Subscribe;
-          result.error = m_subscribeError;
-          break;
-        }
-        result.timings.subscribeMs = elapsedMs(stageStart);
       }
 
       int8_t rssi = 0;
-      if (m_connHandle != BLE_HS_CONN_HANDLE_NONE && ble_gap_conn_rssi(m_connHandle, &rssi) == 0) {
+      const uint16_t connHandle = m_connHandle.load();
+      if (connHandle != BLE_HS_CONN_HANDLE_NONE && ble_gap_conn_rssi(connHandle, &rssi) == 0) {
         result.timings.rssi = rssi;
       }
 
@@ -486,12 +525,22 @@ public:
       failure = drive(action, credentials, budget, cardKey, userName, newUserKey, result);
       m_session = nullptr;
       m_deframer = nullptr;
+      if (usedCachedGatt && (failure != Stage::None || result.error != ErrorCode::None)) {
+        // A session that failed on cached handles forces the next one to rediscover
+        // rather than trusting a possibly stale characteristic map.
+        invalidateCachedGatt();
+      }
     } while (false);
+
+    if (abortRequested() && failure != Stage::None) {
+      failure = Stage::Local;
+      result.error = ErrorCode::LocalAbort;
+    }
 
     panicbox_set_phase(PANICBOX_PHASE_CLOSE);
     result.timings.closeMs = teardown(budget);
     result.timings.totalMs = elapsedMs(jobStart);
-    result.timings.notifyFragments = m_notifyFragments;
+    result.timings.notifyFragments = m_notifyFragments.load();
 
     // The status as the lock wrote it: three bytes, of which one nibble becomes `lock=`
     // in the summary below. When that word says UNKNOWN these bytes are the difference
@@ -526,7 +575,7 @@ public:
              result.timings.subscribeMs, result.timings.initMs, result.timings.actionMs,
              result.statusValid ? statusName(result.status.status) : "-", result.commandSent ? 1 : 0,
              result.motionSeen ? 1 : 0, static_cast<int>(result.timings.rssi),
-             static_cast<unsigned>(result.timings.notifyFragments), cccdModeName(m_cccdMode), rawStatus.c_str(),
+             static_cast<unsigned>(result.timings.notifyFragments), cccdModeName(m_cccdMode.load()), rawStatus.c_str(),
              heap_caps_get_free_size(MALLOC_CAP_INTERNAL), heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
     // One line instead of one per read: what the lock said about its bolt through the
     // whole session. This is the figure that separates "the lock cannot see its bolt"
@@ -558,33 +607,47 @@ public:
   }
 
   void setPersistent(bool persistent) {
-    m_persistent = persistent;
-    if (!persistent) {
-      dropLink();
+    m_persistent.store(persistent);
+    // Never terminate a NimBLE link from the HTTP task: remember the request
+    // and let the worker close it at the next job boundary. Re-enabling before
+    // the worker runs cancels the pending teardown.
+    m_dropLinkRequested.store(!persistent);
+  }
+
+  void processPendingLinkDrop() {
+    if (!m_dropLinkRequested.exchange(false)) {
+      return;
     }
+    dropLink();
   }
 
   bool persistent() const {
-    return m_persistent;
+    return m_persistent.load();
   }
 
   void setCccdMode(CccdMode mode) {
-    m_cccdMode = mode;
+    m_cccdMode.store(mode);
   }
 
   CccdMode cccdMode() const {
-    return m_cccdMode;
+    return m_cccdMode.load();
   }
 
   bool linkUp() const {
-    return m_connHandle != BLE_HS_CONN_HANDLE_NONE && m_writeHandle != 0 && m_notifyHandle != 0;
+    return m_connHandle.load() != BLE_HS_CONN_HANDLE_NONE && m_writeHandle.load() != 0 &&
+           m_notifyHandle.load() != 0;
   }
 
+  // Worker-only (run(), teardown(), processPendingLinkDrop()).
   void dropLink() {
-    if (m_connHandle == BLE_HS_CONN_HANDLE_NONE) {
+    const uint16_t connHandle = m_connHandle.load();
+    if (connHandle == BLE_HS_CONN_HANDLE_NONE) {
       return;
     }
-    const int rc = ble_gap_terminate(m_connHandle, BLE_ERR_CONN_TERM_LOCAL);
+    // NimBLE's controller rejects BLE_ERR_CONN_TERM_LOCAL (0x16) in HCI_Disconnect
+    // with BLE_ERR_INV_HCI_CMD_PARMS; BLE_ERR_REM_USER_CONN_TERM (0x13) is the
+    // reason the controller and the working Bluedroid/ESPHome path accept.
+    const int rc = ble_gap_terminate(connHandle, BLE_ERR_REM_USER_CONN_TERM);
     if (rc != 0 && rc != BLE_HS_EALREADY) {
       ESP_LOGW(TAG, "disconnect request failed: %s", hsErrName(rc));
     }
@@ -594,27 +657,25 @@ public:
 
   void onGapEvent(struct ble_gap_event *event) {
     switch (event->type) {
-      case BLE_GAP_EVENT_DISC:
-        if (m_scanning && ble_addr_cmp(&event->disc.addr, &m_peer) == 0) {
-          m_scanMatched = true;
-          xSemaphoreGive(m_linkSem);
-        }
-        break;
-      case BLE_GAP_EVENT_DISC_COMPLETE:
-        m_scanComplete = true;
-        xSemaphoreGive(m_linkSem);
-        break;
       case BLE_GAP_EVENT_CONNECT:
         if (event->connect.status == 0) {
-          m_connHandle = event->connect.conn_handle;
+          m_connHandle.store(event->connect.conn_handle);
         } else {
-          m_connectStatus = event->connect.status;
+          m_connectStatus.store(event->connect.status);
         }
         xSemaphoreGive(m_linkSem);
         break;
       case BLE_GAP_EVENT_DISCONNECT:
-        if (event->disconnect.conn.conn_handle == m_connHandle) {
-          m_disconnectSeen = true;
+        if (event->disconnect.conn.conn_handle == m_connHandle.load()) {
+          m_disconnectSeen.store(true);
+          // Clear the handles here, not only in teardown(): a lock that hangs up
+          // between jobs (or a persistent link that dies idle) must make linkUp()
+          // false on the next job, or a new job would try to reuse dead handles.
+          m_connHandle.store(BLE_HS_CONN_HANDLE_NONE);
+          m_writeHandle.store(0);
+          m_notifyHandle.store(0);
+          m_cccdHandle.store(0);
+          m_serviceFound.store(false);
           // One line per session is cheap and it is the only place the lock's
           // own reason for hanging up is visible: "the lock terminated the link
           // because of what we just wrote" and "we timed out waiting" look
@@ -633,57 +694,58 @@ public:
   }
 
   void onDiscSvc(uint16_t connHandle, const struct ble_gatt_error *error, const struct ble_gatt_svc *svc) {
-    if (error->status == 0 && svc != nullptr && connHandle == m_connHandle) {
-      m_service = *svc;
-      m_serviceFound = true;
+    if (error->status == 0 && svc != nullptr && connHandle == m_connHandle.load()) {
+      m_serviceStart.store(svc->start_handle);
+      m_serviceEnd.store(svc->end_handle);
+      m_serviceFound.store(true);
       return;
     }
-    m_gattStatus = error->status;
+    m_gattStatus.store(error->status);
     xSemaphoreGive(m_gattSem);
   }
 
   void onDiscChr(uint16_t connHandle, const struct ble_gatt_error *error, const struct ble_gatt_chr *chr) {
-    if (error->status == 0 && chr != nullptr && connHandle == m_connHandle) {
+    if (error->status == 0 && chr != nullptr && connHandle == m_connHandle.load()) {
       char uuidText[BLE_UUID_STR_LEN];
       ESP_LOGI(TAG, "chr def=%u val=%u props=0x%02x uuid=%s", static_cast<unsigned>(chr->def_handle),
                static_cast<unsigned>(chr->val_handle), chr->properties, ble_uuid_to_str(&chr->uuid.u, uuidText));
       const ble_uuid_any_t wantedWrite = uuid128(kWriteUuid);
       const ble_uuid_any_t wantedNotify = uuid128(kNotifyUuid);
       if (ble_uuid_cmp(&chr->uuid.u, &wantedWrite.u) == 0) {
-        m_writeHandle = chr->val_handle;
-        m_writeWithResponse = (chr->properties & BLE_GATT_CHR_F_WRITE) != 0;
+        m_writeHandle.store(chr->val_handle);
+        m_writeWithResponse.store((chr->properties & BLE_GATT_CHR_F_WRITE) != 0);
       } else if (ble_uuid_cmp(&chr->uuid.u, &wantedNotify.u) == 0) {
-        m_notifyHandle = chr->val_handle;
+        m_notifyHandle.store(chr->val_handle);
       }
       return;
     }
-    m_gattStatus = error->status;
+    m_gattStatus.store(error->status);
     xSemaphoreGive(m_gattSem);
   }
 
   void onDiscDsc(uint16_t connHandle, const struct ble_gatt_error *error, uint16_t chrValHandle,
                  const struct ble_gatt_dsc *dsc) {
-    if (chrValHandle != m_notifyHandle) {
+    if (chrValHandle != m_notifyHandle.load()) {
       return;  // descriptors of the write characteristic are not our business
     }
-    if (error->status == 0 && dsc != nullptr && connHandle == m_connHandle) {
+    if (error->status == 0 && dsc != nullptr && connHandle == m_connHandle.load()) {
       char uuidText[BLE_UUID_STR_LEN];
       ESP_LOGI(TAG, "dsc handle=%u uuid=%s", static_cast<unsigned>(dsc->handle),
                ble_uuid_to_str(&dsc->uuid.u, uuidText));
       if (dsc->uuid.u.type == BLE_UUID_TYPE_16 && dsc->uuid.u16.value == BLE_GATT_DSC_CLT_CFG_UUID16) {
-        m_cccdHandle = dsc->handle;
+        m_cccdHandle.store(dsc->handle);
       }
       return;
     }
-    m_gattStatus = error->status;
+    m_gattStatus.store(error->status);
     xSemaphoreGive(m_gattSem);
   }
 
   void onWriteDone(uint16_t connHandle, const struct ble_gatt_error *error) {
-    if (connHandle != m_connHandle) {
+    if (connHandle != m_connHandle.load()) {
       return;
     }
-    m_gattStatus = error->status;
+    m_gattStatus.store(error->status);
     xSemaphoreGive(m_gattSem);
   }
 
@@ -696,23 +758,66 @@ private:
 
   using Predicate = bool (*)(const Session::Event &);
 
+public:
+  void requestAbort() {
+    m_abortRequested.store(true);
+  }
+
+  void clearAbort() {
+    m_abortRequested.store(false);
+  }
+
+private:
+  bool abortRequested() const {
+    return m_abortRequested.load();
+  }
+
   void beginJob() {
-    ++m_generation;
     m_events.clear();
     m_acks = 0;
-    m_notifyFragments = 0;
-    m_disconnectSeen = false;
-    m_connectStatus = 0;
+    m_notifyFragments.store(0);
+    m_disconnectSeen.store(false);
+    m_connectStatus.store(0);
     drainQueue();
   }
 
   void clearLink() {
-    m_connHandle = BLE_HS_CONN_HANDLE_NONE;
-    m_writeHandle = 0;
-    m_notifyHandle = 0;
-    m_cccdHandle = 0;
-    m_serviceFound = false;
-    m_disconnectSeen = false;
+    m_connHandle.store(BLE_HS_CONN_HANDLE_NONE);
+    m_writeHandle.store(0);
+    m_notifyHandle.store(0);
+    m_cccdHandle.store(0);
+    m_serviceFound.store(false);
+    m_disconnectSeen.store(false);
+  }
+
+  bool loadCachedGatt(const Address &address) {
+    if (!m_hasCachedGatt || m_cachedGattAddress != address.bytes || m_cachedWriteHandle == 0 ||
+        m_cachedNotifyHandle == 0) {
+      return false;
+    }
+    m_writeHandle.store(m_cachedWriteHandle);
+    m_notifyHandle.store(m_cachedNotifyHandle);
+    m_writeWithResponse.store(m_cachedWriteWithResponse);
+    return true;
+  }
+
+  void rememberGatt(const Address &address) {
+    const uint16_t write = m_writeHandle.load();
+    const uint16_t notify = m_notifyHandle.load();
+    if (write == 0 || notify == 0) {
+      return;
+    }
+    m_cachedGattAddress = address.bytes;
+    m_cachedWriteHandle = write;
+    m_cachedNotifyHandle = notify;
+    m_cachedWriteWithResponse = m_writeWithResponse.load();
+    m_hasCachedGatt = true;
+  }
+
+  void invalidateCachedGatt() {
+    m_hasCachedGatt = false;
+    m_cachedWriteHandle = 0;
+    m_cachedNotifyHandle = 0;
   }
 
   void drainQueue() {
@@ -741,9 +846,9 @@ private:
     }
     // Counted per session and logged as it arrives: whether any notification
     // comes at all, and how many, is the question the CCCD experiment answers.
-    ++m_notifyFragments;
+    const uint16_t notifyCount = m_notifyFragments.fetch_add(1) + 1;
     ESP_LOGI(TAG, "notify +%u bytes, status=0x%02x, total=%u", static_cast<unsigned>(item.len), item.data[0],
-             static_cast<unsigned>(m_notifyFragments));
+             static_cast<unsigned>(notifyCount));
     // NimBLE frees the mbuf after the callback returns; only the copy is ours.
     // This runs on the NimBLE host task, not an ISR.
     if (xQueueSend(m_rx, &item, 0) != pdTRUE) {
@@ -777,147 +882,118 @@ private:
     return true;
   }
 
-  ScanOutcome scanPeer(const Address &address, const Budget &budget) {
-    m_peer = toBleAddr(address);
-    m_scanning = true;
-    m_scanMatched = false;
-
-    struct ble_gap_disc_params params {};
-    params.itvl = kScanIntervalUnits;
-    params.window = kScanWindowUnits;
-    params.passive = 0;
-    // Controller-side filtering when the controller supports it; the callback
-    // matches the address as well, so a controller that ignores the whitelist
-    // still behaves correctly.
-    if (ble_gap_wl_set(&m_peer, 1) == 0) {
-      params.filter_policy = 1;
-    }
-
-    // The budget is spent as several short passes rather than one long one. Each
-    // pass ends as soon as the controller has heard everything it is going to
-    // hear, and the next starts 150 ms later, so a lock that starts advertising
-    // partway through is picked up on its first advertisement instead of at the
-    // end of a pre-committed window.
+  bool connectPeer(const Address &address, uint32_t timeoutMs) {
+    // The peer address comes from the credential, so one GAP initiating-scan
+    // procedure can both listen for the lock and connect to it. This is the whole
+    // connection strategy: a separate scan first only added a second advertisement
+    // wait before the connect procedure could start.
+    ble_addr_t peer = toBleAddr(address);
+    m_connectStartRc.store(0);
+    m_connectStatus.store(0);
     const int64_t start = nowUs();
-    unsigned passes = 0;
-    unsigned refusals = 0;
-    while (elapsedMs(start) < budget.scanMs) {
+    bool started = false;
+    int refusalRc = 0;
+    for (;;) {
       const uint32_t spent = elapsedMs(start);
-      const uint32_t left = budget.scanMs > spent ? budget.scanMs - spent : 0;
-      const uint32_t passMs = left < budget.scanPassMs ? left : budget.scanPassMs;
-      m_scanComplete = false;
-      const int rc = ble_gap_disc(ownAddrType(), static_cast<int32_t>(passMs), &params, handleGap, this);
-      if (rc != 0) {
-        // Our radio refusing to listen. Retrying is worth it exactly when the
-        // reason is state that clears by itself - usually the connect the stage
-        // before this one just cancelled.
-        const GapRefusal refusal = gapRefusalFromHs(rc);
-        ++refusals;
-        const bool settled = gapIdle(kGapSettleMs);
-        ESP_LOGW(TAG, "scan pass %u refused: %s (%d), gap %s", passes + 1, gapRefusalName(refusal), rc,
-                 settled ? "settled" : "still busy");
-        if (!retryable(refusal) || refusals >= kScanRefusalMax) {
-          m_scanning = false;
-          // This line is the difference between the two sentences "the lock did
-          // not answer" and "we did not ask it", which the summary below cannot
-          // make on its own.
-          ESP_LOGE(TAG, "%s: discovery never ran (%u pass(es) started, %u refused): our radio, not the lock",
-                   formatAddress(address.bytes).c_str(), passes, refusals);
-          return ScanOutcome::Refused;
-        }
-        continue;
+      const uint32_t remaining = spent < timeoutMs ? timeoutMs - spent : 0;
+      if (remaining == 0) {
+        break;
       }
-      ++passes;
-      while (!m_scanMatched && !m_scanComplete) {
-        if (xSemaphoreTake(m_linkSem, pdMS_TO_TICKS(passMs)) != pdTRUE) {
-          break;
-        }
+      const int rc = ble_gap_connect(ownAddrType(), &peer, static_cast<uint32_t>(remaining), &kLinkConnParams,
+                                     handleGap, this);
+      if (rc == 0) {
+        started = true;
+        break;
       }
-      ble_gap_disc_cancel();
-      if (m_scanMatched) {
-        m_scanning = false;
-        return ScanOutcome::Found;
-      }
-      // Clamped, not subtracted: elapsed can pass the budget between the loop test
-      // and here, and an unsigned subtraction printed 4294967295 ms of "budget
-      // left" in every such line of the 2026-12-06 bench log.
-      const uint32_t spentAfter = elapsedMs(start);
-      ESP_LOGD(TAG, "scan pass %u heard nothing (%" PRIu32 " ms of budget left)", passes,
-               budget.scanMs > spentAfter ? budget.scanMs - spentAfter : 0);
-      vTaskDelay(pdMS_TO_TICKS(kScanRetryGapMs));
-    }
-
-    m_scanning = false;
-    ESP_LOGW(TAG, "%s not seen within %" PRIu32 " ms over %u scan passes", formatAddress(address.bytes).c_str(),
-             budget.scanMs, passes);
-    return ScanOutcome::NotSeen;
-  }
-
-  bool connectPeer(const Address &address, const Budget &budget, uint32_t timeoutMs) {
-    // The peer address comes from the credential, so a connection can be
-    // attempted before any scanning; NimBLE's ble_gap_connect does not require a
-    // preceding discovery. m_peer is set here rather than in scanPeer() so both
-    // paths use the same value.
-    m_peer = toBleAddr(address);
-    m_connectStatus = 0;
-    const int rc = ble_gap_connect(ownAddrType(), &m_peer, static_cast<uint32_t>(timeoutMs), nullptr, handleGap, this);
-    if (rc != 0) {
+      refusalRc = rc;
+      const GapRefusal refusal = gapRefusalFromHs(rc);
       ESP_LOGW(TAG, "connect could not start: %s (%d)", hsErrName(rc), rc);
+      if (!retryable(refusal)) {
+        break;
+      }
+      const uint32_t after = elapsedMs(start);
+      if (after >= timeoutMs) {
+        break;
+      }
+      // A previous cancelled procedure can still be unwinding; wait before asking
+      // GAP for the next one rather than losing the whole session to rc=15.
+      gapIdle(kGapSettleMs);
+    }
+    if (!started) {
+      if (refusalRc != 0) {
+        m_connectStartRc.store(refusalRc);
+      }
       return false;
     }
-    const int64_t start = nowUs();
-    while (m_connHandle == BLE_HS_CONN_HANDLE_NONE) {
-      const uint32_t remaining = timeoutMs > elapsedMs(start) ? timeoutMs - static_cast<uint32_t>(elapsedMs(start)) : 0;
-      if (remaining == 0 || xSemaphoreTake(m_linkSem, pdMS_TO_TICKS(remaining)) != pdTRUE) {
+    while (m_connHandle.load() == BLE_HS_CONN_HANDLE_NONE) {
+      if (abortRequested()) break;
+      const uint32_t spent = elapsedMs(start);
+      const uint32_t remaining = spent < timeoutMs ? timeoutMs - spent : 0;
+      if (remaining == 0) {
+        break;
+      }
+      const uint32_t slice = std::min<uint32_t>(remaining, 100);
+      if (xSemaphoreTake(m_linkSem, pdMS_TO_TICKS(slice)) == pdTRUE &&
+          m_connHandle.load() != BLE_HS_CONN_HANDLE_NONE) {
         break;
       }
     }
-    if (m_connHandle == BLE_HS_CONN_HANDLE_NONE) {
+    if (m_connHandle.load() == BLE_HS_CONN_HANDLE_NONE) {
       ble_gap_conn_cancel();
       // INFO, not debug: at the board's log level 3 a debug line is not a record,
       // and this is the only place the lock's own reason for refusing a link
       // appears. The 21:46:47 session on 2026-12-06 spent 9,698 ms and ended
       // `connect/connect-failed` with no reason of any kind because of this.
-      // The stage that follows says whether the session gave up or started over.
+      const int connectStatus = m_connectStatus.load();
+      const bool accepted = connectStatus != 0 && connectStatus != BLE_HS_EAPP && connectStatus != BLE_HS_ETIMEOUT;
       ESP_LOGI(TAG, "connect to %s within %" PRIu32 " ms failed: %s", formatAddress(address.bytes).c_str(), timeoutMs,
-               m_connectStatus != 0 ? hsErrName(m_connectStatus) : "no response");
+               accepted ? hsErrName(connectStatus) : "no response");
       // Let the cancelled procedure finish before anything else is asked of GAP.
-      // The scan this stage hands off to starts milliseconds later, and a scan
-      // attempted while a connect is still unwinding is refused (rc=15).
       gapIdle(kGapSettleMs);
       return false;
     }
+    // IDF documents that connection TX power is a per-handle setting: it must
+    // be set after the connection exists. The startup DEFAULT call alone does
+    // not reliably cover the connected state (see applyHostTxPower()).
+    applyConnectionTxPower(m_connHandle.load());
     return true;
   }
 
   /** Wait for the completion of the GATT operation started last. */
   bool waitGatt(uint32_t timeoutMs) {
-    return xSemaphoreTake(m_gattSem, pdMS_TO_TICKS(timeoutMs)) == pdTRUE;
+    const int64_t start = nowUs();
+    for (;;) {
+      if (abortRequested()) return false;
+      const uint32_t spent = elapsedMs(start);
+      if (spent >= timeoutMs) return false;
+      const uint32_t slice = std::min<uint32_t>(timeoutMs - spent, 100);
+      if (xSemaphoreTake(m_gattSem, pdMS_TO_TICKS(slice)) == pdTRUE) return true;
+    }
   }
 
   void resetGattWait() {
-    m_gattStatus = 0;
+    m_gattStatus.store(0);
     while (xSemaphoreTake(m_gattSem, 0) == pdTRUE) {
     }
   }
 
   bool discoverService(const Budget &budget) {
-    m_serviceFound = false;
+    m_serviceFound.store(false);
     m_discoverError = ErrorCode::None;
     const ble_uuid_any_t service = uuid128(kServiceUuid);
 
     resetGattWait();
-    if (ble_gattc_disc_svc_by_uuid(m_connHandle, &service.u, handleSvc, this) != 0) {
+    if (ble_gattc_disc_svc_by_uuid(m_connHandle.load(), &service.u, handleSvc, this) != 0) {
       m_discoverError = ErrorCode::ServiceNotFound;
       return false;
     }
-    if (!waitGatt(budget.discoverMs) || !m_serviceFound) {
+    if (!waitGatt(budget.discoverMs) || !m_serviceFound.load()) {
       m_discoverError = ErrorCode::ServiceNotFound;
       return false;
     }
 
     resetGattWait();
-    if (ble_gattc_disc_all_chrs(m_connHandle, m_service.start_handle, m_service.end_handle, handleChr, this) != 0) {
+    if (ble_gattc_disc_all_chrs(m_connHandle.load(), m_serviceStart.load(), m_serviceEnd.load(), handleChr, this) != 0) {
       m_discoverError = ErrorCode::CharacteristicNotFound;
       return false;
     }
@@ -925,8 +1001,9 @@ private:
       m_discoverError = ErrorCode::Timeout;
       return false;
     }
-    if (m_writeHandle == 0 || m_notifyHandle == 0) {
-      ESP_LOGE(TAG, "EQIVA characteristics missing: write=%u notify=%u", m_writeHandle, m_notifyHandle);
+    if (m_writeHandle.load() == 0 || m_notifyHandle.load() == 0) {
+      ESP_LOGE(TAG, "EQIVA characteristics missing: write=%u notify=%u", m_writeHandle.load(),
+               m_notifyHandle.load());
       m_discoverError = ErrorCode::CharacteristicNotFound;
       return false;
     }
@@ -955,10 +1032,9 @@ private:
    */
   bool subscribe(const Budget &budget) {
     m_subscribeError = ErrorCode::None;
-    m_cccdHandle = 0;
-    m_notificationsConfirmed = false;
+    m_cccdHandle.store(0);
 
-    if (m_cccdMode == CccdMode::Skip) {
+    if (m_cccdMode.load() == CccdMode::Skip) {
       // Measured on a real lock: it answers with plain ATT Handle Notifications
       // whether or not the CCCD was ever written, and writing it is the one ATT
       // operation that makes it hang up (ATT_INSUFFICIENT_AUTHEN, then GAP reason
@@ -968,7 +1044,8 @@ private:
     }
 
     resetGattWait();
-    const int dscRc = ble_gattc_disc_all_dscs(m_connHandle, m_notifyHandle, m_service.end_handle, handleDsc, this);
+    const int dscRc =
+        ble_gattc_disc_all_dscs(m_connHandle.load(), m_notifyHandle.load(), m_serviceEnd.load(), handleDsc, this);
     if (dscRc != 0) {
       // The call refusing is a different fault from the lock answering "there
       // are no descriptors": the first means the link or the handle is bad.
@@ -982,37 +1059,37 @@ private:
       m_subscribeError = ErrorCode::Timeout;
       return false;
     }
-    if (m_gattStatus != 0) {
+    if (m_gattStatus.load() != 0) {
       // Discovery ends with ATT_ATTR_NOT_FOUND on some stacks even when the
       // descriptors were delivered; the dump above is the evidence, not this.
-      ESP_LOGD(TAG, "descriptor discovery terminated with %s", attErrName(m_gattStatus));
+      ESP_LOGD(TAG, "descriptor discovery terminated with %s", attErrName(m_gattStatus.load()));
     }
-    if (m_cccdHandle == 0) {
+    const uint16_t cccdHandle = m_cccdHandle.load();
+    if (cccdHandle == 0) {
       ESP_LOGW(TAG, "no CCCD below the notify characteristic (val=%u service=%u..%u); the lock probably "
                     "notifies without one",
-               static_cast<unsigned>(m_notifyHandle), static_cast<unsigned>(m_service.start_handle),
-               static_cast<unsigned>(m_service.end_handle));
+               static_cast<unsigned>(m_notifyHandle.load()), static_cast<unsigned>(m_serviceStart.load()),
+               static_cast<unsigned>(m_serviceEnd.load()));
       return true;
     }
 
     const uint8_t notifyOn[2] = {0x01, 0x00};
     resetGattWait();
-    const int rc = ble_gattc_write_flat(m_connHandle, m_cccdHandle, notifyOn, sizeof(notifyOn), handleWrite, this);
+    const int rc = ble_gattc_write_flat(m_connHandle.load(), cccdHandle, notifyOn, sizeof(notifyOn), handleWrite, this);
     if (rc == 0) {
       if (waitGatt(budget.subscribeMs)) {
-        if (m_gattStatus == 0) {
-          m_notificationsConfirmed = true;
-          ESP_LOGI(TAG, "notifications enabled through CCCD handle %u", static_cast<unsigned>(m_cccdHandle));
+        if (m_gattStatus.load() == 0) {
+          ESP_LOGI(TAG, "notifications enabled through CCCD handle %u", static_cast<unsigned>(cccdHandle));
           return true;
         }
-        ESP_LOGW(TAG, "lock refused the CCCD write at handle %u: %s", static_cast<unsigned>(m_cccdHandle),
-                 attErrName(m_gattStatus));
+        ESP_LOGW(TAG, "lock refused the CCCD write at handle %u: %s", static_cast<unsigned>(cccdHandle),
+                 attErrName(m_gattStatus.load()));
       } else {
         ESP_LOGW(TAG, "CCCD write at handle %u unanswered after %" PRIu16 " ms; link_up=%d",
-                 static_cast<unsigned>(m_cccdHandle), budget.subscribeMs, linkUp() ? 1 : 0);
+                 static_cast<unsigned>(cccdHandle), budget.subscribeMs, linkUp() ? 1 : 0);
       }
     } else {
-      ESP_LOGW(TAG, "CCCD write at handle %u not started: rc=%s link_up=%d", static_cast<unsigned>(m_cccdHandle),
+      ESP_LOGW(TAG, "CCCD write at handle %u not started: rc=%s link_up=%d", static_cast<unsigned>(cccdHandle),
                hsErrName(rc), linkUp() ? 1 : 0);
     }
 
@@ -1022,14 +1099,14 @@ private:
     vTaskDelay(pdMS_TO_TICKS(150));
     if (!linkUp()) {
       ESP_LOGW(TAG, "lock dropped the link right after the CCCD attempt (handle %u)",
-               static_cast<unsigned>(m_cccdHandle));
+               static_cast<unsigned>(cccdHandle));
       m_subscribeError = ErrorCode::SubscribeFailed;
       return false;
     }
 
     // The reference's shape: try a notification enable nobody waits for, then go
     // straight into the session.
-    const int nrc = ble_gattc_write_no_rsp_flat(m_connHandle, m_cccdHandle, notifyOn, sizeof(notifyOn));
+    const int nrc = ble_gattc_write_no_rsp_flat(m_connHandle.load(), cccdHandle, notifyOn, sizeof(notifyOn));
     ESP_LOGW(TAG, "notifications unconfirmed (write command rc=%s); continuing into the session, which proves "
                   "whether the lock notifies anyway",
              hsErrName(nrc));
@@ -1037,26 +1114,33 @@ private:
   }
 
   bool writeFragment(const std::vector<uint8_t> &fragment) {
-    if (m_connHandle == BLE_HS_CONN_HANDLE_NONE) {
+    const uint16_t connHandle = m_connHandle.load();
+    const uint16_t writeHandle = m_writeHandle.load();
+    if (connHandle == BLE_HS_CONN_HANDLE_NONE) {
       return false;
     }
-    if (m_writeWithResponse) {
+    if (m_writeWithResponse.load()) {
       resetGattWait();
-      if (ble_gattc_write_flat(m_connHandle, m_writeHandle, fragment.data(), fragment.size(), handleWrite, this) != 0) {
+      if (ble_gattc_write_flat(connHandle, writeHandle, fragment.data(), fragment.size(), handleWrite, this) != 0) {
         return false;
       }
-      return waitGatt(3000) && m_gattStatus == 0;
+      return waitGatt(3000) && m_gattStatus.load() == 0;
     }
-    return ble_gattc_write_no_rsp_flat(m_connHandle, m_writeHandle, fragment.data(), fragment.size()) == 0;
+    return ble_gattc_write_no_rsp_flat(connHandle, writeHandle, fragment.data(), fragment.size()) == 0;
   }
 
   /** Take one notification from the queue and advance protocol state. */
   bool pumpInbound(uint32_t waitMs, Result &result) {
+    if (abortRequested()) {
+      result.error = ErrorCode::LocalAbort;
+      return false;
+    }
     Received item;
-    if (xQueueReceive(m_rx, &item, pdMS_TO_TICKS(waitMs)) != pdTRUE) {
+    const uint32_t slice = std::min<uint32_t>(waitMs, 100);
+    if (xQueueReceive(m_rx, &item, pdMS_TO_TICKS(slice)) != pdTRUE) {
       return true;  // nothing arrived yet; the caller keeps waiting
     }
-    if (item.connHandle != m_connHandle) {
+    if (item.connHandle != m_connHandle.load()) {
       ESP_LOGW(TAG, "ignoring %u bytes from stale connection %u", item.len, item.connHandle);
       return true;
     }
@@ -1068,7 +1152,7 @@ private:
       case Deframer::Result::Kind::AckRequired: {
         const auto ack = m_session->acknowledgeFragment(framed.statusByte);
         if (ack.empty() || !writeFragment(ack[0])) {
-          result.error = ErrorCode::WriteFailed;
+          result.error = abortRequested() ? ErrorCode::LocalAbort : ErrorCode::WriteFailed;
           return false;
         }
         return true;
@@ -1128,6 +1212,10 @@ private:
   bool waitEvent(Predicate predicate, uint32_t timeoutMs, Session::Event *out, Result &result) {
     const int64_t start = nowUs();
     while (true) {
+      if (abortRequested()) {
+        result.error = ErrorCode::LocalAbort;
+        return false;
+      }
       for (auto it = m_events.begin(); it != m_events.end(); ++it) {
         if (predicate(*it)) {
           if (out != nullptr) {
@@ -1159,6 +1247,10 @@ private:
   bool waitAck(uint32_t timeoutMs, Result &result) {
     const int64_t start = nowUs();
     while (m_acks == 0) {
+      if (abortRequested()) {
+        result.error = ErrorCode::LocalAbort;
+        return false;
+      }
       const uint32_t spent = elapsedMs(start);
       if (spent >= timeoutMs) {
         result.error = ErrorCode::Timeout;
@@ -1185,8 +1277,12 @@ private:
       ESP_LOGI(TAG, "-> %s (0x%02x) in %u fragment(s)", messageName(id), id, static_cast<unsigned>(fragments.size()));
     }
     for (size_t index = 0; index < fragments.size(); ++index) {
+      if (abortRequested()) {
+        result.error = ErrorCode::LocalAbort;
+        return false;
+      }
       if (!writeFragment(fragments[index])) {
-        result.error = ErrorCode::WriteFailed;
+        result.error = abortRequested() ? ErrorCode::LocalAbort : ErrorCode::WriteFailed;
         return false;
       }
       if (index + 1 < fragments.size() && !waitAck(budget.fragmentAckMs, result)) {
@@ -1471,7 +1567,7 @@ private:
 
   bool waitForDisconnect(uint32_t timeoutMs) {
     const int64_t start = nowUs();
-    while (!m_disconnectSeen) {
+    while (!m_disconnectSeen.load()) {
       const uint32_t spent = elapsedMs(start);
       if (spent >= timeoutMs) {
         return false;
@@ -1484,21 +1580,16 @@ private:
   }
 
   uint32_t teardown(const Budget &budget) {
+    (void)budget;
     const int64_t start = nowUs();
-    if (m_connHandle != BLE_HS_CONN_HANDLE_NONE && !m_persistent) {
-      // CLOSE_CONNECTION is best effort. The disconnect event is what actually
-      // frees the single slot on the lock, so it is waited for regardless.
-      Session closer(Credentials{});
-      const auto fragments = closer.closeConnection();
-      if (!fragments.empty()) {
-        writeFragment(fragments[0]);
-      }
-      if (!waitForDisconnect(budget.disconnectMs)) {
-        ESP_LOGW(TAG, "no disconnect event observed; forcing link teardown");
-        dropLink();
-      }
-      clearLink();
-    } else if (m_disconnectSeen) {
+    if (m_connHandle.load() != BLE_HS_CONN_HANDLE_NONE && !m_persistent.load()) {
+      // Terminate the BLE link directly instead of writing CLOSE_CONNECTION and
+      // waiting for the lock to hang up. Measured: the lock took 500-850 ms to
+      // send its disconnect after CLOSE_CONNECTION, while HCI Disconnect frees
+      // the single connection slot within one link-layer event. What releases
+      // the lock is the link teardown, not the courtesy message.
+      dropLink();
+    } else if (m_disconnectSeen.load()) {
       clearLink();
     }
     drainQueue();
@@ -1556,37 +1647,43 @@ private:
   LockStatus m_lastPosition = LockStatus::Unknown;
   bool m_positionSeen = false;
 
-  uint32_t m_generation = 0;
-  volatile uint16_t m_connHandle = BLE_HS_CONN_HANDLE_NONE;
-  uint16_t m_writeHandle = 0;
-  uint16_t m_notifyHandle = 0;
-  uint16_t m_cccdHandle = 0;
-  bool m_writeWithResponse = true;
-  struct ble_gatt_svc m_service {};
-  bool m_serviceFound = false;
-  bool m_disconnectSeen = false;
-  int m_connectStatus = 0;
-  int m_gattStatus = 0;
+  // NimBLE host callbacks and the worker task share the link/discovery state.
+  // Atomics keep every field below free of C++ data races; the worker still
+  // owns session and GATT sequencing decisions.
+  std::atomic<uint16_t> m_connHandle{BLE_HS_CONN_HANDLE_NONE};
+  std::atomic<uint16_t> m_writeHandle{0};
+  std::atomic<uint16_t> m_notifyHandle{0};
+  std::atomic<uint16_t> m_cccdHandle{0};
+  std::atomic<bool> m_writeWithResponse{true};
+  // Per-boot GATT characteristic map, keyed by lock address; survives the link
+  // deliberately so the next connection can skip service/characteristic discovery.
+  bool m_hasCachedGatt = false;
+  std::array<uint8_t, 6> m_cachedGattAddress{};
+  uint16_t m_cachedWriteHandle = 0;
+  uint16_t m_cachedNotifyHandle = 0;
+  bool m_cachedWriteWithResponse = true;
+  std::atomic<uint16_t> m_serviceStart{0};
+  std::atomic<uint16_t> m_serviceEnd{0};
+  std::atomic<bool> m_serviceFound{false};
+  std::atomic<bool> m_disconnectSeen{false};
+  std::atomic<int> m_connectStatus{0};
+  std::atomic<int> m_connectStartRc{0};
+  std::atomic<int> m_gattStatus{0};
   ErrorCode m_discoverError = ErrorCode::None;
   ErrorCode m_subscribeError = ErrorCode::None;
-  /** True only when the lock accepted the CCCD write; see subscribe(). */
-  bool m_notificationsConfirmed = false;
 
-  bool m_scanning = false;
-  bool m_scanMatched = false;
-  bool m_scanComplete = false;
-  ble_addr_t m_peer {};
-
-  bool m_persistent = false;
-  CccdMode m_cccdMode = CccdMode::Skip;
+  std::atomic<bool> m_persistent{false};
+  std::atomic<CccdMode> m_cccdMode{CccdMode::Skip};
+  std::atomic<bool> m_abortRequested{false};
+  std::atomic<bool> m_dropLinkRequested{false};
   /** Fragments received on the current job; reset by beginJob(). */
-  uint16_t m_notifyFragments = 0;
+  std::atomic<uint16_t> m_notifyFragments{0};
   uint8_t m_ownAddrType = 0xFF;
 };
 
 namespace {
-bool &hostUp() {
-  static bool up = false;
+std::atomic<bool> &hostUp() {
+  static std::atomic<bool> up{false};
   return up;
 }
 
@@ -1596,13 +1693,142 @@ SemaphoreHandle_t &startMutex() {
 }
 
 void onHostReset(int reason) {
-  hostUp() = false;
+  hostUp().store(false);
   ESP_LOGE(TAG, "NimBLE host reset, reason=%d", reason);
 }
 
 void onHostSync(void) {
-  hostUp() = true;
+  hostUp().store(true);
   ESP_LOGI(TAG, "NimBLE host synced with the controller");
+}
+
+// Map a snapped dBm value to the esp_power_level_t enum of the compiled chip.
+// The level enumerations differ in range and index between ESP32 generations;
+// the dBm tables in main/include/BleTxPower.hpp decide which values reach here.
+esp_power_level_t blePowerLevelForDbm(int dbm) {
+#if defined(CONFIG_IDF_TARGET_ESP32)
+  switch (dbm) {
+    case -12: return ESP_PWR_LVL_N12;
+    case -9: return ESP_PWR_LVL_N9;
+    case -6: return ESP_PWR_LVL_N6;
+    case -3: return ESP_PWR_LVL_N3;
+    case 0: return ESP_PWR_LVL_N0;
+    case 3: return ESP_PWR_LVL_P3;
+    case 6: return ESP_PWR_LVL_P6;
+    case 9: return ESP_PWR_LVL_P9;
+  }
+#elif defined(CONFIG_IDF_TARGET_ESP32C6) || defined(CONFIG_IDF_TARGET_ESP32C61)
+  switch (dbm) {
+    case -15: return ESP_PWR_LVL_N15;
+    case -12: return ESP_PWR_LVL_N12;
+    case -9: return ESP_PWR_LVL_N9;
+    case -6: return ESP_PWR_LVL_N6;
+    case -3: return ESP_PWR_LVL_N3;
+    case 0: return ESP_PWR_LVL_N0;
+    case 3: return ESP_PWR_LVL_P3;
+    case 6: return ESP_PWR_LVL_P6;
+    case 9: return ESP_PWR_LVL_P9;
+    case 12: return ESP_PWR_LVL_P12;
+    case 15: return ESP_PWR_LVL_P15;
+    case 18: return ESP_PWR_LVL_P18;
+    case 20: return ESP_PWR_LVL_P20;
+  }
+#elif defined(CONFIG_IDF_TARGET_ESP32H4)
+  switch (dbm) {
+    case -27: return ESP_PWR_LVL_N27;
+    case -24: return ESP_PWR_LVL_N24;
+    case -21: return ESP_PWR_LVL_N21;
+    case -18: return ESP_PWR_LVL_N18;
+    case -15: return ESP_PWR_LVL_N15;
+    case -12: return ESP_PWR_LVL_N12;
+    case -9: return ESP_PWR_LVL_N9;
+    case -6: return ESP_PWR_LVL_N6;
+    case -3: return ESP_PWR_LVL_N3;
+    case 0: return ESP_PWR_LVL_N0;
+    case 3: return ESP_PWR_LVL_P3;
+    case 6: return ESP_PWR_LVL_P6;
+    case 9: return ESP_PWR_LVL_P9;
+    case 12: return ESP_PWR_LVL_P12;
+    case 15: return ESP_PWR_LVL_P15;
+    case 18: return ESP_PWR_LVL_P18;
+  }
+#else
+  // ESP32-S3/C2/C3/C5/H2/H21.
+  switch (dbm) {
+    case -24: return ESP_PWR_LVL_N24;
+    case -21: return ESP_PWR_LVL_N21;
+    case -18: return ESP_PWR_LVL_N18;
+    case -15: return ESP_PWR_LVL_N15;
+    case -12: return ESP_PWR_LVL_N12;
+    case -9: return ESP_PWR_LVL_N9;
+    case -6: return ESP_PWR_LVL_N6;
+    case -3: return ESP_PWR_LVL_N3;
+    case 0: return ESP_PWR_LVL_N0;
+    case 3: return ESP_PWR_LVL_P3;
+    case 6: return ESP_PWR_LVL_P6;
+    case 9: return ESP_PWR_LVL_P9;
+    case 12: return ESP_PWR_LVL_P12;
+    case 15: return ESP_PWR_LVL_P15;
+    case 18: return ESP_PWR_LVL_P18;
+    case 20: return ESP_PWR_LVL_P20;
+  }
+#endif
+  return ESP_PWR_LVL_P3;
+}
+
+/**
+ * @brief Apply the configured TX power to every central-side power type.
+ *
+ * `ESP_BLE_PWR_TYPE_DEFAULT` only fills in types that have not been set, and
+ * IDF's controller headers note that connection TX power is per connection
+ * handle and only set after the link exists. SCAN and INIT are set explicitly
+ * here (INIT via the enhanced API where the chip has it) and the connection
+ * handle is set from applyConnectionTxPower() once GAP reports the link up.
+ */
+void applyHostTxPower(int txPowerDbm) {
+  g_txPowerDbm.store(txPowerDbm);
+#ifdef CONFIG_BT_ENABLED
+  const esp_power_level_t level = blePowerLevelForDbm(txPowerDbm);
+  const esp_err_t defaultErr = esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_DEFAULT, level);
+  const esp_err_t scanErr = esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_SCAN, level);
+#if !defined(CONFIG_IDF_TARGET_ESP32)
+  const esp_err_t initErr = esp_ble_tx_power_set_enhanced(ESP_BLE_ENHANCED_PWR_TYPE_INIT, 0, level);
+#else
+  const esp_err_t initErr = ESP_OK;  // classic ESP32 has no separate INIT power type
+#endif
+  if (defaultErr == ESP_OK && scanErr == ESP_OK && initErr == ESP_OK) {
+    ESP_LOGI(TAG, "BLE TX power: %d dBm (level %d) applied to default/scan/init", txPowerDbm, (int)level);
+  } else {
+    ESP_LOGW(TAG, "BLE TX power %d dBm not fully applied: default=%s scan=%s init=%s", txPowerDbm,
+             esp_err_to_name(defaultErr), esp_err_to_name(scanErr), esp_err_to_name(initErr));
+  }
+#endif
+}
+
+void applyConnectionTxPower(uint16_t connHandle) {
+#ifdef CONFIG_BT_ENABLED
+  const int dbm = g_txPowerDbm.load();
+  if (dbm == kTxPowerUnset) {
+    return;
+  }
+  if (connHandle > 8) {
+    ESP_LOGW(TAG, "connection handle %u outside TX power table, leaving power unchanged",
+             static_cast<unsigned>(connHandle));
+    return;
+  }
+  const esp_power_level_t level = blePowerLevelForDbm(dbm);
+  // ESP_BLE_PWR_TYPE_CONN_HDL0..8 are consecutive and equal to the handle.
+  const esp_ble_power_type_t type =
+      static_cast<esp_ble_power_type_t>(static_cast<int>(ESP_BLE_PWR_TYPE_CONN_HDL0) + connHandle);
+  const esp_err_t err = esp_ble_tx_power_set(type, level);
+  if (err == ESP_OK) {
+    ESP_LOGI(TAG, "BLE connection TX power: %d dBm (level %d, handle %u)", dbm, (int)level,
+             static_cast<unsigned>(connHandle));
+  } else {
+    ESP_LOGW(TAG, "BLE connection TX power %d dBm not applied (handle %u): %s", dbm,
+             static_cast<unsigned>(connHandle), esp_err_to_name(err));
+  }
+#endif
 }
 
 void hostTask(void *param) {
@@ -1619,13 +1845,13 @@ Runner::Runner() : m_impl(new Impl()) {}
 
 Runner::~Runner() = default;
 
-bool Runner::startHost() {
+bool Runner::startHost(int txPowerDbm) {
   SemaphoreHandle_t guard = startMutex();
   if (guard == nullptr) {
     return false;
   }
   xSemaphoreTake(guard, portMAX_DELAY);
-  if (hostUp()) {
+  if (hostUp().load()) {
     xSemaphoreGive(guard);
     return true;
   }
@@ -1638,6 +1864,7 @@ bool Runner::startHost() {
   // only sync once the controller answers HCI Reset, so this value says whether
   // to look at the controller or at the host.
   ESP_LOGI(TAG, "NimBLE port initialised, bt_controller_status=%d", (int)esp_bt_controller_get_status());
+  applyHostTxPower(txPowerDbm);
   ble_hs_cfg.reset_cb = onHostReset;
   ble_hs_cfg.sync_cb = onHostSync;
   nimble_port_freertos_init(hostTask);
@@ -1646,10 +1873,10 @@ bool Runner::startHost() {
   // the sync callback and say out loud whether it arrived: this is boot-time
   // code, and a few hundred milliseconds here is cheaper than an unexplained
   // radio-unavailable on the first lock request.
-  for (int attempt = 0; attempt < 60 && !hostUp(); ++attempt) {
+  for (int attempt = 0; attempt < 60 && !hostUp().load(); ++attempt) {
     vTaskDelay(pdMS_TO_TICKS(50));
   }
-  if (!hostUp()) {
+  if (!hostUp().load()) {
     // The host is only usable once it has synced with the controller. If it
     // never does, the controller status separates a radio problem from a host
     // problem, so report it instead of leaving "radio-unavailable" as the only
@@ -1664,12 +1891,20 @@ bool Runner::startHost() {
 }
 
 bool Runner::hostStarted() {
-  return hostUp();
+  return hostUp().load();
 }
 
 Result Runner::run(const Address &address, Action action, const Credentials &credentials, const Budget &budget,
                    const AesKey *cardKey, std::string_view userName, const AesKey *newUserKey) {
   return m_impl->run(address, action, credentials, budget, cardKey, userName, newUserKey);
+}
+
+void Runner::requestAbort() {
+  m_impl->requestAbort();
+}
+
+void Runner::clearAbort() {
+  m_impl->clearAbort();
 }
 
 void Runner::setPersistentConnection(bool persistent) {
@@ -1692,8 +1927,8 @@ bool Runner::linkUp() const {
   return m_impl->linkUp();
 }
 
-void Runner::dropLink() {
-  m_impl->dropLink();
+void Runner::processPendingLinkDrop() {
+  m_impl->processPendingLinkDrop();
 }
 
 }  // namespace ble

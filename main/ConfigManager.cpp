@@ -1,7 +1,10 @@
 #include "ConfigManager.hpp"
+#include "ConfigSnapshot.hpp"
 #include "MbedtlsHelpers.hpp"
 #include "cJSON.h"
 #include "config.hpp"
+#include "BleTxPower.hpp"
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <cstdint>
@@ -34,6 +37,17 @@ using crypto::ScopedEntropy;
 using crypto::ScopedCtrDrbg;
 using crypto::ScopedPk;
 using crypto::ScopedX509Crt;
+
+namespace {
+// Snap an arbitrary requested BLE TX power to a level this target's radio
+// actually supports; that snapped value is what RAM, JSON and NVS carry.
+int8_t snapBleTxPowerDbm(double requested) {
+  if (requested > 1000.0) requested = 1000.0;
+  if (requested < -1000.0) requested = -1000.0;
+  const int rounded = static_cast<int>(std::lround(requested));
+  return static_cast<int8_t>(ble_tx_power::snapDbm(rounded));
+}
+}  // namespace
 
 /**
  * @brief Initialize ConfigManager.
@@ -95,7 +109,7 @@ const ConfigManager::ConfigField ConfigManager::kConfigFields[ConfigManager::kFi
   F("https", https_certs_t, serverCert, Str),
   F("https", https_certs_t, privateKey, Str),
   F("https", https_certs_t, caCert, Str),
-  // --- misc (42) ---
+  // --- misc (43) ---
   F("misc", misc_config_t, deviceName, Str),
   F("misc", misc_config_t, otaPasswd, Str),
   F("misc", misc_config_t, hk_key_color, U8),
@@ -138,6 +152,7 @@ const ConfigManager::ConfigField ConfigManager::kConfigFields[ConfigManager::kFi
   F("misc", misc_config_t, keypadMinCodeLength, U8),
   F("misc", misc_config_t, keypadMaxCodeLength, U8),
   F("misc", misc_config_t, keypadMaxCodes, U8),
+  F("misc", misc_config_t, bleTxPowerDbm, I8),
   // --- actions (29) ---
   F("actions", actions_config_t, nfcNeopixelPin, U8),
   F("actions", actions_config_t, neoPixelType, U8),
@@ -170,13 +185,23 @@ const ConfigManager::ConfigField ConfigManager::kConfigFields[ConfigManager::kFi
   F("actions", actions_config_t, hkAltActionInitTimeout, U16),
 };
 
-void* ConfigManager::sectionBase(const char* section) {
-  if (!strcmp(section, "mqtt")) return &m_mqttConfig;
-  if (!strcmp(section, "ssl")) return &m_mqttSslConfig;
-  if (!strcmp(section, "https")) return &m_httpsCertsConfig;
-  if (!strcmp(section, "misc")) return &m_miscConfig;
-  if (!strcmp(section, "actions")) return &m_actionsConfig;
+void* ConfigManager::ConfigView::sectionBase(const char* section) const {
+  if (!strcmp(section, "mqtt")) return mqtt;
+  if (!strcmp(section, "ssl")) return ssl;
+  if (!strcmp(section, "https")) return https;
+  if (!strcmp(section, "misc")) return misc;
+  if (!strcmp(section, "actions")) return actions;
   return nullptr;
+}
+
+ConfigManager::ConfigView ConfigManager::liveView() {
+  ConfigView view;
+  view.mqtt = &m_mqttConfig;
+  view.ssl = &m_mqttSslConfig;
+  view.https = &m_httpsCertsConfig;
+  view.misc = &m_miscConfig;
+  view.actions = &m_actionsConfig;
+  return view;
 }
 
 ConfigManager::FieldRange ConfigManager::sectionRange(const char* section) {
@@ -205,7 +230,14 @@ void ConfigManager::verifyFieldTable() {
   checked = true;
   const char* known[] = {"mqtt", "ssl", "https", "misc", "actions"};
   for (size_t i = 0; i < kFieldCount; ++i) {
-    if (sectionBase(kConfigFields[i].section) == nullptr) {
+    bool supported = false;
+    for (const char* s : known) {
+      if (!strcmp(kConfigFields[i].section, s)) {
+        supported = true;
+        break;
+      }
+    }
+    if (!supported) {
       ESP_LOGE(TAG, "FATAL: field '%s' references unknown section '%s'",
                kConfigFields[i].name, kConfigFields[i].section);
       abort();
@@ -243,6 +275,7 @@ const ConfigManager::ConfigField* ConfigManager::findField(
  * Closes the open NVS handle if the manager was initialized.
  */
 ConfigManager::~ConfigManager() {
+  std::lock_guard<std::mutex> lock(m_configMutex);
   if (m_isInitialized) {
     nvs_close(m_nvsHandle);
     m_isInitialized = false;
@@ -259,6 +292,7 @@ ConfigManager::~ConfigManager() {
  * @return true if initialization succeeded or was already performed, false if opening the NVS handle failed.
  */
 bool ConfigManager::begin() {
+  std::lock_guard<std::mutex> lock(m_configMutex);
   if (m_isInitialized) {
     ESP_LOGW(TAG, "ConfigManager already initialized.");
     return true;
@@ -284,51 +318,52 @@ bool ConfigManager::begin() {
   m_isInitialized = true;
 
   ESP_LOGI(TAG, "Loading configurations from NVS...");
-  loadConfigFromNvs("MQTTDATA");
+  ConfigView view = liveView();
+  loadConfigFromNvs("MQTTDATA", view);
   if (m_mqttConfig.useSSL) {
-    loadConfigFromNvs("MQTTSSLDATA");
+    loadConfigFromNvs("MQTTSSLDATA", view);
   }
-  loadConfigFromNvs("MISCDATA");
-  loadConfigFromNvs("HTTPSDATA");
+  loadConfigFromNvs("MISCDATA", view);
+  loadConfigFromNvs("HTTPSDATA", view);
 
   ESP_LOGI(TAG, "Initialization complete.");
   return true;
 }
 
 template <typename ConfigType>
-/**
- * @brief Access the stored configuration corresponding to the requested ConfigType.
- *
- * Returns a reference to the internal configuration instance for the specified
- * template type.
- *
- * @tparam ConfigType The configuration struct type to retrieve. Supported values:
- *                    `espConfig::mqttConfig_t` or `espConfig::misc_config_t`.
- * @return const ConfigType& Reference to the matching in-memory configuration:
- *                           the MQTT configuration when `ConfigType` is
- *                           `espConfig::mqttConfig_t`, or the miscellaneous
- *                           configuration when `ConfigType` is
- *                           `espConfig::misc_config_t`.
- */
-const ConfigType& ConfigManager::getConfig() const {
+ConfigType ConfigManager::snapshot() const {
   using NonConstConfigType = std::remove_const_t<ConfigType>;
+  std::lock_guard<std::mutex> lock(m_configMutex);
 
   if constexpr (std::is_same_v<NonConstConfigType, espConfig::mqttConfig_t>) {
     return m_mqttConfig;
+  } else if constexpr (std::is_same_v<NonConstConfigType, espConfig::mqtt_ssl_t>) {
+    return m_mqttSslConfig;
+  } else if constexpr (std::is_same_v<NonConstConfigType, espConfig::https_certs_t>) {
+    return m_httpsCertsConfig;
   } else if constexpr (std::is_same_v<NonConstConfigType, espConfig::misc_config_t>) {
     return m_miscConfig;
   } else if constexpr (std::is_same_v<NonConstConfigType, espConfig::actions_config_t>) {
     return m_actionsConfig;
-  }else {
-    static_assert(std::is_void_v<ConfigType> && false, "Unsupported ConfigType for getConfig");
+  } else {
+    static_assert(std::is_void_v<ConfigType> && false, "Unsupported ConfigType for snapshot");
   }
 }
-template const espConfig::mqttConfig_t& ConfigManager::getConfig<espConfig::mqttConfig_t>() const;
-template const espConfig::mqttConfig_t& ConfigManager::getConfig<espConfig::mqttConfig_t const>() const;
-template const espConfig::misc_config_t& ConfigManager::getConfig<espConfig::misc_config_t>() const;
-template const espConfig::misc_config_t& ConfigManager::getConfig<espConfig::misc_config_t const>() const;
-template const espConfig::actions_config_t& ConfigManager::getConfig<espConfig::actions_config_t>() const;
-template const espConfig::actions_config_t& ConfigManager::getConfig<espConfig::actions_config_t const>() const;
+template espConfig::mqttConfig_t ConfigManager::snapshot<espConfig::mqttConfig_t>() const;
+template espConfig::mqtt_ssl_t ConfigManager::snapshot<espConfig::mqtt_ssl_t>() const;
+template espConfig::https_certs_t ConfigManager::snapshot<espConfig::https_certs_t>() const;
+template espConfig::misc_config_t ConfigManager::snapshot<espConfig::misc_config_t>() const;
+template espConfig::actions_config_t ConfigManager::snapshot<espConfig::actions_config_t>() const;
+
+template <typename ConfigType>
+ConfigType ConfigManager::getConfig() const {
+  return snapshot<ConfigType>();
+}
+template espConfig::mqttConfig_t ConfigManager::getConfig<espConfig::mqttConfig_t>() const;
+template espConfig::mqtt_ssl_t ConfigManager::getConfig<espConfig::mqtt_ssl_t>() const;
+template espConfig::https_certs_t ConfigManager::getConfig<espConfig::https_certs_t>() const;
+template espConfig::misc_config_t ConfigManager::getConfig<espConfig::misc_config_t>() const;
+template espConfig::actions_config_t ConfigManager::getConfig<espConfig::actions_config_t>() const;
 
 template <typename ConfigType>
 /**
@@ -342,14 +377,16 @@ template <typename ConfigType>
  * @note Instantiating this template with an unsupported `ConfigType` produces a compile-time error.
  */
 bool ConfigManager::deleteConfig() {
+  std::lock_guard<std::mutex> lock(m_configMutex);
   if (!m_isInitialized) {
     ESP_LOGE(TAG, "Cannot delete config, NVS not initialized.");
     return false;
   }
 
   if constexpr (std::is_same_v<ConfigType, espConfig::mqttConfig_t>){
+    const espConfig::mqttConfig_t oldMqtt = m_mqttConfig;
+    const espConfig::mqtt_ssl_t oldSsl = m_mqttSslConfig;
     m_mqttConfig = {};
-    ensureMqttSslLoaded();
     m_mqttSslConfig = {};
 
     esp_err_t err_mqtt = nvs_erase_key(m_nvsHandle, "MQTTDATA");
@@ -371,24 +408,38 @@ bool ConfigManager::deleteConfig() {
         return true;
       }
       ESP_LOGE(TAG, "Failed to commit deleteConfig: %04#x", commit_err);
-      return false;
     }
+    m_mqttConfig = oldMqtt;
+    m_mqttSslConfig = oldSsl;
     return false;
 
-  } else if constexpr(std::is_same_v<ConfigType, espConfig::misc_config_t>){
-    m_miscConfig = {};
-    return saveConfig<espConfig::misc_config_t>();
-  } else if constexpr(std::is_same_v<ConfigType, espConfig::actions_config_t>){
-    m_actionsConfig = {};
-    return saveConfig<espConfig::actions_config_t>();
+  } else if constexpr(std::is_same_v<ConfigType, espConfig::misc_config_t> ||
+                      std::is_same_v<ConfigType, espConfig::actions_config_t>){
+    const espConfig::misc_config_t oldMisc = m_miscConfig;
+    const espConfig::actions_config_t oldActions = m_actionsConfig;
+    if constexpr (std::is_same_v<ConfigType, espConfig::misc_config_t>) {
+      m_miscConfig = {};
+    } else {
+      m_actionsConfig = {};
+    }
+    const bool ok = saveConfigToNvs("MISCDATA", liveView());
+    if (!ok) {
+      m_miscConfig = oldMisc;
+      m_actionsConfig = oldActions;
+    }
+    return ok;
   } else if constexpr(std::is_same_v<ConfigType, espConfig::https_certs_t>){
+    const espConfig::https_certs_t oldHttps = m_httpsCertsConfig;
     m_httpsCertsConfig = {};
     esp_err_t err = nvs_erase_key(m_nvsHandle, "HTTPSDATA");
     if (err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND) {
       esp_err_t commit_err = nvs_commit(m_nvsHandle);
-      return commit_err == ESP_OK;
+      if (commit_err == ESP_OK) return true;
+      ESP_LOGE(TAG, "Failed to commit HTTPSDATA erase: %04#x", commit_err);
+    } else {
+      ESP_LOGE(TAG, "Failed to erase HTTPSDATA: %04#x", err);
     }
-    ESP_LOGE(TAG, "Failed to erase HTTPSDATA: %04#x", err);
+    m_httpsCertsConfig = oldHttps;
     return false;
   } else {
     static_assert(std::is_void_v<ConfigType> && false, "Unsupported ConfigType for deleteConfig");
@@ -398,6 +449,7 @@ bool ConfigManager::deleteConfig() {
 template bool ConfigManager::deleteConfig<espConfig::mqttConfig_t>();
 template bool ConfigManager::deleteConfig<espConfig::misc_config_t>();
 template bool ConfigManager::deleteConfig<espConfig::actions_config_t>();
+template bool ConfigManager::deleteConfig<espConfig::https_certs_t>();
 
 template <typename ConfigType>
 /**
@@ -420,8 +472,9 @@ bool ConfigManager::saveConfig() {
   } else {
     static_assert(std::is_void_v<ConfigType> && false, "Unsupported ConfigType for saveConfig");
   }
+  std::lock_guard<std::mutex> lock(m_configMutex);
   ESP_LOGI(TAG, "Attempting to save '%s' configuration...", key.c_str());
-  if (saveConfigToNvs(key.c_str())) {
+  if (saveConfigToNvs(key.c_str(), liveView())) {
     ESP_LOGI(TAG, "'%s' successfully saved and updated.", key.c_str());
     return true;
   }
@@ -443,7 +496,7 @@ template bool ConfigManager::saveConfig<espConfig::actions_config_t>();
  * @param key NVS blob key to load; valid values are "MQTTDATA" (loads MQTT config)
  *            and "MISCDATA" (loads misc config).
  */
-void ConfigManager::loadConfigFromNvs(const char *key) {
+void ConfigManager::loadConfigFromNvs(const char *key, ConfigView& view) {
   if (!m_isInitialized) {
     ESP_LOGE(TAG, "Cannot load, NVS not initialized.");
     return;
@@ -497,15 +550,15 @@ void ConfigManager::loadConfigFromNvs(const char *key) {
   if(success) {
     msgpack_object obj = unpacked.data;
     if(!strcmp(key, "MQTTDATA")){
-      deserialize(obj, "mqtt");
+      deserialize(obj, "mqtt", view);
     } else if(!strcmp(key, "MQTTSSLDATA")){
-      deserialize(obj, "ssl");
+      deserialize(obj, "ssl", view);
       migrateMqttSslPemToDer();
     } else if(!strcmp(key, "MISCDATA")){
-      deserialize(obj, "misc");
-      deserialize(obj, "actions");
+      deserialize(obj, "misc", view);
+      deserialize(obj, "actions", view);
     } else if(!strcmp(key, "HTTPSDATA")){
-      deserialize(obj, "https");
+      deserialize(obj, "https", view);
     } else {ESP_LOGE(TAG, "Key '%s' not valid", key);return;}
   } else {
     ESP_LOGE(TAG, "Failed to parse msgpack for key '%s'. Using defaults.", key);
@@ -521,7 +574,7 @@ void ConfigManager::loadConfigFromNvs(const char *key) {
  * @param key NVS blob key that identifies which configuration to save ("MISCDATA" or "MQTTDATA").
  * @return bool `true` if the blob was written and NVS commit succeeded, `false` otherwise (including when NVS is not initialized or on write/commit errors).
  */
-bool ConfigManager::saveConfigToNvs(const char *key) {
+bool ConfigManager::saveConfigToNvs(const char *key, const ConfigView& view) {
   if (!m_isInitialized) {
     ESP_LOGE(TAG, "Cannot save, NVS not initialized.");
     return false;
@@ -529,13 +582,13 @@ bool ConfigManager::saveConfigToNvs(const char *key) {
 
   std::vector<uint8_t> buf;
   if (!strcmp(key, "MISCDATA")){
-    buf = serialize<espConfig::misc_config_t>();
+    buf = serialize<espConfig::misc_config_t>(view);
   } else if (!strcmp(key, "MQTTSSLDATA")){
-    buf = serialize<espConfig::mqtt_ssl_t>();
+    buf = serialize<espConfig::mqtt_ssl_t>(view);
   } else if (!strcmp(key, "MQTTDATA")){
-    buf = serialize<espConfig::mqttConfig_t>();
+    buf = serialize<espConfig::mqttConfig_t>(view);
   } else if (!strcmp(key, "HTTPSDATA")){
-    buf = serialize<espConfig::https_certs_t>();
+    buf = serialize<espConfig::https_certs_t>(view);
   }
 
   esp_err_t set_err = nvs_set_blob(m_nvsHandle, key, buf.data(), buf.size());
@@ -574,7 +627,7 @@ bool ConfigManager::saveConfigToNvs(const char *key) {
  * @param type Configuration section name (e.g., "mqtt" or "misc") used to look up the
  *             corresponding key → field mapping in the static field table.
  */
-void ConfigManager::deserialize(msgpack_object obj, std::string type) {
+void ConfigManager::deserialize(msgpack_object obj, std::string type, ConfigView& view) {
   if (obj.type == MSGPACK_OBJECT_MAP) {
     FieldRange range = sectionRange(type.c_str());
     if (!range.first) return;
@@ -592,13 +645,13 @@ void ConfigManager::deserialize(msgpack_object obj, std::string type) {
         switch (entry->type) {
         case FieldType::Str: {
           if (v.val.type == MSGPACK_OBJECT_STR) {
-            fieldPtr<std::string>(*entry)->assign(v.val.via.str.ptr, v.val.via.str.size);
+            fieldPtr<std::string>(view, *entry)->assign(v.val.via.str.ptr, v.val.via.str.size);
           }
           break;
         }
         case FieldType::Bool: {
           if (v.val.type == MSGPACK_OBJECT_BOOLEAN) {
-            *fieldPtr<bool>(*entry) = v.val.via.boolean;
+            *fieldPtr<bool>(view, *entry) = v.val.via.boolean;
           }
           break;
         }
@@ -614,10 +667,20 @@ void ConfigManager::deserialize(msgpack_object obj, std::string type) {
               break;
             }
             if (entry->type == FieldType::U8) {
-              *fieldPtr<uint8_t>(*entry) = static_cast<uint8_t>(v.val.via.u64);
+              *fieldPtr<uint8_t>(view, *entry) = static_cast<uint8_t>(v.val.via.u64);
             } else {
-              *fieldPtr<uint16_t>(*entry) = static_cast<uint16_t>(v.val.via.u64);
+              *fieldPtr<uint16_t>(view, *entry) = static_cast<uint16_t>(v.val.via.u64);
             }
+          }
+          break;
+        }
+        case FieldType::I8: {
+          if (v.val.type == MSGPACK_OBJECT_POSITIVE_INTEGER ||
+              v.val.type == MSGPACK_OBJECT_NEGATIVE_INTEGER) {
+            const double raw = v.val.type == MSGPACK_OBJECT_POSITIVE_INTEGER
+                                   ? static_cast<double>(v.val.via.u64)
+                                   : static_cast<double>(v.val.via.i64);
+            *fieldPtr<int8_t>(view, *entry) = snapBleTxPowerDbm(raw);
           }
           break;
         }
@@ -635,17 +698,17 @@ void ConfigManager::deserialize(msgpack_object obj, std::string type) {
             break;
           }
           uint8_t* dst = nullptr;
-          if (entry->type == FieldType::Arr3) dst = fieldPtr<std::array<uint8_t,3>>(*entry)->data();
-          else if (entry->type == FieldType::Arr4) dst = fieldPtr<std::array<uint8_t,4>>(*entry)->data();
-          else if (entry->type == FieldType::Arr5) dst = fieldPtr<std::array<uint8_t,5>>(*entry)->data();
-          else dst = fieldPtr<std::array<uint8_t,7>>(*entry)->data();
+          if (entry->type == FieldType::Arr3) dst = fieldPtr<std::array<uint8_t,3>>(view, *entry)->data();
+          else if (entry->type == FieldType::Arr4) dst = fieldPtr<std::array<uint8_t,4>>(view, *entry)->data();
+          else if (entry->type == FieldType::Arr5) dst = fieldPtr<std::array<uint8_t,5>>(view, *entry)->data();
+          else dst = fieldPtr<std::array<uint8_t,7>>(view, *entry)->data();
           for (size_t i = 0; i < want; ++i) {
             dst[i] = static_cast<uint8_t>(v.val.via.array.ptr[i].via.u64);
           }
           break;
         }
         case FieldType::ColorMap: {
-          auto* m = fieldPtr<std::map<espConfig::actions_config_t::colorMap, uint8_t>>(*entry);
+          auto* m = fieldPtr<std::map<espConfig::actions_config_t::colorMap, uint8_t>>(view, *entry);
           if (v.val.type == MSGPACK_OBJECT_ARRAY) {
             for (size_t i = 0; i < v.val.via.array.size; ++i) {
               const msgpack_object& o = v.val.via.array.ptr[i];
@@ -658,7 +721,7 @@ void ConfigManager::deserialize(msgpack_object obj, std::string type) {
           break;
         }
         case FieldType::StrMap: {
-          auto* m = fieldPtr<std::map<std::string, uint8_t>>(*entry);
+          auto* m = fieldPtr<std::map<std::string, uint8_t>>(view, *entry);
           if (v.val.type == MSGPACK_OBJECT_MAP) {
             m->clear();
             msgpack_object_kv *sub = v.val.via.map.ptr;
@@ -687,8 +750,8 @@ void ConfigManager::deserialize(msgpack_object obj, std::string type) {
           // Custom lock states/actions: array of [name, value] pairs or a
           // name→value map. Values are positional; names are fixed.
           uint8_t* const arr = entry->type == FieldType::U8Arr6
-                          ? fieldPtr<std::array<uint8_t,6>>(*entry)->data()
-                          : fieldPtr<std::array<uint8_t,2>>(*entry)->data();
+                          ? fieldPtr<std::array<uint8_t,6>>(view, *entry)->data()
+                          : fieldPtr<std::array<uint8_t,2>>(view, *entry)->data();
           const char* const* names = entry->type == FieldType::U8Arr6
                           ? espConfig::mqttConfig_t::customLockStateNames
                           : espConfig::mqttConfig_t::customLockActionNames;
@@ -767,7 +830,7 @@ template <typename ConfigType>
  *
  * @return std::vector<uint8_t> Byte vector containing the MessagePack-encoded configuration.
  */
-std::vector<uint8_t> ConfigManager::serialize() {
+std::vector<uint8_t> ConfigManager::serialize(const ConfigView& view) {
   static constexpr size_t kSerializeBufSize = 2048;
   uint8_t serialize_buf[kSerializeBufSize];
 
@@ -803,23 +866,26 @@ std::vector<uint8_t> ConfigManager::serialize() {
 
       switch (f.type) {
       case FieldType::Str: {
-        const auto* s = fieldPtr<std::string>(f);
+        const auto* s = fieldPtr<std::string>(view, f);
         msgpack_pack_str(&pk, s->size());
         msgpack_pack_str_body(&pk, s->data(), s->size());
         break;
       }
       case FieldType::Bool:
-        if (*fieldPtr<bool>(f)) {
+        if (*fieldPtr<bool>(view, f)) {
           msgpack_pack_true(&pk);
         } else {
           msgpack_pack_false(&pk);
         }
         break;
       case FieldType::U8:
-        msgpack_pack_unsigned_char(&pk, *fieldPtr<uint8_t>(f));
+        msgpack_pack_unsigned_char(&pk, *fieldPtr<uint8_t>(view, f));
         break;
       case FieldType::U16:
-        msgpack_pack_unsigned_short(&pk, *fieldPtr<uint16_t>(f));
+        msgpack_pack_unsigned_short(&pk, *fieldPtr<uint16_t>(view, f));
+        break;
+      case FieldType::I8:
+        msgpack_pack_int(&pk, *fieldPtr<int8_t>(view, f));
         break;
       case FieldType::Arr3:
       case FieldType::Arr4:
@@ -827,10 +893,10 @@ std::vector<uint8_t> ConfigManager::serialize() {
       case FieldType::Arr7: {
         const uint8_t* data = nullptr;
         size_t n = 0;
-        if (f.type == FieldType::Arr3) { data = fieldPtr<std::array<uint8_t,3>>(f)->data(); n = 3; }
-        else if (f.type == FieldType::Arr4) { data = fieldPtr<std::array<uint8_t,4>>(f)->data(); n = 4; }
-        else if (f.type == FieldType::Arr5) { data = fieldPtr<std::array<uint8_t,5>>(f)->data(); n = 5; }
-        else { data = fieldPtr<std::array<uint8_t,7>>(f)->data(); n = 7; }
+        if (f.type == FieldType::Arr3) { data = fieldPtr<std::array<uint8_t,3>>(view, f)->data(); n = 3; }
+        else if (f.type == FieldType::Arr4) { data = fieldPtr<std::array<uint8_t,4>>(view, f)->data(); n = 4; }
+        else if (f.type == FieldType::Arr5) { data = fieldPtr<std::array<uint8_t,5>>(view, f)->data(); n = 5; }
+        else { data = fieldPtr<std::array<uint8_t,7>>(view, f)->data(); n = 7; }
         msgpack_pack_array(&pk, n);
         for (size_t i = 0; i < n; ++i) {
           msgpack_pack_unsigned_char(&pk, data[i]);
@@ -838,7 +904,7 @@ std::vector<uint8_t> ConfigManager::serialize() {
         break;
       }
       case FieldType::ColorMap: {
-        const auto* m = fieldPtr<std::map<espConfig::actions_config_t::colorMap, uint8_t>>(f);
+        const auto* m = fieldPtr<std::map<espConfig::actions_config_t::colorMap, uint8_t>>(view, f);
         msgpack_pack_array(&pk, m->size());
         for (const auto& map_pair : *m) {
           msgpack_pack_array(&pk, 2);
@@ -848,7 +914,7 @@ std::vector<uint8_t> ConfigManager::serialize() {
         break;
       }
       case FieldType::StrMap: {
-        const auto* m = fieldPtr<std::map<std::string, uint8_t>>(f);
+        const auto* m = fieldPtr<std::map<std::string, uint8_t>>(view, f);
         msgpack_pack_map(&pk, m->size());
         for (const auto& map_pair : *m) {
           msgpack_pack_str(&pk, map_pair.first.size());
@@ -865,11 +931,11 @@ std::vector<uint8_t> ConfigManager::serialize() {
         const char* const* names = nullptr;
         size_t n = 0;
         if (f.type == FieldType::U8Arr6) {
-          vals = fieldPtr<std::array<uint8_t,6>>(f)->data();
+          vals = fieldPtr<std::array<uint8_t,6>>(view, f)->data();
           names = espConfig::mqttConfig_t::customLockStateNames;
           n = 6;
         } else {
-          vals = fieldPtr<std::array<uint8_t,2>>(f)->data();
+          vals = fieldPtr<std::array<uint8_t,2>>(view, f)->data();
           names = espConfig::mqttConfig_t::customLockActionNames;
           n = 2;
         }
@@ -899,7 +965,7 @@ std::vector<uint8_t> ConfigManager::serialize() {
 }
 
 template <typename ConfigType>
-std::string ConfigManager::updateFromJson(const std::string& json_string) {
+bool ConfigManager::applyJson(const std::string& json_string, ConfigView& view) {
   // RAII guard for cJSON cleanup
   struct cJSONGuard {
     cJSON* ptr;
@@ -912,12 +978,12 @@ std::string ConfigManager::updateFromJson(const std::string& json_string) {
   cJSONGuard root(cJSON_Parse(json_string.c_str()));
   if (!root) {
     ESP_LOGE(TAG, "Failed to parse JSON: invalid format.");
-    return "";
+    return false;
   }
 
   if (!cJSON_IsObject(root.get())) {
     ESP_LOGE(TAG, "JSON root is not an object.");
-    return "";
+    return false;
   }
 
   const char* section = nullptr;
@@ -929,8 +995,10 @@ std::string ConfigManager::updateFromJson(const std::string& json_string) {
     section = "mqtt";
   } else {
     ESP_LOGE(TAG, "Invalid configuration type specified.");
-    return "";
+    return false;
   }
+
+  bool valid = true;
 
   for (cJSON *it = root.get()->child; it != NULL; it = it->next) {
     const char* keyStr = it->string;
@@ -941,18 +1009,20 @@ std::string ConfigManager::updateFromJson(const std::string& json_string) {
       switch (entry->type) {
       case FieldType::Str:
         if (cJSON_IsString(it)) {
-          fieldPtr<std::string>(*entry)->assign(it->valuestring);
+          fieldPtr<std::string>(view, *entry)->assign(it->valuestring);
         } else {
           ESP_LOGW(TAG, "Validation failed for '%s': type mismatch, expected string.", keyStr);
+          valid = false;
         }
         break;
       case FieldType::Bool:
         if (cJSON_IsBool(it)) {
-          *fieldPtr<bool>(*entry) = cJSON_IsTrue(it);
+          *fieldPtr<bool>(view, *entry) = cJSON_IsTrue(it);
         } else if (cJSON_IsNumber(it)) {
-          *fieldPtr<bool>(*entry) = (it->valueint != 0);
+          *fieldPtr<bool>(view, *entry) = (it->valueint != 0);
         } else {
           ESP_LOGW(TAG, "Validation failed for '%s': type mismatch, expected boolean.", keyStr);
+          valid = false;
         }
         break;
       case FieldType::U8:
@@ -963,13 +1033,23 @@ std::string ConfigManager::updateFromJson(const std::string& json_string) {
                                   : std::numeric_limits<uint16_t>::max();
           if (it->valueint < 0 || it->valuedouble > maxv) {
             ESP_LOGW(TAG, "Value out of range for '%s': %d", keyStr, it->valueint);
+            valid = false;
           } else if (entry->type == FieldType::U8) {
-            *fieldPtr<uint8_t>(*entry) = static_cast<uint8_t>(it->valueint);
+            *fieldPtr<uint8_t>(view, *entry) = static_cast<uint8_t>(it->valueint);
           } else {
-            *fieldPtr<uint16_t>(*entry) = static_cast<uint16_t>(it->valueint);
+            *fieldPtr<uint16_t>(view, *entry) = static_cast<uint16_t>(it->valueint);
           }
         } else {
           ESP_LOGW(TAG, "Validation failed for '%s': type mismatch, expected number.", keyStr);
+          valid = false;
+        }
+        break;
+      case FieldType::I8:
+        if (cJSON_IsNumber(it) && std::isfinite(it->valuedouble)) {
+          *fieldPtr<int8_t>(view, *entry) = snapBleTxPowerDbm(it->valuedouble);
+        } else {
+          ESP_LOGW(TAG, "Validation failed for '%s': type mismatch, expected number.", keyStr);
+          valid = false;
         }
         break;
       case FieldType::Arr3:
@@ -983,14 +1063,15 @@ std::string ConfigManager::updateFromJson(const std::string& json_string) {
           int array_size = cJSON_GetArraySize(it);
           if (array_size >= 0 && size_t(array_size) == want) {
             uint8_t* dst = nullptr;
-            if (entry->type == FieldType::Arr3) dst = fieldPtr<std::array<uint8_t,3>>(*entry)->data();
-            else if (entry->type == FieldType::Arr4) dst = fieldPtr<std::array<uint8_t,4>>(*entry)->data();
-            else if (entry->type == FieldType::Arr5) dst = fieldPtr<std::array<uint8_t,5>>(*entry)->data();
-            else dst = fieldPtr<std::array<uint8_t,7>>(*entry)->data();
+            if (entry->type == FieldType::Arr3) dst = fieldPtr<std::array<uint8_t,3>>(view, *entry)->data();
+            else if (entry->type == FieldType::Arr4) dst = fieldPtr<std::array<uint8_t,4>>(view, *entry)->data();
+            else if (entry->type == FieldType::Arr5) dst = fieldPtr<std::array<uint8_t,5>>(view, *entry)->data();
+            else dst = fieldPtr<std::array<uint8_t,7>>(view, *entry)->data();
             bool array_success = true;
             for (int i = 0; i < array_size; ++i) {
               cJSON *sub_item = cJSON_GetArrayItem(it, i);
-              if (cJSON_IsNumber(sub_item)) {
+              if (cJSON_IsNumber(sub_item) &&
+                  sub_item->valuedouble >= 0 && sub_item->valuedouble <= 255) {
                 dst[i] = static_cast<uint8_t>(sub_item->valueint);
               } else {
                 array_success = false;
@@ -999,17 +1080,20 @@ std::string ConfigManager::updateFromJson(const std::string& json_string) {
             }
             if (!array_success) {
               ESP_LOGW(TAG, "Validation failed for '%s': array contains non-numeric elements.", keyStr);
+              valid = false;
             }
           } else {
             ESP_LOGW(TAG, "Validation failed for '%s': incorrect array size. Expected %zu, got %d.", keyStr, want, array_size);
+            valid = false;
           }
         } else {
           ESP_LOGW(TAG, "Validation failed for '%s': type mismatch, expected array.", keyStr);
+          valid = false;
         }
         break;
       }
       case FieldType::ColorMap: {
-        auto* m = fieldPtr<std::map<espConfig::actions_config_t::colorMap, uint8_t>>(*entry);
+        auto* m = fieldPtr<std::map<espConfig::actions_config_t::colorMap, uint8_t>>(view, *entry);
         if (cJSON_IsArray(it)) {
           m->clear();
           cJSON *inner_array;
@@ -1017,39 +1101,48 @@ std::string ConfigManager::updateFromJson(const std::string& json_string) {
             if (cJSON_IsArray(inner_array) && cJSON_GetArraySize(inner_array) == 2) {
               cJSON *key_json = cJSON_GetArrayItem(inner_array, 0);
               cJSON *value_json = cJSON_GetArrayItem(inner_array, 1);
-              if (cJSON_IsNumber(key_json) && cJSON_IsNumber(value_json)) {
+              if (cJSON_IsNumber(key_json) && cJSON_IsNumber(value_json) &&
+                  key_json->valuedouble >= 0 && key_json->valuedouble <= 2 &&
+                  value_json->valuedouble >= 0 && value_json->valuedouble <= 255) {
                 m->emplace(
                     static_cast<espConfig::actions_config_t::colorMap>(key_json->valueint),
                     static_cast<uint8_t>(value_json->valueint)
                 );
+              } else {
+                valid = false;
               }
             }
           }
         } else {
           ESP_LOGW(TAG, "Validation failed for '%s': type mismatch, expected an array of [key, value] pairs.", keyStr);
+          valid = false;
         }
         break;
       }
       case FieldType::StrMap: {
-        auto* m = fieldPtr<std::map<std::string, uint8_t>>(*entry);
+        auto* m = fieldPtr<std::map<std::string, uint8_t>>(view, *entry);
         if (cJSON_IsObject(it)) {
           m->clear();
           cJSON* sub_obj_item;
           cJSON_ArrayForEach(sub_obj_item, it) {
-            if (cJSON_IsNumber(sub_obj_item)) {
+            if (cJSON_IsNumber(sub_obj_item) &&
+                sub_obj_item->valuedouble >= 0 && sub_obj_item->valuedouble <= 255) {
               (*m)[sub_obj_item->string] = static_cast<uint8_t>(sub_obj_item->valueint);
+            } else {
+              valid = false;
             }
           }
         } else {
           ESP_LOGW(TAG, "Validation failed for '%s': type mismatch, expected an object.", keyStr);
+          valid = false;
         }
         break;
       }
       case FieldType::U8Arr6:
       case FieldType::U8Arr2: {
         uint8_t* const arr = entry->type == FieldType::U8Arr6
-                        ? fieldPtr<std::array<uint8_t,6>>(*entry)->data()
-                        : fieldPtr<std::array<uint8_t,2>>(*entry)->data();
+                        ? fieldPtr<std::array<uint8_t,6>>(view, *entry)->data()
+                        : fieldPtr<std::array<uint8_t,2>>(view, *entry)->data();
         const char* const* names = entry->type == FieldType::U8Arr6
                         ? espConfig::mqttConfig_t::customLockStateNames
                         : espConfig::mqttConfig_t::customLockActionNames;
@@ -1057,31 +1150,33 @@ std::string ConfigManager::updateFromJson(const std::string& json_string) {
         if (cJSON_IsObject(it)) {
           cJSON* sub_obj_item;
           cJSON_ArrayForEach(sub_obj_item, it) {
-            if (cJSON_IsNumber(sub_obj_item)) {
+            if (cJSON_IsNumber(sub_obj_item) &&
+                sub_obj_item->valuedouble >= 0 && sub_obj_item->valuedouble <= 255) {
               for (size_t i = 0; i < n; ++i) {
                 if (strcmp(names[i], sub_obj_item->string) == 0) {
                   arr[i] = static_cast<uint8_t>(sub_obj_item->valueint);
                   break;
                 }
               }
+            } else {
+              valid = false;
             }
           }
         } else {
           ESP_LOGW(TAG, "Validation failed for '%s': type mismatch, expected an object.", keyStr);
+          valid = false;
         }
         break;
       }
       }
     } else {
       ESP_LOGW(TAG, "'%s' is not a valid configuration key and will be ignored.", keyStr);
+      valid = false;
     }
   }
 
-  return serializeToJson<ConfigType>();
+  return valid;
 }
-template std::string ConfigManager::updateFromJson<espConfig::misc_config_t>(const std::string& json_string);
-template std::string ConfigManager::updateFromJson<espConfig::actions_config_t>(const std::string& json_string);
-template std::string ConfigManager::updateFromJson<espConfig::mqttConfig_t>(const std::string& json_string);
 
 template <typename ConfigType>
 /**
@@ -1097,7 +1192,7 @@ template <typename ConfigType>
  *
  * @return std::string JSON representation of the configuration; returns an empty string if serialization fails.
  */
-std::string ConfigManager::serializeToJson() {
+std::string ConfigManager::serializeToJsonView(const ConfigView& view) {
   // RAII guard for cJSON cleanup
   struct cJSONGuard {
     cJSON* ptr;
@@ -1128,7 +1223,7 @@ std::string ConfigManager::serializeToJson() {
     const char* key = f.name;
     switch (f.type) {
     case FieldType::Str: {
-      const auto* s = fieldPtr<std::string>(f);
+      const auto* s = fieldPtr<std::string>(view, f);
       if (strstr(key, "Password") || strstr(key, "Passwd")) {
         cJSON_AddStringToObject(root.get(), key, "********");
       } else {
@@ -1137,12 +1232,15 @@ std::string ConfigManager::serializeToJson() {
       break;
     }
     case FieldType::Bool:
-      cJSON_AddBoolToObject(root.get(), key, *fieldPtr<bool>(f));
+      cJSON_AddBoolToObject(root.get(), key, *fieldPtr<bool>(view, f));
       break;
     case FieldType::U8:
     case FieldType::U16:
       cJSON_AddNumberToObject(root.get(), key,
-          f.type == FieldType::U8 ? double(*fieldPtr<uint8_t>(f)) : double(*fieldPtr<uint16_t>(f)));
+          f.type == FieldType::U8 ? double(*fieldPtr<uint8_t>(view, f)) : double(*fieldPtr<uint16_t>(view, f)));
+      break;
+    case FieldType::I8:
+      cJSON_AddNumberToObject(root.get(), key, double(*fieldPtr<int8_t>(view, f)));
       break;
     case FieldType::Arr3:
     case FieldType::Arr4:
@@ -1150,10 +1248,10 @@ std::string ConfigManager::serializeToJson() {
     case FieldType::Arr7: {
       const uint8_t* data = nullptr;
       size_t n = 0;
-      if (f.type == FieldType::Arr3) { data = fieldPtr<std::array<uint8_t,3>>(f)->data(); n = 3; }
-      else if (f.type == FieldType::Arr4) { data = fieldPtr<std::array<uint8_t,4>>(f)->data(); n = 4; }
-      else if (f.type == FieldType::Arr5) { data = fieldPtr<std::array<uint8_t,5>>(f)->data(); n = 5; }
-      else { data = fieldPtr<std::array<uint8_t,7>>(f)->data(); n = 7; }
+      if (f.type == FieldType::Arr3) { data = fieldPtr<std::array<uint8_t,3>>(view, f)->data(); n = 3; }
+      else if (f.type == FieldType::Arr4) { data = fieldPtr<std::array<uint8_t,4>>(view, f)->data(); n = 4; }
+      else if (f.type == FieldType::Arr5) { data = fieldPtr<std::array<uint8_t,5>>(view, f)->data(); n = 5; }
+      else { data = fieldPtr<std::array<uint8_t,7>>(view, f)->data(); n = 7; }
       cJSON *array = cJSON_CreateArray();
       if (array) {
         for (size_t i = 0; i < n; ++i) {
@@ -1164,7 +1262,7 @@ std::string ConfigManager::serializeToJson() {
       break;
     }
     case FieldType::ColorMap: {
-      const auto* m = fieldPtr<std::map<espConfig::actions_config_t::colorMap, uint8_t>>(f);
+      const auto* m = fieldPtr<std::map<espConfig::actions_config_t::colorMap, uint8_t>>(view, f);
       cJSON *array_of_arrays = cJSON_CreateArray();
       if (array_of_arrays) {
         for (const auto& map_pair : *m) {
@@ -1178,7 +1276,7 @@ std::string ConfigManager::serializeToJson() {
       break;
     }
     case FieldType::StrMap: {
-      const auto* m = fieldPtr<std::map<std::string, uint8_t>>(f);
+      const auto* m = fieldPtr<std::map<std::string, uint8_t>>(view, f);
       cJSON *map_obj = cJSON_CreateObject();
       if (map_obj) {
         for (const auto& map_pair : *m) {
@@ -1194,11 +1292,11 @@ std::string ConfigManager::serializeToJson() {
       const char* const* names = nullptr;
       size_t n = 0;
       if (f.type == FieldType::U8Arr6) {
-        vals = fieldPtr<std::array<uint8_t,6>>(f)->data();
+        vals = fieldPtr<std::array<uint8_t,6>>(view, f)->data();
         names = espConfig::mqttConfig_t::customLockStateNames;
         n = 6;
       } else {
-        vals = fieldPtr<std::array<uint8_t,2>>(f)->data();
+        vals = fieldPtr<std::array<uint8_t,2>>(view, f)->data();
         names = espConfig::mqttConfig_t::customLockActionNames;
         n = 2;
       }
@@ -1222,9 +1320,136 @@ std::string ConfigManager::serializeToJson() {
     return result;
 }
 
+template std::string ConfigManager::serializeToJsonView<espConfig::misc_config_t>(const ConfigView& view);
+template std::string ConfigManager::serializeToJsonView<espConfig::actions_config_t>(const ConfigView& view);
+template std::string ConfigManager::serializeToJsonView<espConfig::mqttConfig_t>(const ConfigView& view);
+
+template <typename ConfigType>
+std::string ConfigManager::serializeToJson() {
+  std::lock_guard<std::mutex> lock(m_configMutex);
+  return serializeToJsonView<ConfigType>(liveView());
+}
 template std::string ConfigManager::serializeToJson<espConfig::misc_config_t>();
 template std::string ConfigManager::serializeToJson<espConfig::actions_config_t>();
 template std::string ConfigManager::serializeToJson<espConfig::mqttConfig_t>();
+
+template <typename ConfigType>
+std::string ConfigManager::updateFromJson(const std::string& json_string) {
+  std::string result;
+  if constexpr (std::is_same_v<ConfigType, espConfig::mqttConfig_t>) {
+    const bool ok = configtx::updateAndPublish(
+        m_configMutex,
+        [this]() { return m_mqttConfig; },
+        [this](const espConfig::mqttConfig_t& next) { m_mqttConfig = next; },
+        [&](espConfig::mqttConfig_t& candidate) {
+          ConfigView view;
+          view.mqtt = &candidate;
+          if (!applyJson<ConfigType>(json_string, view)) return false;
+          result = serializeToJsonView<ConfigType>(view);
+          return true;
+        },
+        [](espConfig::mqttConfig_t&) { return true; },
+        [](const espConfig::mqttConfig_t&, const espConfig::mqttConfig_t&) {});
+    return ok ? result : "";
+  } else if constexpr (std::is_same_v<ConfigType, espConfig::misc_config_t> ||
+                       std::is_same_v<ConfigType, espConfig::actions_config_t>) {
+    const bool ok = configtx::updateAndPublish(
+        m_configMutex,
+        [this]() { return MiscActionsState{m_miscConfig, m_actionsConfig}; },
+        [this](const MiscActionsState& next) {
+          m_miscConfig = next.misc;
+          m_actionsConfig = next.actions;
+        },
+        [&](MiscActionsState& candidate) {
+          ConfigView view;
+          view.misc = &candidate.misc;
+          view.actions = &candidate.actions;
+          if (!applyJson<ConfigType>(json_string, view)) return false;
+          result = serializeToJsonView<ConfigType>(view);
+          return true;
+        },
+        [](MiscActionsState&) { return true; },
+        [](const MiscActionsState&, const MiscActionsState&) {});
+    return ok ? result : "";
+  } else {
+    static_assert(std::is_void_v<ConfigType> && false, "Unsupported ConfigType for updateFromJson");
+    return "";
+  }
+}
+template std::string ConfigManager::updateFromJson<espConfig::misc_config_t>(const std::string& json_string);
+template std::string ConfigManager::updateFromJson<espConfig::actions_config_t>(const std::string& json_string);
+template std::string ConfigManager::updateFromJson<espConfig::mqttConfig_t>(const std::string& json_string);
+
+template <typename ConfigType>
+bool ConfigManager::updateAndSaveFromJson(const std::string& json_string,
+                                          std::string& result_json,
+                                          const std::function<void()>& publish) {
+  if constexpr (std::is_same_v<ConfigType, espConfig::mqttConfig_t>) {
+    return configtx::updateAndPublish(
+        m_configMutex,
+        [this]() { return m_mqttConfig; },
+        [this](const espConfig::mqttConfig_t& next) { m_mqttConfig = next; },
+        [&](espConfig::mqttConfig_t& candidate) {
+          ConfigView view;
+          view.mqtt = &candidate;
+          return applyJson<ConfigType>(json_string, view);
+        },
+        [&](espConfig::mqttConfig_t& candidate) {
+          ConfigView view;
+          view.mqtt = &candidate;
+          if (!saveConfigToNvs("MQTTDATA", view)) return false;
+          result_json = serializeToJsonView<ConfigType>(view);
+          return true;
+        },
+        [&](const espConfig::mqttConfig_t&, const espConfig::mqttConfig_t&) {
+          if (publish) publish();
+        });
+  } else if constexpr (std::is_same_v<ConfigType, espConfig::misc_config_t> ||
+                       std::is_same_v<ConfigType, espConfig::actions_config_t>) {
+    return configtx::updateAndPublish(
+        m_configMutex,
+        [this]() { return MiscActionsState{m_miscConfig, m_actionsConfig}; },
+        [this](const MiscActionsState& next) {
+          m_miscConfig = next.misc;
+          m_actionsConfig = next.actions;
+        },
+        [&](MiscActionsState& candidate) {
+          ConfigView view;
+          view.misc = &candidate.misc;
+          view.actions = &candidate.actions;
+          return applyJson<ConfigType>(json_string, view);
+        },
+        [&](MiscActionsState& candidate) {
+          ConfigView view;
+          view.misc = &candidate.misc;
+          view.actions = &candidate.actions;
+          if (!saveConfigToNvs("MISCDATA", view)) return false;
+          result_json = serializeToJsonView<ConfigType>(view);
+          return true;
+        },
+        [&](const MiscActionsState&, const MiscActionsState&) {
+          if (publish) publish();
+        });
+  } else {
+    static_assert(std::is_void_v<ConfigType> && false, "Unsupported ConfigType for updateAndSaveFromJson");
+    return false;
+  }
+}
+template <typename ConfigType>
+bool ConfigManager::updateAndSaveFromJson(const std::string& json_string,
+                                          std::string& result_json) {
+  return updateAndSaveFromJson<ConfigType>(
+      json_string, result_json, std::function<void()>{});
+}
+template bool ConfigManager::updateAndSaveFromJson<espConfig::misc_config_t>(
+    const std::string&, std::string&, const std::function<void()>&);
+template bool ConfigManager::updateAndSaveFromJson<espConfig::actions_config_t>(
+    const std::string&, std::string&, const std::function<void()>&);
+template bool ConfigManager::updateAndSaveFromJson<espConfig::mqttConfig_t>(
+    const std::string&, std::string&, const std::function<void()>&);
+template bool ConfigManager::updateAndSaveFromJson<espConfig::misc_config_t>(const std::string&, std::string&);
+template bool ConfigManager::updateAndSaveFromJson<espConfig::actions_config_t>(const std::string&, std::string&);
+template bool ConfigManager::updateAndSaveFromJson<espConfig::mqttConfig_t>(const std::string&, std::string&);
 
 template <typename ConfigType>
 /**
@@ -1239,6 +1464,8 @@ template <typename ConfigType>
  * @return bool `true` if the JSON was parsed and all processed keys were valid and applied; `false` if parsing failed or one or more processed keys failed validation.
  */
 bool ConfigManager::deserializeFromJson(const std::string& json_string) {
+    std::lock_guard<std::mutex> lock(m_configMutex);
+    ConfigView view = liveView();
     // RAII guard for cJSON cleanup
     struct cJSONGuard {
       cJSON* ptr;
@@ -1278,7 +1505,7 @@ bool ConfigManager::deserializeFromJson(const std::string& json_string) {
             switch (entry->type) {
             case FieldType::Str:
                 if (cJSON_IsString(item)) {
-                    fieldPtr<std::string>(*entry)->assign(item->valuestring);
+                    fieldPtr<std::string>(view, *entry)->assign(item->valuestring);
                 } else {
                     ESP_LOGW(TAG, "Validation failed for '%s': type mismatch, expected string.", key);
                     success = false;
@@ -1286,9 +1513,9 @@ bool ConfigManager::deserializeFromJson(const std::string& json_string) {
                 break;
             case FieldType::Bool:
                 if (cJSON_IsBool(item)) {
-                    *fieldPtr<bool>(*entry) = cJSON_IsTrue(item);
+                    *fieldPtr<bool>(view, *entry) = cJSON_IsTrue(item);
                 } else if(cJSON_IsNumber(item)) {
-                    *fieldPtr<bool>(*entry) = item->valueint != 0;
+                    *fieldPtr<bool>(view, *entry) = item->valueint != 0;
                 } else {
                     ESP_LOGW(TAG, "Validation failed for '%s': type mismatch, expected boolean.", key);
                     success = false;
@@ -1304,10 +1531,18 @@ bool ConfigManager::deserializeFromJson(const std::string& json_string) {
                         ESP_LOGW(TAG, "Value out of range for '%s': %f", key, item->valuedouble);
                         success = false;
                     } else if (entry->type == FieldType::U8) {
-                        *fieldPtr<uint8_t>(*entry) = static_cast<uint8_t>(item->valuedouble);
+                        *fieldPtr<uint8_t>(view, *entry) = static_cast<uint8_t>(item->valuedouble);
                     } else {
-                        *fieldPtr<uint16_t>(*entry) = static_cast<uint16_t>(item->valuedouble);
+                        *fieldPtr<uint16_t>(view, *entry) = static_cast<uint16_t>(item->valuedouble);
                     }
+                } else {
+                    ESP_LOGW(TAG, "Validation failed for '%s': type mismatch, expected number.", key);
+                    success = false;
+                }
+                break;
+            case FieldType::I8:
+                if (cJSON_IsNumber(item) && std::isfinite(item->valuedouble)) {
+                    *fieldPtr<int8_t>(view, *entry) = snapBleTxPowerDbm(item->valuedouble);
                 } else {
                     ESP_LOGW(TAG, "Validation failed for '%s': type mismatch, expected number.", key);
                     success = false;
@@ -1324,10 +1559,10 @@ bool ConfigManager::deserializeFromJson(const std::string& json_string) {
                     int array_size = cJSON_GetArraySize(item);
                     if (array_size >= 0 && size_t(array_size) == want) {
                         uint8_t* dst = nullptr;
-                        if (entry->type == FieldType::Arr3) dst = fieldPtr<std::array<uint8_t,3>>(*entry)->data();
-                        else if (entry->type == FieldType::Arr4) dst = fieldPtr<std::array<uint8_t,4>>(*entry)->data();
-                        else if (entry->type == FieldType::Arr5) dst = fieldPtr<std::array<uint8_t,5>>(*entry)->data();
-                        else dst = fieldPtr<std::array<uint8_t,7>>(*entry)->data();
+                        if (entry->type == FieldType::Arr3) dst = fieldPtr<std::array<uint8_t,3>>(view, *entry)->data();
+                        else if (entry->type == FieldType::Arr4) dst = fieldPtr<std::array<uint8_t,4>>(view, *entry)->data();
+                        else if (entry->type == FieldType::Arr5) dst = fieldPtr<std::array<uint8_t,5>>(view, *entry)->data();
+                        else dst = fieldPtr<std::array<uint8_t,7>>(view, *entry)->data();
                         bool array_success = true;
                         for (int i = 0; i < array_size; ++i) {
                             cJSON *sub_item = cJSON_GetArrayItem(item, i);
@@ -1353,7 +1588,7 @@ bool ConfigManager::deserializeFromJson(const std::string& json_string) {
                 break;
             }
             case FieldType::ColorMap: {
-                auto* m = fieldPtr<std::map<espConfig::actions_config_t::colorMap, uint8_t>>(*entry);
+                auto* m = fieldPtr<std::map<espConfig::actions_config_t::colorMap, uint8_t>>(view, *entry);
                 if (cJSON_IsArray(item)) {
                     m->clear();
                     int array_size = cJSON_GetArraySize(item);
@@ -1386,7 +1621,7 @@ bool ConfigManager::deserializeFromJson(const std::string& json_string) {
                 break;
             }
             case FieldType::StrMap: {
-                auto* m = fieldPtr<std::map<std::string, uint8_t>>(*entry);
+                auto* m = fieldPtr<std::map<std::string, uint8_t>>(view, *entry);
                 if (cJSON_IsObject(item)) {
                     m->clear();
                     cJSON *sub_obj_item = item->child;
@@ -1413,8 +1648,8 @@ bool ConfigManager::deserializeFromJson(const std::string& json_string) {
             case FieldType::U8Arr6:
             case FieldType::U8Arr2: {
                 uint8_t* const arr = entry->type == FieldType::U8Arr6
-                                ? fieldPtr<std::array<uint8_t,6>>(*entry)->data()
-                                : fieldPtr<std::array<uint8_t,2>>(*entry)->data();
+                                ? fieldPtr<std::array<uint8_t,6>>(view, *entry)->data()
+                                : fieldPtr<std::array<uint8_t,2>>(view, *entry)->data();
                 const char* const* names = entry->type == FieldType::U8Arr6
                                 ? espConfig::mqttConfig_t::customLockStateNames
                                 : espConfig::mqttConfig_t::customLockActionNames;
@@ -1498,7 +1733,8 @@ size_t ConfigManager::mbedtlsParseLen(const std::string& content) {
 void ConfigManager::ensureMqttSslLoaded() {
   static bool loaded = false;
   if (!loaded) {
-    loadConfigFromNvs("MQTTSSLDATA");
+    ConfigView view = liveView();
+    loadConfigFromNvs("MQTTSSLDATA", view);
     loaded = true;
   }
 }
@@ -1522,12 +1758,24 @@ void ConfigManager::migrateMqttSslPemToDer() {
   m_mqttSslConfig.caCert = std::move(ca);
   m_mqttSslConfig.clientCert = std::move(client);
   m_mqttSslConfig.clientKey = std::move(key);
-  if (saveConfigToNvs("MQTTSSLDATA")) {
+  ConfigView view = liveView();
+  if (saveConfigToNvs("MQTTSSLDATA", view)) {
     ESP_LOGI(TAG, "Migrated MQTT SSL certificates from PEM to DER");
   }
 }
 
+espConfig::mqtt_ssl_t ConfigManager::getMqttSslConfig() const {
+  std::lock_guard<std::mutex> lock(m_configMutex);
+  return m_mqttSslConfig;
+}
+
+espConfig::https_certs_t ConfigManager::getHttpsCertsConfig() const {
+  std::lock_guard<std::mutex> lock(m_configMutex);
+  return m_httpsCertsConfig;
+}
+
 bool ConfigManager::saveCertificate(espConfig::CertType certType, const std::string& certContent) {
+    std::lock_guard<std::mutex> lock(m_configMutex);
     if (!m_isInitialized) {
         ESP_LOGE(TAG, "Cannot save certificate, ConfigManager not initialized.");
         return false;
@@ -1556,6 +1804,8 @@ bool ConfigManager::saveCertificate(espConfig::CertType certType, const std::str
 
     const char* typeStr = "";
     bool isHttps = false;
+    const espConfig::mqtt_ssl_t oldSsl = m_mqttSslConfig;
+    const espConfig::https_certs_t oldHttps = m_httpsCertsConfig;
 
     switch(certType) {
         case espConfig::CertType::MQTT_CA:
@@ -1592,61 +1842,20 @@ bool ConfigManager::saveCertificate(espConfig::CertType certType, const std::str
     		break;
     }
 
+    const bool saved = isHttps
+        ? saveConfigToNvs("HTTPSDATA", liveView())
+        : saveConfigToNvs("MQTTSSLDATA", liveView());
+    if (!saved) {
+        if (isHttps) m_httpsCertsConfig = oldHttps;
+        else m_mqttSslConfig = oldSsl;
+        return false;
+    }
     ESP_LOGI(TAG, "%s saved successfully", typeStr);
-
-    if (isHttps) {
-        return saveConfig<espConfig::https_certs_t>();
-    } else {
-        return saveConfig<espConfig::mqtt_ssl_t>();
-    }
-}
-
-void ConfigManager::loadCertificateInto(espConfig::CertType certType, std::string& out) {
-    out.clear();
-    if (!m_isInitialized) {
-        ESP_LOGE(TAG, "Cannot load certificate, ConfigManager not initialized.");
-        return;
-    }
-
-    const std::string* content = nullptr;
-    const char* typeStr = "";
-
-    switch(certType) {
-        case espConfig::CertType::MQTT_CA:
-            content = &m_mqttSslConfig.caCert;
-            typeStr = "CA";
-            break;
-        case espConfig::CertType::MQTT_CLIENT:
-            content = &m_mqttSslConfig.clientCert;
-            typeStr = "Client";
-            break;
-        case espConfig::CertType::MQTT_PRIVATE_KEY:
-            content = &m_mqttSslConfig.clientKey;
-            typeStr = "Private Key";
-            break;
-        case espConfig::CertType::HTTPS_SERVER_CERT:
-            content = &m_httpsCertsConfig.serverCert;
-            typeStr = "HTTPS Server";
-            break;
-        case espConfig::CertType::HTTPS_PRIVATE_KEY:
-            content = &m_httpsCertsConfig.privateKey;
-            typeStr = "HTTPS Private Key";
-            break;
-        case espConfig::CertType::HTTPS_CA_CERT:
-            content = &m_httpsCertsConfig.caCert;
-            typeStr = "HTTPS CA";
-            break;
-        default:
-            break;
-    }
-
-    if (content) {
-        out = *content;
-    }
-    ESP_LOGD(TAG, "%s loaded successfully (size: %zu bytes)", typeStr, out.length());
+    return true;
 }
 
 bool ConfigManager::deleteCertificate(espConfig::CertType certType) {
+    std::lock_guard<std::mutex> lock(m_configMutex);
     if (!m_isInitialized) {
         ESP_LOGE(TAG, "Cannot delete certificate, ConfigManager not initialized.");
         return false;
@@ -1654,6 +1863,8 @@ bool ConfigManager::deleteCertificate(espConfig::CertType certType) {
 
     const char* typeStr = "";
     bool isHttps = false;
+    const espConfig::mqtt_ssl_t oldSsl = m_mqttSslConfig;
+    const espConfig::https_certs_t oldHttps = m_httpsCertsConfig;
 
     switch(certType) {
         case espConfig::CertType::MQTT_CA:
@@ -1690,13 +1901,16 @@ bool ConfigManager::deleteCertificate(espConfig::CertType certType) {
     		break;
     }
 
-    ESP_LOGI(TAG, "%s deleted successfully", typeStr);
-
-    if (isHttps) {
-        return saveConfig<espConfig::https_certs_t>();
-    } else {
-        return saveConfig<espConfig::mqtt_ssl_t>();
+    const bool saved = isHttps
+        ? saveConfigToNvs("HTTPSDATA", liveView())
+        : saveConfigToNvs("MQTTSSLDATA", liveView());
+    if (!saved) {
+        if (isHttps) m_httpsCertsConfig = oldHttps;
+        else m_mqttSslConfig = oldSsl;
+        return false;
     }
+    ESP_LOGI(TAG, "%s deleted successfully", typeStr);
+    return true;
 }
 
 bool ConfigManager::validateCertificateContent(const std::string& certContent, espConfig::CertType certType) {
@@ -1895,7 +2109,28 @@ bool ConfigManager::validateKeyCertPair(const std::string& privateKey, const std
 
 std::vector<CertificateStatus> ConfigManager::getCertificatesStatus(){
   std::vector<CertificateStatus> certificates;
-  ensureMqttSslLoaded();
+  espConfig::mqtt_ssl_t mqttSsl;
+  espConfig::https_certs_t https;
+  {
+    std::lock_guard<std::mutex> lock(m_configMutex);
+    ensureMqttSslLoaded();
+    mqttSsl = m_mqttSslConfig;
+    https = m_httpsCertsConfig;
+  }
+  auto certificateFor = [&](espConfig::CertType certType) -> const std::string& {
+    switch (certType) {
+      case espConfig::CertType::MQTT_CA: return mqttSsl.caCert;
+      case espConfig::CertType::MQTT_CLIENT: return mqttSsl.clientCert;
+      case espConfig::CertType::MQTT_PRIVATE_KEY: return mqttSsl.clientKey;
+      case espConfig::CertType::HTTPS_SERVER_CERT: return https.serverCert;
+      case espConfig::CertType::HTTPS_PRIVATE_KEY: return https.privateKey;
+      case espConfig::CertType::HTTPS_CA_CERT: return https.caCert;
+      default: {
+        static const std::string empty;
+        return empty;
+      }
+    }
+  };
   std::array<espConfig::CertType, 6> types{
     espConfig::CertType::MQTT_CA,
     espConfig::CertType::MQTT_CLIENT,
@@ -1907,7 +2142,7 @@ std::vector<CertificateStatus> ConfigManager::getCertificatesStatus(){
   std::string certStr;
   for (auto certType : types) {
     ScopedX509Crt cert;
-    loadCertificateInto(certType, certStr);
+    certStr = certificateFor(certType);
     const char* typeStr = "";
     switch(certType) {
         case espConfig::CertType::MQTT_CA: typeStr = "ca"; break;
@@ -1952,9 +2187,9 @@ std::vector<CertificateStatus> ConfigManager::getCertificatesStatus(){
 
       bool keyMatches = false;
       if (certType == espConfig::CertType::HTTPS_SERVER_CERT) {
-        keyMatches = validateKeyCertPair(m_httpsCertsConfig.privateKey, m_httpsCertsConfig.serverCert, "HTTPS");
+        keyMatches = validateKeyCertPair(https.privateKey, https.serverCert, "HTTPS");
       } else if (certType == espConfig::CertType::MQTT_CLIENT) {
-        keyMatches = validateKeyCertPair(m_mqttSslConfig.clientKey, m_mqttSslConfig.clientCert, "MQTT");
+        keyMatches = validateKeyCertPair(mqttSsl.clientKey, mqttSsl.clientCert, "MQTT");
       }
 
       certificates.emplace_back(CertificateStatus{
@@ -1994,6 +2229,7 @@ std::vector<CertificateStatus> ConfigManager::getCertificatesStatus(){
 }
 
 bool ConfigManager::setNVSLogLevel(const uint8_t level) {
+  std::lock_guard<std::mutex> lock(m_configMutex);
   if(!m_nvsHandle){
     esp_err_t err = nvs_open("SAVED_DATA", NVS_READWRITE, &m_nvsHandle);
     if (err != ESP_OK) {
@@ -2020,6 +2256,7 @@ bool ConfigManager::setNVSLogLevel(const uint8_t level) {
 }
 
 bool ConfigManager::getNVSLogLevel(uint8_t &level) {
+  std::lock_guard<std::mutex> lock(m_configMutex);
   if(!m_nvsHandle){
     esp_err_t err = nvs_open("SAVED_DATA", NVS_READWRITE, &m_nvsHandle);
     if (err != ESP_OK) {
@@ -2044,6 +2281,7 @@ bool ConfigManager::getNVSLogLevel(uint8_t &level) {
 }
 
 bool ConfigManager::setBacklogMaxSize(const uint16_t size){
+  std::lock_guard<std::mutex> lock(m_configMutex);
   if(!m_nvsHandle){
     esp_err_t err = nvs_open("SAVED_DATA", NVS_READWRITE, &m_nvsHandle);
     if (err != ESP_OK) {
@@ -2069,6 +2307,7 @@ bool ConfigManager::setBacklogMaxSize(const uint16_t size){
 }
 
 bool ConfigManager::getBacklogMaxSize(uint16_t &size) {
+  std::lock_guard<std::mutex> lock(m_configMutex);
   if(!m_nvsHandle){
     esp_err_t err = nvs_open("SAVED_DATA", NVS_READWRITE, &m_nvsHandle);
     if (err != ESP_OK) {

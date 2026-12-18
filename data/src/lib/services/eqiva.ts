@@ -187,12 +187,18 @@ export function getEqivaStatus(): Promise<EqivaStatus> {
  * Queue a Key Card registration. The board parses the code itself and refuses
  * anything without a lock address, so the client never chooses a door.
  */
-export function eqivaPair(card: string, name?: string): Promise<EqivaAck> {
+export function eqivaPair(card: string, name?: string, confirm?: boolean): Promise<EqivaAck> {
+  const body: Record<string, unknown> = name ? { card, name } : { card };
+  if (confirm) {
+    // Re-registering an address that already has a stored credential takes
+    // another user slot in the lock and needs this explicit confirmation.
+    body.confirm = true;
+  }
   return request<EqivaAck>('/eqiva/pair', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     // JSON, not form-encoded: the board's parser rejects a form body.
-    body: JSON.stringify(name ? { card, name } : { card }),
+    body: JSON.stringify(body),
   });
 }
 
@@ -215,6 +221,22 @@ export function eqivaPollInterval(seconds: number): Promise<EqivaAck & { pollInt
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ pollIntervalSec: seconds }),
+  });
+}
+
+/**
+ * Keep the Bluetooth link open between jobs instead of closing it after every
+ * session. The board persists it in NVS. Faster repeated reads/commands, but it
+ * drains the lock's batteries continuously and blocks the vendor phone app (and
+ * any other central) while the board holds the lock's single connection.
+ */
+export function eqivaPersistentLink(
+  enabled: boolean,
+): Promise<EqivaAck & { persistentLink?: boolean }> {
+  return request<EqivaAck & { persistentLink?: boolean }>('/eqiva/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ persistentLink: enabled }),
   });
 }
 

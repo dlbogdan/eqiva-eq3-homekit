@@ -25,22 +25,14 @@ struct Address {
  */
 struct Budget {
   /**
-   * Measured on a real lock: after a session ends it stops advertising for
-   * several seconds, so a command issued right afterwards used to fail as
-   * scan/peer-not-found at exactly 5002 ms with every other stage at 0. The
-   * budget is spent as repeated short scan passes (see scanPeer()), which costs
-   * nothing when the lock is advertising and waits it out when it is not.
+   * Budget for the single GAP connect procedure that listens for the lock's
+   * advertisement and initiates the link. Measured on a real lock: a separate
+   * scan followed by a connect made the second stage wait for another slow
+   * advertisement interval (1-6 s on top of the scan). One procedure uses the
+   * first advertisement to connect, and this budget also covers the lock's
+   * post-session quiet spell when it skips advertising for several seconds.
    */
-  uint16_t scanMs = 10000;
-  /** One scan pass covers this much of the budget before being restarted. */
-  uint16_t scanPassMs = 1000;
-  /**
-   * Budget for the direct connect tried before any scanning. The peer address is
-   * already known from the credential, so a scan is only worth doing when the
-   * direct attempt fails; a short budget keeps that attempt cheap.
-   */
-  uint16_t connectFastMs = 1500;
-  uint16_t connectMs = 8000;
+  uint16_t connectMs = 12000;
   uint16_t discoverMs = 5000;
   uint16_t subscribeMs = 3000;
   uint16_t initMs = 6000;
@@ -213,8 +205,14 @@ public:
   Runner(const Runner &) = delete;
   Runner &operator=(const Runner &) = delete;
 
-  /** Brings up the NimBLE host once per boot. Thread-safe. */
-  static bool startHost();
+  /**
+   * @brief Brings up the NimBLE host once per boot and applies @p txPowerDbm.
+   *
+   * @param txPowerDbm BLE transmit power in dBm, already snapped to a level the
+   *        compiled chip supports (main/include/BleTxPower.hpp). Applied to
+   *        ESP_BLE_PWR_TYPE_DEFAULT so scans and connections use it.
+   */
+  static bool startHost(int txPowerDbm);
   static bool hostStarted();
 
   /**
@@ -231,6 +229,17 @@ public:
   Result run(const Address &address, Action action, const Credentials &credentials, const Budget &budget,
              const AesKey *cardKey = nullptr, std::string_view userName = {}, const AesKey *newUserKey = nullptr);
 
+  /**
+   * @brief Cooperatively abort the job currently running (and any queued job
+   *        that starts before clearAbort()).
+   *
+   * Thread-safe. The session checks the flag between waits/writes and returns
+   * ErrorCode::LocalAbort without sending further fragments. Used by forget so
+   * a long pairing/command session does not block the wipe for its whole budget.
+   */
+  void requestAbort();
+  void clearAbort();
+
   /** Diagnostic mode: keep the link between jobs to measure the difference. */
   void setPersistentConnection(bool persistent);
   bool persistentConnection() const;
@@ -242,8 +251,13 @@ public:
   /** True when a link and its subscription are still usable. */
   bool linkUp() const;
 
-  /** Close the persistent link, waiting for the disconnect event. */
-  void dropLink();
+  /**
+   * @brief Worker-only: close a link after setPersistentConnection(false).
+   *
+   * setPersistentConnection() only records the request so the HTTP task never
+   * touches the NimBLE link; the EQIVA worker calls this at job boundaries.
+   */
+  void processPendingLinkDrop();
 
 private:
   class Impl;

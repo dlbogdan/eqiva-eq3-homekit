@@ -213,6 +213,9 @@ private:
   // The cheap status read, meant to be polled every few seconds. See the handler.
   static esp_err_t handleWatch(httpd_req_t *req);
 
+  // Read-only view of one GPIO's allocator state and owner. See the handler.
+  static esp_err_t handleDebugGpio(httpd_req_t *req);
+
   // ------------------------------------------------------------------------
   // Core Internal Methods
   // ------------------------------------------------------------------------

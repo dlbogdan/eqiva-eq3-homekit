@@ -13,6 +13,8 @@
 #include <string_view>
 #include <vector>
 
+#include "HomeKeyOutcome.hpp"
+#include "IssuerSync.hpp"
 #include "PairingSlots.hpp"
 #include "EqivaCalibration.hpp"
 #include "EqivaFollowUp.hpp"
@@ -137,15 +139,19 @@ void testCryptoVectors() {
     const std::vector<uint8_t> padded = padSecureBody(spanOf(c.input, c.inputLen));
     CHECK(padded.size() == c.paddedLen);
 
-    const std::vector<uint8_t> encrypted = cryptData(padded, c.messageId, nonce, c.counter, key);
-    CHECK_BYTES(encrypted, c.cryptOut, c.cryptOutLen, "cryptData");
+    const auto encrypted = cryptData(padded, c.messageId, nonce, c.counter, key);
+    CHECK(encrypted.has_value());
+    if (!encrypted) continue;
+    CHECK_BYTES(*encrypted, c.cryptOut, c.cryptOutLen, "cryptData");
 
-    const AuthValue auth = computeAuthenticationValue(padded, c.messageId, nonce, c.counter, key);
-    CHECK_BYTES(std::span<const uint8_t>(auth.data(), auth.size()), c.authOut, 4, "computeAuthenticationValue");
+    const auto auth = computeAuthenticationValue(padded, c.messageId, nonce, c.counter, key);
+    CHECK(auth.has_value());
+    if (!auth) continue;
+    CHECK_BYTES(std::span<const uint8_t>(auth->data(), auth->size()), c.authOut, 4, "computeAuthenticationValue");
 
     // Encryption is its own inverse for this keystream construction.
-    const std::vector<uint8_t> decrypted = cryptData(encrypted, c.messageId, nonce, c.counter, key);
-    CHECK(decrypted == padded);
+    const auto decrypted = cryptData(*encrypted, c.messageId, nonce, c.counter, key);
+    CHECK(decrypted.has_value() && *decrypted == padded);
   }
 }
 
@@ -446,6 +452,72 @@ void testSessionGuards() {
 
   CHECK(!session.sendCommand(Command::Unlock).empty());
   CHECK(session.localCounter() == 2);
+
+  // Failed authentication must not consume the remote security counter: the
+  // valid message with the same counter is still accepted afterwards, while a
+  // replay of an already-accepted counter is still rejected.
+  {
+    Session auth = sessionFor(testvectors::kUserKey, 1, true, 1, testvectors::kSecure[0].nonce);
+    const auto &frag = testvectors::kFragments[3];  // status-info-from-lock
+    std::vector<uint8_t> validBody(frag.body, frag.body + frag.bodyLen);
+    std::vector<uint8_t> badBody = validBody;
+    badBody.back() ^= 0x01;
+
+    const auto bad = auth.onMessage(frag.messageId, badBody);
+    CHECK(bad.kind == Session::Event::Kind::SecurityFailure);
+    CHECK(auth.remoteCounter() == 0);
+
+    const auto good = auth.onMessage(frag.messageId, validBody);
+    CHECK(good.kind == Session::Event::Kind::StatusInfo);
+    CHECK(auth.remoteCounter() == 1);
+
+    const auto replay = auth.onMessage(frag.messageId, validBody);
+    CHECK(replay.kind == Session::Event::Kind::SecurityFailure);
+  }
+
+  // Pairing rejection clears the candidate; an unregistered session stays
+  // unusable, and a previously registered session keeps its old key.
+  {
+    AesKey newKey{};
+    std::copy(testvectors::kNewUserKey, testvectors::kNewUserKey + 16, newKey.begin());
+
+    Session fresh = sessionFor(testvectors::kUserKey, 255, false, 1, testvectors::kPairing.remoteNonce);
+    CHECK(!fresh.pairWithCard(cardKey, newKey).empty());
+    const auto rejected = fresh.onMessage(msg::kAnswerWithoutSecurity, std::vector<uint8_t>{0});
+    CHECK(rejected.kind == Session::Event::Kind::PairingRejected);
+    CHECK(!fresh.credentials().hasUserKey);
+    CHECK(fresh.sendCommand(Command::Lock).empty());
+
+    Session registered = sessionFor(testvectors::kUserKey, 1, true, 1, testvectors::kPairing.remoteNonce);
+    CHECK(!registered.pairWithCard(cardKey, newKey).empty());
+    CHECK(std::equal(registered.credentials().userKey.begin(), registered.credentials().userKey.end(),
+                     newKey.begin()));
+    const auto oldRejected = registered.onMessage(msg::kAnswerWithoutSecurity, std::vector<uint8_t>{0});
+    CHECK(oldRejected.kind == Session::Event::Kind::PairingRejected);
+    CHECK(registered.credentials().hasUserKey);
+    CHECK(registered.credentials().userId == 1);
+    CHECK(std::equal(registered.credentials().userKey.begin(), registered.credentials().userKey.end(),
+                     testvectors::kUserKey));
+    const auto wire = registered.sendCommand(Command::Lock);
+    Session reference = sessionFor(testvectors::kUserKey, 1, true, 1, testvectors::kPairing.remoteNonce);
+    CHECK(!wire.empty());
+    CHECK(wire == reference.sendCommand(Command::Lock));
+
+    // A security failure while a pairing candidate is active also restores the
+    // old credential rather than leaving the unconfirmed key installed.
+    Session failedCandidate = sessionFor(testvectors::kUserKey, 1, true, 1, testvectors::kPairing.remoteNonce);
+    CHECK(!failedCandidate.pairWithCard(cardKey, newKey).empty());
+    const auto &frag = testvectors::kFragments[3];
+    std::vector<uint8_t> oldKeyBody(frag.body, frag.body + frag.bodyLen);
+    const auto authFailed = failedCandidate.onMessage(frag.messageId, oldKeyBody);
+    CHECK(authFailed.kind == Session::Event::Kind::SecurityFailure);
+    CHECK(failedCandidate.credentials().hasUserKey);
+    CHECK(std::equal(failedCandidate.credentials().userKey.begin(),
+                     failedCandidate.credentials().userKey.end(), testvectors::kUserKey));
+    CHECK(failedCandidate.sendCommand(Command::Lock) ==
+          sessionFor(testvectors::kUserKey, 1, true, 1, testvectors::kPairing.remoteNonce)
+              .sendCommand(Command::Lock));
+  }
 }
 
 // The gate that closes the setup access point, run outside the firmware. It has twice
@@ -1037,6 +1109,34 @@ void testWifiLossRecovery() {
   CHECK(decideExit(raised).exit == Exit::Reboot);
 }
 
+void testHomeKeyOutcomeUsable() {
+  CHECK(homekey::outcomeUsable(true, true, true));
+  CHECK(!homekey::outcomeUsable(true, false, true));
+  CHECK(!homekey::outcomeUsable(true, true, false));
+  CHECK(!homekey::outcomeUsable(true, false, false));
+  CHECK(!homekey::outcomeUsable(false, true, true));
+  CHECK(!homekey::outcomeUsable(false, false, false));
+}
+
+void testIssuerSync() {
+  using Ids = std::vector<std::vector<uint8_t>>;
+  const std::vector<uint8_t> a{0x0A, 0x01};
+  const std::vector<uint8_t> b{0x0B, 0x02};
+  const std::vector<uint8_t> c{0x0C, 0x03};
+
+  CHECK(issuerSync::issuersToRemove({}, {}).empty());
+  CHECK(issuerSync::issuersToRemove({a}, {a}).empty());
+  CHECK(issuerSync::issuersToRemove({a, b}, {a}).empty());
+  CHECK(issuerSync::issuersToRemove({a}, {a, b}) == Ids{b});
+  CHECK(issuerSync::issuersToRemove({a}, {b, a, c}) == (Ids{b, c}));
+  // Duplicate stored IDs are removed once; missing IDs are untouched.
+  CHECK(issuerSync::issuersToRemove({a}, {b, b, a, b}) == Ids{b});
+  // Empty IDs are handled deterministically.
+  CHECK(issuerSync::issuersToRemove({a}, {{}, a, {}}) == Ids{{}});
+  CHECK(issuerSync::issuersToRemove({}, {a, a}) == Ids{a});
+  CHECK(issuerSync::issuersToRemove({{}, a}, {{}, a, b}) == Ids{b});
+}
+
 int main() {
   testRequestAdmission();
   testAesKnownAnswer();
@@ -1058,6 +1158,8 @@ int main() {
   testBoltFollowUpPolicy();
   testEqivaCalibration();
   testGapRefusalPolicy();
+  testHomeKeyOutcomeUsable();
+  testIssuerSync();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

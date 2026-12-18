@@ -4,6 +4,7 @@
 #include <map>
 #include <array>
 #include "defaults.h"
+#include "BleTxPower.hpp"
 #include "esp_log_level.h"
 #include "fmt/format.h"
 #include "esp_mac.h"
@@ -226,6 +227,9 @@ namespace espConfig
     uint8_t keypadMinCodeLength = KEYPAD_MIN_CODE_LENGTH;
     uint8_t keypadMaxCodeLength = KEYPAD_MAX_CODE_LENGTH;
     uint8_t keypadMaxCodes = KEYPAD_MAX_CODES;
+    // Requested BLE transmit power in dBm; snapped to the nearest level this
+    // chip supports (BleTxPower.hpp) before saving to NVS and applying.
+    int8_t bleTxPowerDbm = ble_tx_power::kDefaultDbm;
   };
   struct actions_config_t {
     enum colorMap

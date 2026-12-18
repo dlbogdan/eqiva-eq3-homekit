@@ -55,7 +55,7 @@ public:
      * @param hardwareManager Reference to the manager that controls physical GPIOs.
      * @param configManager Reference to the application configuration manager.
      */
-    LockManager(const espConfig::misc_config_t& miscConfig, const espConfig::actions_config_t& actionsConfig);
+    LockManager(ConfigManager& configManager);
     /**
      * @brief Releases LockManager resources and unsubscribes its event handlers.
      *
@@ -130,8 +130,7 @@ public:
     void syncPosition(int currentState, int targetState);
 private:
     EqivaController *m_eqiva = nullptr;
-    const espConfig::misc_config_t& m_miscConfig;
-    const espConfig::actions_config_t& m_actionsConfig;
+    ConfigManager& m_configManager;
 
     uint8_t m_currentState;
     uint8_t m_targetState;

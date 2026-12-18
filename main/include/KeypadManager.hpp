@@ -1,10 +1,13 @@
 #pragma once
 
+#include "GPIOAllocator.hpp"
+#include "KeypadEntry.hpp"
 #include "esp_timer.h"
 #include "keyboard_button.h"
 #include "config.hpp"
 #include <functional>
 #include <string>
+#include <vector>
 
 #define KEY_ENTER '#'
 #define KEY_CLEAR '*'
@@ -60,13 +63,17 @@ private:
     keyboard_btn_handle_t kbd_handle = nullptr;
     std::vector<int> out_gpios;
     std::vector<int> in_gpios;
+    // Own the GPIO claims for as long as the keypad driver is active, so the
+    // allocator sees conflicts and /debug/gpio reports the keypad pins, and
+    // release them only after keyboard_button_delete() has stopped the scanner.
+    std::vector<GPIOAllocator::GPIOLease> leases_;
 
     char doorbell_key = '\0'; // Resolved doorbell key; '\0' when disabled
     const char* active_keymap = nullptr; // First element of the selected layout's keymap
     uint8_t keymap_rows = 0;
     uint8_t keymap_cols = 0;
 
-    std::string code_buffer;
+    keypad::Entry code_entry{16};
     esp_timer_handle_t entry_timer = nullptr;
     std::function<void(const std::string&)> on_code_entered;
     std::function<void()> on_db_pressed;

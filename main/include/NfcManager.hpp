@@ -15,6 +15,7 @@
 class LockManager;
 class HardwareManager;
 class NvsCredentialStore;
+class SnapshotCredentialStore;
 class MqttManager;
 namespace espConfig { struct misc_config_t; }
 namespace ddk { class Session; }
@@ -56,10 +57,16 @@ private:
 
     // --- HomeKey Auth Session Precompute ---
     // The polling task is the sole owner of the cached session; event tasks only
-    // bump m_readerDataGeneration so the next loop iteration rebuilds it with
-    // fresh store data / auth flow.
+    // bump m_readerDataGeneration and the store bumps its own generation so the
+    // next loop iteration rebuilds it with fresh store data / auth flow.
+    struct AuthSession {
+      std::unique_ptr<SnapshotCredentialStore> store;
+      std::unique_ptr<ddk::Session> session;
+      uint64_t storeGeneration = 0;
+      uint32_t eventGeneration = 0;
+    };
     void invalidateAuthCache();
-    std::unique_ptr<ddk::Session> buildAuthSession();
+    std::unique_ptr<AuthSession> buildAuthSession();
 
     // --- Core NFC Logic ---
     bool initializeReader();
@@ -82,8 +89,7 @@ private:
     TaskHandle_t m_pollingTaskHandle;
     TaskHandle_t m_retryTaskHandle;
 
-    std::unique_ptr<ddk::Session> m_cachedSession;
-    uint32_t m_cachedSessionGeneration = 0;
+    std::unique_ptr<AuthSession> m_cachedSession;
     std::atomic<uint32_t> m_readerDataGeneration{0};
 
     std::array<uint8_t, 18> m_ecpData;

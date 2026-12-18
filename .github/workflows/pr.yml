@@ -17,6 +17,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  host-checks:
+    uses: ./.github/workflows/host-checks.yml
+
   littlefs:
     runs-on: ubuntu-latest
     steps:

@@ -1,4 +1,6 @@
 #pragma once
+#include "config.hpp"
+#include "MqttStatusState.hpp"
 #include "app_event_loop.hpp"
 #include "eventStructs.hpp"
 #include "mqtt_client.h"
@@ -55,15 +57,20 @@ public:
 
     /**
      * @brief Gets the last MQTT error code.
-     * @return The last error code.
+     * @return The last error code (a copy; safe across tasks).
      */
-    MqttErrorCode getLastErrorCode() const { return m_lastErrorCode; }
+    MqttErrorCode getLastErrorCode() const { return static_cast<MqttErrorCode>(m_status.errorCode()); }
 
     /**
      * @brief Gets the last MQTT error message.
-     * @return The last error message.
+     * @return A copy of the last error message; never a reference into live storage.
      */
-    const std::string& getLastErrorMessage() const { return m_lastErrorMessage; }
+    std::string getLastErrorMessage() const { return m_status.errorMessage(); }
+
+    /**
+     * @brief Snapshot of connection/error fields read under one lock.
+     */
+    MqttStatusState::Snapshot getStatusSnapshot() const { return m_status.snapshot(); }
 
     /**
      * @brief Stops the MQTT client and unsubscribes from all EventBus listeners.
@@ -161,12 +168,14 @@ private:
 
     // --- Member Variables ---
     std::string deviceID;
-    const espConfig::mqttConfig_t& m_mqttConfig;
-    const espConfig::mqtt_ssl_t& m_mqttSslConfig;
+    // Owned copies taken from ConfigManager snapshots at construction: MQTT
+    // config changes reboot the device, so the running client never needs to
+    // observe a live mutation, and no reference into ConfigManager crosses tasks.
+    espConfig::mqttConfig_t m_mqttConfig;
+    espConfig::mqtt_ssl_t m_mqttSslConfig;
     esp_mqtt_client_handle_t m_client;
-    const std::string &device_name;
-    bool m_isConnected = false;
-    
+    std::string device_name;
+
     // SSL/TLS related members
     bool m_sslConfigured;
     
@@ -178,17 +187,14 @@ private:
     AppEventLoop::SubscriptionHandle m_alt_action;
     AppEventLoop::SubscriptionHandle m_nfc_event;
 
-    // Last number put on the HomeKit state topic. Kept so one verified read does not
-    // publish the same position twice (it arrives as both LOCK_SYNC_STATE and the
-    // LOCK_STATE_CHANGED derived from it), and so the answer given after a reconnect is
-    // counted as published.
-    std::string m_lastStatePayload;
-
     std::atomic<uint32_t> m_publishCount{0};
 
-    // Status tracking (replaces event-based status publishing)
-    MqttErrorCode m_lastErrorCode = MqttErrorCode::NONE;
-    std::string m_lastErrorMessage;
+    // Connection flag, error code/message and last state payload, each shared
+    // across tasks and accessed through copies/values. The last state payload is
+    // kept so one verified read does not publish the same position twice (it
+    // arrives as both LOCK_SYNC_STATE and the LOCK_STATE_CHANGED derived from
+    // it), and so the answer given after a reconnect is counted as published.
+    MqttStatusState m_status;
 
     // The lock layer, for the answer a reconnecting broker is given. Never owned here;
     // set once at startup, and absent (nullptr) on a board with no eqiva controller.

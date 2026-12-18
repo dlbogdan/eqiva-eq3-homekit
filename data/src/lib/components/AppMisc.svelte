@@ -566,6 +566,24 @@ import { notifications } from "$lib/stores/notifications.svelte.js";
                 bind:overrideStrappingRestriction={miscConfig.overrideStrappingRestriction}
 							/>
 
+							<!-- BLE transmit power: free-form dBm, snapped by the board to the nearest
+								 level the compiled chip supports and persisted as that snapped value. -->
+							<div class="py-2 px-3 bg-base-100 rounded-lg space-y-2">
+								<div class="form-control">
+									<!-- svelte-ignore a11y_label_has_associated_control -->
+									<label class="label">
+										<span class="label-text text-xs">Bluetooth TX Power (dBm)</span>
+									</label>
+									<input
+										type="number"
+										step="1"
+										bind:value={miscConfig.bleTxPowerDbm}
+										class="input input-sm input-bordered w-full"
+									/>
+								</div>
+								<p class="text-xs text-base-content/60">Requested BLE transmit power in dBm. The board snaps this to the nearest level its chip supports and saves that snapped value in NVS; the change applies after the reboot.</p>
+							</div>
+
 							<!-- Wi-Fi loss recovery: the board's own way back when the uplink goes away.
 								 Placed with the uplink settings rather than the access-point ones, because the
 								 first number is a statement about the uplink. The portal timeout is shown even

@@ -54,6 +54,10 @@ bool KeypadManager::begin(const espConfig::misc_config_t& config) {
     // 255 marks an unused pin slot; skip those so only wired pins are claimed
     // and scanned. The 5x3 layout consumes all 5 row / 3 column pins, the 4x4
     // layout the first 4 of each.
+    out_gpios.clear();
+    in_gpios.clear();
+    leases_.clear();
+    code_entry.setMaxLength(config.keypadMaxCodeLength);
     uint8_t row_count = config.keypadLayout == LAYOUT_4X4 ? 4 : 5;
     uint8_t col_count = config.keypadLayout == LAYOUT_4X4 ? 4 : 3;
     for (uint8_t i = 0; i < row_count; i++) {
@@ -69,19 +73,23 @@ bool KeypadManager::begin(const espConfig::misc_config_t& config) {
         auto lease = GPIOAllocator::instance().acquire(gpio_num_t(pin), GPIO_MODE_OUTPUT, GPIOAllocator::PinRole::GpioOut, GPIOAllocator::PinConsumer::Hardware, "KEYPAD_ROW");
         if (!lease) {
             ESP_LOGE(TAG, "Could not acquire keypad output pin %d, error: %d", pin, lease.error());
+            leases_.clear();
             out_gpios.clear();
             in_gpios.clear();
             return false;
         }
+        leases_.push_back(std::move(*lease));
     }
     for (auto pin : in_gpios) {
         auto lease = GPIOAllocator::instance().acquire(gpio_num_t(pin), GPIO_MODE_INPUT, GPIOAllocator::PinRole::GpioIn, GPIOAllocator::PinConsumer::Hardware, "KEYPAD_COL");
         if (!lease) {
             ESP_LOGE(TAG, "Could not acquire keypad input pin %d, error: %d", pin, lease.error());
+            leases_.clear();
             out_gpios.clear();
             in_gpios.clear();
             return false;
         }
+        leases_.push_back(std::move(*lease));
     }
 
     keyboard_btn_config_t cfg = {};
@@ -97,6 +105,7 @@ bool KeypadManager::begin(const espConfig::misc_config_t& config) {
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to create keyboard_button instance: %d", err);
         kbd_handle = nullptr;
+        leases_.clear();
         out_gpios.clear();
         in_gpios.clear();
         return false;
@@ -128,10 +137,12 @@ void KeypadManager::end() {
         keyboard_button_delete(kbd_handle);
         kbd_handle = nullptr;
     }
+    // Release only after the scanner has stopped touching the pins.
+    leases_.clear();
     if (entry_timer && esp_timer_is_active(entry_timer)) {
         esp_timer_stop(entry_timer);
     }
-    code_buffer.clear();
+    code_entry.clear();
     out_gpios.clear();
     in_gpios.clear();
 }
@@ -147,9 +158,9 @@ void KeypadManager::registerDoorbellCallback(std::function<void()> callback) {
 // --- Private Methods ---
 
 void KeypadManager::clear_buffer() {
-    if (!code_buffer.empty()) {
+    if (!code_entry.empty()) {
         ESP_LOGI(TAG, "Clearing code buffer.");
-        code_buffer.clear();
+        code_entry.clear();
     }
     esp_timer_stop(entry_timer);
 }
@@ -173,17 +184,23 @@ void KeypadManager::handle_key_press(char key) {
             clear_buffer();
             break;
 
-        case KEY_ENTER:
+        case KEY_ENTER: {
             ESP_LOGI(TAG, "Enter key pressed.");
-            if (!code_buffer.empty() && on_code_entered) {
-                on_code_entered(code_buffer);
+            const std::string submitted = code_entry.submit();
+            if (!submitted.empty() && on_code_entered) {
+                on_code_entered(submitted);
             }
             clear_buffer(); // Clear buffer after submitting
             break;
+        }
 
         default: // A number was pressed
-            code_buffer += key;
-            ESP_LOGD(TAG, "Key pressed: %c, Buffer: [%s]", key, code_buffer.c_str());
+            if (!code_entry.append(key)) {
+                ESP_LOGW(TAG, "Keypad code buffer full (%zu digits); ignoring key '%c'",
+                         code_entry.maxLength(), key);
+            } else {
+                ESP_LOGD(TAG, "Key pressed: %c, Buffer: [%s]", key, code_entry.value().c_str());
+            }
             break;
     }
 }

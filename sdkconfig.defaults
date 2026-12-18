@@ -128,8 +128,19 @@ CONFIG_MBEDTLS_ECP_DP_BP384R1_ENABLED=n
 CONFIG_MBEDTLS_ECP_DP_BP512R1_ENABLED=n
 CONFIG_MBEDTLS_ECP_FIXED_POINT_OPTIM=y
 CONFIG_MBEDTLS_HKDF_C=y
+# Every TLS/HAP cipher this firmware negotiates uses AES-GCM. The non-AES GCM
+# fallback is for ARIA/CAMELLIA/CHACHA20/BLOWFISH/DES only, none of which are
+# enabled here; turning it off drops the software GCM fallback from the image.
+# Note: with this off, a hypothetical non-AES GCM call is silently computed as
+# AES-GCM instead of returning an error, per the mbedTLS Kconfig help.
+CONFIG_MBEDTLS_GCM_SUPPORT_NON_AES_CIPHER=n
 CONFIG_MBEDTLS_ERROR_STRINGS=n
 CONFIG_MBEDTLS_FS_IO=n
+# GCC LTO for application components (wired in the root CMakeLists.txt).
+# Cuts app code size across translation units; build time rises, and code that
+# depended on per-TU linker placement (panic_box, IRAM/--wrap hooks) stays out
+# of the LTO set.
+CONFIG_CU_GCC_LTO_ENABLE=y
 CONFIG_MQTT_TRANSPORT_WEBSOCKET=n
 CONFIG_MQTT_SKIP_PUBLISH_IF_DISCONNECTED=y
 CONFIG_ESP_PROTOCOMM_SUPPORT_SECURITY_VERSION_0=n

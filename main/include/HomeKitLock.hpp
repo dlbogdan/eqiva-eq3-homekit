@@ -41,11 +41,19 @@ public:
     void updateLockState(int currentState, int targetState);
     void updateBatteryStatus(uint8_t batteryLevel, bool isLow);
 
+    /**
+     * @brief Erase persisted access codes and clear the live manager if any.
+     *
+     * Safe to call with the keypad disabled (no live manager) and used by
+     * every unpair/reset path so old PINs cannot survive a controller wipe.
+     */
+    static void wipeAccessCodes();
+
 private:
-    SpanCharacteristic* m_lockCurrentState;
-    SpanCharacteristic* m_lockTargetState;
-    SpanCharacteristic* m_statusLowBattery;
-    SpanCharacteristic* m_batteryLevel;
+    SpanCharacteristic* m_lockCurrentState = nullptr;
+    SpanCharacteristic* m_lockTargetState = nullptr;
+    SpanCharacteristic* m_statusLowBattery = nullptr;
+    SpanCharacteristic* m_batteryLevel = nullptr;
 
     LockManager& m_lockManager;
     ConfigManager& m_configManager;

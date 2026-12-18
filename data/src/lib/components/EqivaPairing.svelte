@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
-	import { getEqivaStatus, eqivaPair, eqivaPollInterval, explainEqivaError, type EqivaStatus } from '$lib/services/eqiva';
+	import { getEqivaStatus, eqivaPair, eqivaPollInterval, eqivaPersistentLink, explainEqivaError, type EqivaStatus } from '$lib/services/eqiva';
 	import { decodeQrFromPhoto, QrImageError } from '$lib/utils/qrDecode';
 	import { describeKeyCard } from '$lib/utils/keyCard';
 	import { judgePollInterval, pollIntervalSaved, pollIntervalShown } from '$lib/utils/pollInterval';
@@ -21,6 +21,11 @@
 	let intervalApplied = $state<number | null>(null);
 	let intervalBusy = $state(false);
 	let intervalError = $state('');
+
+	let persistentBusy = $state(false);
+	let persistentError = $state('');
+	let persistentSaved = $state('');
+	const persistentLink = $derived(status?.persistentLink ?? false);
 
 	const preview = $derived(code.trim() === '' ? null : describeKeyCard(code));
 	const registered = $derived(status?.registered ?? false);
@@ -59,6 +64,45 @@
 		if (intervalApplied === null && intervalText === '' && status) {
 			intervalText = String(status.pollIntervalSec);
 		}
+	}
+
+	const persistentWarning =
+		'1. Battery drain: the lock\'s Bluetooth radio stays connected continuously, which will ' +
+		'drain its batteries much faster.\n\n' +
+		'2. No phone-app backup: the lock accepts only one Bluetooth connection at a time. While ' +
+		'this board holds the link, the vendor phone app (and any other controller) cannot connect ' +
+		'to lock or unlock the door, so you cannot use the phone app as a backup.';
+
+	async function applyPersistentLink(enabled: boolean): Promise<boolean> {
+		if (persistentBusy) return false;
+		if (enabled && !confirm(`Enable persistent Bluetooth link?\n\n${persistentWarning}\n\nEnable anyway?`)) {
+			return false;
+		}
+		persistentBusy = true;
+		persistentError = '';
+		persistentSaved = '';
+		try {
+			const ack = await eqivaPersistentLink(enabled);
+			const applied = ack.persistentLink ?? enabled;
+			await refresh();
+			persistentSaved = applied
+				? 'Persistent link enabled. It will be used on the next lock session.'
+				: 'Persistent link disabled.';
+			return true;
+		} catch (err) {
+			persistentError = err instanceof Error ? err.message : 'The board did not accept the persistent-link setting.';
+			return false;
+		} finally {
+			persistentBusy = false;
+		}
+	}
+
+	function handlePersistentChange(event: Event) {
+		const input = event.currentTarget as HTMLInputElement;
+		const wanted = input.checked;
+		void applyPersistentLink(wanted).then((ok) => {
+			if (!ok) input.checked = persistentLink;
+		});
 	}
 
 	async function applyInterval() {
@@ -238,7 +282,7 @@
 		failure = false;
 		note('Queuing the registration\u2026');
 		try {
-			const ack = await eqivaPair(code.trim());
+			const ack = await eqivaPair(code.trim(), undefined, replaceConfirmed);
 			if (!ack.success || ack.queued !== true) {
 				busy = false;
 				note(ack.message ?? ack.error ?? 'The board did not accept the code.', true);
@@ -432,6 +476,48 @@
 				</div>
 			{:else if intervalSaved}
 				<p class="text-xs text-success">{intervalSaved}</p>
+			{/if}
+		</div>
+	</div>
+{/if}
+
+{#if status?.registered}
+	<div class="card bg-base-100 shadow-md">
+		<div class="card-body gap-3">
+			<h3 class="card-title text-lg">Persistent Bluetooth link</h3>
+			<p class="text-sm text-base-content/70">
+				Keep the Bluetooth link open between jobs so status reads and commands skip connecting.
+				Off by default; takes effect on the next lock session.
+			</p>
+			<div class="alert alert-warning py-2 text-sm flex flex-col items-start gap-2" role="alert">
+				<span>
+					<strong>Battery drain:</strong> the lock&rsquo;s radio stays connected continuously, which
+					significantly shortens the batteries&rsquo; life.
+				</span>
+				<span>
+					<strong>No phone-app backup:</strong> the lock accepts only one Bluetooth connection at a
+					time. While this board holds the link, the vendor phone app (and any other controller)
+					cannot connect to control the door.
+				</span>
+			</div>
+			<label class="label cursor-pointer justify-start gap-3">
+				<input
+					type="checkbox"
+					class="toggle toggle-warning toggle-sm"
+					checked={persistentLink}
+					disabled={persistentBusy}
+					onchange={handlePersistentChange}
+				/>
+				<span class="label-text">
+					{persistentLink ? 'Persistent link enabled' : 'Persistent link disabled'}
+				</span>
+			</label>
+			{#if persistentError}
+				<div class="alert alert-error py-2 text-sm">
+					<span>{persistentError}</span>
+				</div>
+			{:else if persistentSaved}
+				<p class="text-xs text-success">{persistentSaved}</p>
 			{/if}
 		</div>
 	</div>

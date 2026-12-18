@@ -122,22 +122,30 @@ const char *lockSourceName(uint8_t source) {
 
 }  // namespace
 
-EqivaController::EqivaController(EqivaStore &store) : m_store(store), m_bootId(esp_random()) {}
+EqivaController::EqivaController(EqivaStore &store, int8_t bleTxPowerDbm)
+    : m_store(store), m_bootId(esp_random()), m_bleTxPowerDbm(bleTxPowerDbm) {}
 
 bool EqivaController::begin() {
-  m_snapMutex = xSemaphoreCreateMutex();
-  if (m_snapMutex == nullptr) {
-    ESP_LOGE(TAG, "Failed to create snapshot mutex");
-    return false;
-  }
   m_queue = xQueueCreate(kQueueDepth, sizeof(Job));
   if (m_queue == nullptr) {
     ESP_LOGE(TAG, "Failed to create job queue");
     return false;
   }
+  m_forgetDone = xSemaphoreCreateBinary();
+  if (m_forgetDone == nullptr) {
+    ESP_LOGE(TAG, "Failed to create forget completion semaphore");
+    return false;
+  }
 
-  m_pollIntervalSec.store(m_store.settings().pollIntervalSec);
-  m_autoActuation.store(m_store.settings().autoActuation != 0U);
+  const EqivaStore::Settings initialSettings = m_store.settings();
+  m_pollIntervalSec.store(initialSettings.pollIntervalSec);
+  m_autoActuation.store(initialSettings.autoActuation != 0U);
+  m_runner.setPersistentConnection(initialSettings.persistentLink != 0U);
+  if (initialSettings.persistentLink != 0U) {
+    ESP_LOGW(TAG, "Persistent BLE link is ENABLED (saved setting): the lock's radio stays connected, "
+                  "draining its batteries, and the phone app / other controllers cannot connect while this "
+                  "board holds the link");
+  }
   if (m_autoActuation.load()) {
     ESP_LOGW(TAG, "Auto-actuation is ENABLED: any target state may move the bolt, including "
                   "the one the lock layer publishes at boot");
@@ -149,7 +157,7 @@ bool EqivaController::begin() {
 
   // Keep the shared radio and internal heap available for Wi-Fi provisioning
   // until an unregistered board actually has a pairing request.
-  if (m_store.lockCount() != 0 && !eqiva::ble::Runner::startHost()) {
+  if (m_store.lockCount() != 0 && !eqiva::ble::Runner::startHost(m_bleTxPowerDbm)) {
     // Registration and diagnostics stay useful without the radio, and the
     // failure is reported rather than retried behind the caller's back.
     ESP_LOGE(TAG, "NimBLE host did not start; lock sessions will report RadioUnavailable");
@@ -208,7 +216,9 @@ void EqivaController::workerLoop() {
   while (true) {
     uint32_t waitMs = UINT32_MAX;
     const uint16_t interval = m_pollIntervalSec.load();
-    if (interval != 0 && m_last.registered) {
+    const bool registered =
+        m_last.read([](const Snapshot &last) { return last.registered; });
+    if (interval != 0 && registered) {
       const uint32_t periodMs = static_cast<uint32_t>(interval) * 1000U;
       const uint32_t elapsed = uptimeMs() - m_lastJobAtMs.load();
       waitMs = periodMs > elapsed ? periodMs - elapsed : 1;
@@ -251,9 +261,12 @@ void EqivaController::workerLoop() {
     }
 
     if (!fresh(job)) {
-      xSemaphoreTake(m_snapMutex, portMAX_DELAY);
-      ++m_last.jobsDropped;
-      xSemaphoreGive(m_snapMutex);
+      if (job.trigger == Trigger::Pair) {
+        // A stale pairing job is dropped before handleJob(); release the
+        // admission reservation it still holds so later pairs are not blocked.
+        m_pairGate.cancelQueued();
+      }
+      m_last.update([](Snapshot &last) { ++last.jobsDropped; });
       continue;
     }
     handleJob(job);
@@ -261,11 +274,21 @@ void EqivaController::workerLoop() {
     // so the record fields of the snapshot are refreshed with it. The heap and
     // stack figures in snapshot() are sampled per call; these belong to the lock.
     refreshSnapshotRecord();
+    if (job.trigger == Trigger::Forget) {
+      // Reopen pair admission only once the handler has run and the snapshot says
+      // registered:false, then wake the HTTP waiter.
+      m_runner.clearAbort();
+      m_pairGate.finishForget();
+      xSemaphoreGive(m_forgetDone);
+    }
     m_lastJobAtMs.store(uptimeMs());
   }
 }
 
 bool EqivaController::fresh(Job &job) {
+  if (job.trigger == Trigger::Forget || job.trigger == Trigger::LinkDrop) {
+    return true;  // forget/link-drop wait for the worker and must never be dropped as stale
+  }
   const auto request = m_requests.snapshot();
   const bool expired = request.expired(uptimeMs());
   if (expired) finishRequest(request.seq, {}, "request deadline");
@@ -300,7 +323,25 @@ void EqivaController::handleJob(const Job &job) {
   eqiva::AesKey newUserKey{};
   size_t slotIndex = 0;
 
+  if (job.trigger == Trigger::Forget) {
+    m_forgetOutcome.store(performForgetLocks());
+    return;
+  }
+  if (job.trigger == Trigger::LinkDrop) {
+    m_runner.processPendingLinkDrop();
+    return;
+  }
+
   if (job.trigger == Trigger::Pair) {
+    if (!m_pairGate.beginPair()) {
+      ESP_LOGW(TAG, "Queued pairing cancelled by forget request");
+      return;
+    }
+    struct PairGateGuard {
+      eqivaPolicy::PairGate &gate;
+      ~PairGateGuard() { gate.finishPair(); }
+    } pair_guard{m_pairGate};
+
     std::copy(job.cardKey.begin(), job.cardKey.end(), cardKey.begin());
     if (!eqiva::fillRandom(newUserKey.data(), newUserKey.size())) {
       ESP_LOGE(TAG, "No entropy available for the new user key; refusing to pair");
@@ -321,9 +362,7 @@ void EqivaController::handleJob(const Job &job) {
     // Refresh now, not only at the end of the session: while the request is in
     // flight, /eqiva/status has to say that a pairing is pending, because that
     // is what tells an observer to read the state rather than pair again.
-    xSemaphoreTake(m_snapMutex, portMAX_DELAY);
-    m_last.pairingInProgress = true;
-    xSemaphoreGive(m_snapMutex);
+    m_last.update([](Snapshot &last) { last.pairingInProgress = true; });
     refreshSnapshotRecord();
     record = staged;
     action = eqiva::ble::Action::Pair;
@@ -365,30 +404,44 @@ void EqivaController::handleJob(const Job &job) {
 
   if (action == eqiva::ble::Action::Pair) {
     if (!eqiva::ble::Runner::hostStarted()) {
-      eqiva::ble::Runner::startHost();
+      eqiva::ble::Runner::startHost(m_bleTxPowerDbm);
     }
     const eqiva::ble::Result result =
         m_runner.run(address, action, eqiva::Credentials{}, budget, &cardKey, name, &newUserKey);
     applyResult(job, result);
-    bool committed = false;
-    if (result.ok() && result.credentialsValid) {
-      committed = m_store.commit(slotIndex, result.credentials, name);
-      if (committed) {
-        m_credentialSuspect.store(false);
-      }
-    } else if (result.stage == eqiva::Stage::Command) {
-      // The request reached the lock, so the slot may already be taken. Keeping
-      // the pending record lets the next authenticated session prove the key is
-      // ours instead of burning another slot on a retry.
-      ESP_LOGW(TAG, "Pairing outcome unknown after stage %s; keeping the pending credential to verify it later",
-               eqiva::stageName(result.stage));
-    } else {
-      m_store.discard(slotIndex);
+    switch (eqivaPolicy::pairDisposition(
+        {.ok = result.ok(),
+         .credentialsValid = result.credentialsValid,
+         .stage = result.stage,
+         .error = result.error})) {
+      case eqivaPolicy::PairDisposition::Commit:
+        if (m_store.commit(slotIndex, result.credentials, name)) {
+          m_credentialSuspect.store(false);
+        } else {
+          // The lock accepted the slot; keep the pending record so recovery can
+          // still prove the key rather than dropping the only copy of it.
+          ESP_LOGE(TAG, "Lock accepted pairing but storing the confirmed credential failed");
+        }
+        break;
+      case eqivaPolicy::PairDisposition::KeepPendingForRecovery:
+        // The request may have reached the lock, so the slot may already be taken.
+        // Keeping the pending record lets the next authenticated session prove the
+        // key is ours instead of burning another slot on a retry.
+        ESP_LOGW(TAG, "Pairing outcome unknown after stage %s (%s); keeping the pending credential to verify it later",
+                 eqiva::stageName(result.stage), eqiva::errorName(result.error));
+        break;
+      case eqivaPolicy::PairDisposition::Discard:
+      default:
+        if (result.error == eqiva::ErrorCode::PairingRejected) {
+          ESP_LOGW(TAG, "Lock rejected the pairing; dropping the pending credential");
+        }
+        if (!m_store.discard(slotIndex)) {
+          ESP_LOGE(TAG, "Could not discard the unconfirmed pairing record");
+        }
+        break;
     }
     refreshSnapshotRecord();
-    xSemaphoreTake(m_snapMutex, portMAX_DELAY);
-    m_last.pairingInProgress = false;
-    xSemaphoreGive(m_snapMutex);
+    m_last.update([](Snapshot &last) { last.pairingInProgress = false; });
     return;
   }
 
@@ -421,43 +474,43 @@ void EqivaController::applyResult(const Job &job, const eqiva::ble::Result &resu
     ++m_jobsFailed;
   }
 
-  xSemaphoreTake(m_snapMutex, portMAX_DELAY);
-  m_last.lastTrigger = static_cast<int>(job.trigger);
-  m_last.lastStage = static_cast<int>(result.stage);
-  m_last.lastError = static_cast<int>(result.error);
-  m_last.timings = result.timings;
-  m_last.linkUp = m_runner.linkUp();
-  m_last.lastLockStatus = result.statusValid ? static_cast<int>(result.status.status) : -1;
-  // The bytes the status word was decoded from. Kept because the word is a single
-  // nibble, and a reading of `Unknown` is only evidence about the hardware once the
-  // value that produced it is known.
-  m_last.lastStatusRaw.clear();
-  if (result.statusValid && result.status.rawLen > 0) {
-    const size_t shown = std::min<size_t>(result.status.rawLen, 4);
-    for (size_t i = 0; i < shown; ++i) {
-      char hex[4];
-      std::snprintf(hex, sizeof(hex), "%s%02X", i != 0 ? ":" : "", result.status.raw[i]);
-      m_last.lastStatusRaw += hex;
+  m_last.update([&](Snapshot &last) {
+    last.lastTrigger = static_cast<int>(job.trigger);
+    last.lastStage = static_cast<int>(result.stage);
+    last.lastError = static_cast<int>(result.error);
+    last.timings = result.timings;
+    last.linkUp = m_runner.linkUp();
+    last.lastLockStatus = result.statusValid ? static_cast<int>(result.status.status) : -1;
+    // The bytes the status word was decoded from. Kept because the word is a single
+    // nibble, and a reading of `Unknown` is only evidence about the hardware once the
+    // value that produced it is known.
+    last.lastStatusRaw.clear();
+    if (result.statusValid && result.status.rawLen > 0) {
+      const size_t shown = std::min<size_t>(result.status.rawLen, 4);
+      for (size_t i = 0; i < shown; ++i) {
+        char hex[4];
+        std::snprintf(hex, sizeof(hex), "%s%02X", i != 0 ? ":" : "", result.status.raw[i]);
+        last.lastStatusRaw += hex;
+      }
     }
-  }
-  m_last.lastCommandSent = result.commandSent;
-  m_last.lastWriteSkipped = result.writeSkippedForRead;
-  // Counted per session, not per request: this is the pair of figures that makes
-  // "exactly one motor command when needed, none when a fresh read already matches"
-  // something a bench run can assert rather than listen for.
-  if (result.commandSent) {
-    ++m_commandsSent;
-  }
-  if (result.writeSkippedForRead) {
-    ++m_writesSkipped;
-  }
-  m_last.lastMotionSeen = result.motionSeen;
-  m_last.inMotion = result.statusValid && result.status.status == eqiva::LockStatus::Moving;
-  m_last.jobsRun = m_jobsRun;
-  m_last.jobsFailed = m_jobsFailed;
-  m_last.commandsSent = m_commandsSent;
-  m_last.writesSkipped = m_writesSkipped;
-  xSemaphoreGive(m_snapMutex);
+    last.lastCommandSent = result.commandSent;
+    last.lastWriteSkipped = result.writeSkippedForRead;
+    // Counted per session, not per request: this is the pair of figures that makes
+    // "exactly one motor command when needed, none when a fresh read already matches"
+    // something a bench run can assert rather than listen for.
+    if (result.commandSent) {
+      ++m_commandsSent;
+    }
+    if (result.writeSkippedForRead) {
+      ++m_writesSkipped;
+    }
+    last.lastMotionSeen = result.motionSeen;
+    last.inMotion = result.statusValid && result.status.status == eqiva::LockStatus::Moving;
+    last.jobsRun = m_jobsRun;
+    last.jobsFailed = m_jobsFailed;
+    last.commandsSent = m_commandsSent;
+    last.writesSkipped = m_writesSkipped;
+  });
 
   if (credentialRejected(result.error)) {
     markCredentialSuspect(true);
@@ -744,31 +797,35 @@ void EqivaController::markCredentialSuspect(bool suspect) {
 }
 
 void EqivaController::refreshSnapshotRecord() {
+  // Read the record before taking the snapshot lock: `primary()` may reach NVS,
+  // and the worker uses that same lock for every job-counter update. The store
+  // serialises its own state, so this copy is safe; what must not happen is the
+  // worker waiting on a flash read started by an HTTP handler.
   EqivaStore::LockRecord record{};
-  xSemaphoreTake(m_snapMutex, portMAX_DELAY);
   const bool found = m_store.primary(record);
-  m_last.registered = found;
-  if (found) {
-    m_last.address = record.address;
-    m_last.userId = record.userId;
-    m_last.credentialConfirmed = record.hasUserKey() && !record.pending();
-    m_last.pendingPairing = record.pending();
-  } else {
-    // Nothing is registered: the pairing fields have to say so rather than
-    // keep whatever the last confirmed or discarded record left behind.
-    m_last.address = {};
-    m_last.userId = 255;
-    m_last.credentialConfirmed = false;
-    m_last.pendingPairing = false;
-  }
-  m_last.pollIntervalSec = m_pollIntervalSec.load();
-  m_last.persistentLink = m_runner.persistentConnection();
-  m_last.cccdMode = static_cast<int>(m_runner.cccdMode());
-  m_last.verifiedState = m_verifiedState.load();
-  const uint32_t at = m_verifiedAtMs.load();
-  m_last.verifiedAgeMs = at == 0 ? UINT32_MAX : uptimeMs() - at;
-  m_last.credentialSuspect = m_credentialSuspect.load();
-  xSemaphoreGive(m_snapMutex);
+  m_last.update([&](Snapshot &last) {
+    last.registered = found;
+    if (found) {
+      last.address = record.address;
+      last.userId = record.userId;
+      last.credentialConfirmed = record.hasUserKey() && !record.pending();
+      last.pendingPairing = record.pending();
+    } else {
+      // Nothing is registered: the pairing fields have to say so rather than
+      // keep whatever the last confirmed or discarded record left behind.
+      last.address = {};
+      last.userId = 255;
+      last.credentialConfirmed = false;
+      last.pendingPairing = false;
+    }
+    last.pollIntervalSec = m_pollIntervalSec.load();
+    last.persistentLink = m_runner.persistentConnection();
+    last.cccdMode = static_cast<int>(m_runner.cccdMode());
+    last.verifiedState = m_verifiedState.load();
+    const uint32_t at = m_verifiedAtMs.load();
+    last.verifiedAgeMs = at == 0 ? UINT32_MAX : uptimeMs() - at;
+    last.credentialSuspect = m_credentialSuspect.load();
+  });
 }
 
 bool EqivaController::registered() const {
@@ -777,9 +834,7 @@ bool EqivaController::registered() const {
 }
 
 EqivaController::Snapshot EqivaController::snapshot() const {
-  Snapshot copy;
-  xSemaphoreTake(m_snapMutex, portMAX_DELAY);
-  copy = m_last;
+  Snapshot copy = m_last.copy();
   copy.verifiedState = m_verifiedState.load();
   copy.batteryLow = m_batteryLow.load();
   const uint32_t at = m_verifiedAtMs.load();
@@ -828,7 +883,6 @@ EqivaController::Snapshot EqivaController::snapshot() const {
   if (m_queue != nullptr) {
     copy.jobQueueBacklog = uxQueueMessagesWaiting(m_queue);
   }
-  xSemaphoreGive(m_snapMutex);
   return copy;
 }
 
@@ -869,21 +923,35 @@ bool EqivaController::enqueueReconcile(uint8_t targetState, LockManager::Source 
   return true;
 }
 
-bool EqivaController::enqueuePair(const std::string &cardPayload, const std::string &name) {
+EqivaController::PairEnqueueResult EqivaController::enqueuePair(const std::string &cardPayload,
+                                                                 const std::string &name, bool confirmed) {
   if (m_queue == nullptr) {
-    return false;
+    return PairEnqueueResult::QueueFull;
   }
   const eqiva::KeyCardParseResult parsed = eqiva::parseKeyCard(cardPayload);
   if (!parsed.ok || !parsed.card.hasCardKey) {
     ESP_LOGW(TAG, "Key Card rejected: %s", parsed.error.empty() ? "no card key found" : parsed.error.c_str());
-    return false;
+    return PairEnqueueResult::Rejected;
   }
   if (!parsed.card.hasAddress) {
     // Registration by card key alone needs a discovery-and-confirm step, which
     // is deliberately not part of this path: silently pairing with whichever
     // lock answers would register against the wrong door.
     ESP_LOGW(TAG, "Key Card carries no address; cannot pair without confirming the lock");
-    return false;
+    return PairEnqueueResult::Rejected;
+  }
+
+  EqivaStore::LockRecord existing{};
+  const bool existingRecord = m_store.findByAddress(parsed.card.address, existing);
+  const eqivaPolicy::PairAdmission admission = m_pairGate.tryQueue(existingRecord, confirmed);
+  if (admission == eqivaPolicy::PairAdmission::Busy) {
+    ESP_LOGW(TAG, "Pairing refused: another pairing or forget is already active");
+    return PairEnqueueResult::Busy;
+  }
+  if (admission == eqivaPolicy::PairAdmission::NeedsConfirmation) {
+    ESP_LOGW(TAG, "Pairing refused: %s already has a stored record and confirm:true was not given",
+             eqiva::formatAddress(parsed.card.address).c_str());
+    return PairEnqueueResult::NeedsConfirmation;
   }
 
   Job job{};
@@ -895,8 +963,14 @@ bool EqivaController::enqueuePair(const std::string &cardPayload, const std::str
               std::min(parsed.card.serial.size(), job.serial.size() - 1));
   std::memcpy(job.name.data(), name.data(), std::min(name.size(), job.name.size() - 1));
 
-  ESP_LOGI(TAG, "Queuing registration for %s", eqiva::formatAddress(parsed.card.address).c_str());
-  return xQueueSend(m_queue, &job, 0) == pdTRUE;
+  if (xQueueSend(m_queue, &job, 0) != pdTRUE) {
+    m_pairGate.cancelQueued();
+    ESP_LOGW(TAG, "Could not queue registration; worker queue full");
+    return PairEnqueueResult::QueueFull;
+  }
+  ESP_LOGI(TAG, "Queuing registration for %s%s", eqiva::formatAddress(parsed.card.address).c_str(),
+           confirmed ? " (confirmed re-registration)" : "");
+  return PairEnqueueResult::Queued;
 }
 
 void EqivaController::setPollInterval(uint16_t seconds) {
@@ -942,6 +1016,40 @@ bool EqivaController::autoActuation() const {
 }
 
 bool EqivaController::forgetLocks() {
+  if (m_queue == nullptr || m_task == nullptr || m_forgetDone == nullptr) {
+    return false;
+  }
+  if (!m_pairGate.requestForget()) {
+    ESP_LOGW(TAG, "Forget refused: another forget is already queued or in progress");
+    return false;
+  }
+  // Drain a completion left behind by an earlier forget that timed out on the
+  // HTTP side; the worker may have finished it after the waiter gave up.
+  while (xSemaphoreTake(m_forgetDone, 0) == pdTRUE) {
+  }
+  // Stop whatever session is in flight (and any job that starts before the
+  // forget reaches the worker) so the wipe cannot wait out a 60 s budget.
+  m_runner.requestAbort();
+
+  Job job{};
+  job.trigger = Trigger::Forget;
+  job.enqueuedAtMs = uptimeMs();
+  if (xQueueSend(m_queue, &job, 0) != pdTRUE) {
+    m_runner.clearAbort();
+    m_pairGate.cancelForgetRequest();
+    ESP_LOGE(TAG, "Could not queue forget request; worker queue full");
+    return false;
+  }
+  ESP_LOGI(TAG, "Forget queued behind the active session");
+  if (xSemaphoreTake(m_forgetDone, pdMS_TO_TICKS(kForgetWaitMs)) != pdTRUE) {
+    ESP_LOGW(TAG, "Forget did not finish within %u ms; still queued behind the active session",
+             static_cast<unsigned>(kForgetWaitMs));
+    return false;
+  }
+  return m_forgetOutcome.load();
+}
+
+bool EqivaController::performForgetLocks() {
   const size_t attempted = m_store.lockCount();
   bool removed = true;
   // remove() compacts the store, so the records shift under a walking index:
@@ -965,13 +1073,38 @@ bool EqivaController::forgetLocks() {
   m_verifiedAtMs.store(0);
   writeEventLockState(LockManager::UNKNOWN, LockManager::UNKNOWN, LockManager::INTERNAL);
   refreshSnapshotRecord();
-  ESP_LOGW(TAG, "Forget requested: %zu record(s) held, %zu left after clearing NVS", attempted,
+  const bool done = removed && m_store.lockCount() == 0;
+  ESP_LOGW(TAG, "Forget finished: %zu record(s) held, %zu left after clearing NVS", attempted,
            m_store.lockCount());
-  return removed && m_store.lockCount() == 0;
+  return done;
 }
 
 void EqivaController::setPersistentConnection(bool persistent) {
+  EqivaStore::Settings settings = m_store.settings();
+  const uint8_t wanted = persistent ? 1U : 0U;
+  if (settings.persistentLink != wanted) {
+    settings.persistentLink = wanted;
+    if (!m_store.saveSettings(settings)) {
+      ESP_LOGW(TAG, "Persistent link setting kept in RAM only; NVS write failed");
+    }
+  }
+  if (persistent) {
+    ESP_LOGW(TAG, "Persistent BLE link ENABLED: the lock's radio stays connected and drains its batteries; "
+                  "the phone app and other controllers cannot connect while this board holds the link");
+  } else {
+    ESP_LOGI(TAG, "Persistent BLE link disabled; the held link will be closed at the next worker boundary");
+  }
   m_runner.setPersistentConnection(persistent);
+  if (!persistent && m_queue != nullptr) {
+    // The HTTP task must not terminate the NimBLE link itself; wake the worker
+    // with a benign job so it closes the persistent link at a job boundary.
+    Job job{};
+    job.trigger = Trigger::LinkDrop;
+    job.enqueuedAtMs = uptimeMs();
+    if (xQueueSend(m_queue, &job, 0) != pdTRUE) {
+      ESP_LOGW(TAG, "Could not queue persistent-link teardown; it will apply before the next session");
+    }
+  }
   refreshSnapshotRecord();
 }
 

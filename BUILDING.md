@@ -82,11 +82,19 @@ on), `EQ3_OTA_TIMEOUT` (seconds to wait for the board back, default 180).
 ## Tests and the web UI (no board needed)
 
 ```sh
-cmake -S test/host -B build-host && cmake --build build-host \
-  && ./build-host/eqiva_host_tests        # protocol layer (383 checks, 2026-12-14)
-./scripts/check-web-eq3.sh                # front-end flow logic, 3 suites (98 checks)
+cmake -S test/host -B build-host && cmake --build build-host
+ctest --test-dir build-host --output-on-failure   # all host suites (protocol + policies)
+# Optional ThreadSanitizer run of the concurrency suites (build a second dir or add
+# -DEQIVA_HOST_TSAN=ON at configure time):
+setarch "$(uname -m)" -R ctest --test-dir build-host -R _tsan_ --output-on-failure
+./scripts/check-web-eq3.sh                # front-end flow logic
 ./scripts/webassets-eq3.sh                # board's web partition vs this build's data/dist
 ```
+
+The same suites run in CI on every PR and push (`.github/workflows/host-checks.yml`,
+called from `pr.yml` and `esp32.yml`): `host-tests` (normal + TSan builds),
+`ddk-host-tests`, and `web-checks`. They are required checks alongside the firmware
+build matrix and the LittleFS image build.
 
 The web UI alone: `cd data && bun install && bun run build` (`npm run dev` =
 vite dev server, `npm run check` = svelte-check).

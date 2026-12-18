@@ -213,6 +213,8 @@ export interface MiscConfig {
   keypadMaxCodeLength: number;
   /** Maximum number of stored access codes */
   keypadMaxCodes: number;
+  /** Requested BLE transmit power in dBm; snapped to the nearest level the board's chip supports */
+  bleTxPowerDbm: number;
 }
 
 /**

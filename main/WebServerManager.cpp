@@ -3,6 +3,7 @@
 // ============================================================================
 
 #include "GPIOAllocator.hpp"
+#include "AccessCodeManager.hpp"
 #include "esp_https_server.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
@@ -14,7 +15,11 @@
 #include "ConfigManager.hpp"
 #include "EqivaController.hpp"
 #include "eqiva/key_card.hpp"
+#include "HomeKitLock.hpp"
 #include "HomeSpan.h"
+#include "HttpAsyncRequest.hpp"
+#include "HttpBodyReader.hpp"
+#include "BasicAuth.hpp"
 #include "MemReport.hpp"
 #include "MqttManager.hpp"
 #include "NfcManager.hpp"
@@ -42,10 +47,12 @@
 #include "nvs.h"
 #include "portmacro.h"
 #include "sodium/randombytes.h"
+#include "sodium/utils.h"
 #include <LittleFS.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -164,6 +171,64 @@ inline std::optional<std::string> check_pin_reassignment(uint8_t incoming_pin,
            GPIOAllocator::instance().owner_of(incoming_pin).value_or("unknown") + ")";
 }
 
+namespace {
+
+// OTA receive budget (L1): esp_http_server's receive timeout is 5 s, so three
+// consecutive timeouts *or* 15 s without a byte abort a stalled upload instead
+// of holding m_otaInProgress forever.
+constexpr httpbody::ReadPolicy kOtaReadPolicy{.maxConsecutiveTimeouts = 3,
+                                              .deadlineMs = 15000};
+
+struct HttpBodyReadOutcome {
+  httpbody::ReadError error = httpbody::ReadError::None;
+  const char *message = nullptr;
+  const char *status = nullptr;
+};
+
+// Reads the complete request body (req->content_len bytes) into out, which
+// must hold maxBodyBytes + 1 bytes, and NUL-terminates it. The bounded timeout
+// and no-progress deadline live in HttpBodyReader.hpp so they are host-tested;
+// this wrapper maps the result to the JSON error shape the handlers return.
+HttpBodyReadOutcome readHttpBody(httpd_req_t *req, std::vector<char> &out,
+                                 size_t maxBodyBytes) {
+  const auto recv = [req](char *buf, size_t len) {
+    const int got = httpd_req_recv(req, buf, len);
+    if (got == HTTPD_SOCK_ERR_TIMEOUT) {
+      return httpbody::RecvOutcome{0, true};
+    }
+    return httpbody::RecvOutcome{got, false};
+  };
+  const auto nowMs = []() -> uint64_t {
+    return static_cast<uint64_t>(esp_timer_get_time() / 1000);
+  };
+  const httpbody::ReadResult result = httpbody::readFixedLength(
+      req->content_len, maxBodyBytes, out.data(), recv, nowMs);
+
+  HttpBodyReadOutcome outcome;
+  outcome.error = result.error;
+  switch (result.error) {
+    case httpbody::ReadError::None:
+      break;
+    case httpbody::ReadError::TooLarge:
+      outcome.message = httpbody::errorText(result.error);
+      outcome.status = "413 Payload Too Large";
+      break;
+    case httpbody::ReadError::Timeout:
+    case httpbody::ReadError::Deadline:
+      outcome.message = httpbody::errorText(result.error);
+      outcome.status = "408 Request Timeout";
+      break;
+    case httpbody::ReadError::EarlyClose:
+    case httpbody::ReadError::RecvFailed:
+      outcome.message = httpbody::errorText(result.error);
+      outcome.status = "400 Bad Request";
+      break;
+  }
+  return outcome;
+}
+
+}  // namespace
+
 // ============================================================================
 // Constructor & Destructor
 /**
@@ -205,12 +270,12 @@ WebServerManager::~WebServerManager() {
 }
 
 bool WebServerManager::shouldEnableHttps() const {
-    const auto& miscConfig = m_configManager.getConfig<espConfig::misc_config_t>();
+    const auto miscConfig = m_configManager.snapshot<espConfig::misc_config_t>();
     if (!miscConfig.webHttpsEnabled) {
         return false;
     }
 
-    bool isMqttSslEnabled = m_configManager.getConfig<espConfig::mqttConfig_t>().useSSL;
+    const bool isMqttSslEnabled = m_configManager.snapshot<espConfig::mqttConfig_t>().useSSL;
 
     size_t freeHeap = esp_get_free_heap_size();
 
@@ -319,7 +384,7 @@ void WebServerManager::begin() {
   }
 
   if (isHttpsActive) {
-    const auto& httpsCerts = m_configManager.getHttpsCertsConfig();
+    const auto httpsCerts = m_configManager.getHttpsCertsConfig();
     if (!httpsCerts.serverCert.empty() && !httpsCerts.privateKey.empty()) {
       ssl_config.servercert = reinterpret_cast<const uint8_t *>(httpsCerts.serverCert.c_str());
       ssl_config.servercert_len = httpsCerts.serverCert.length() + 1;
@@ -463,7 +528,8 @@ void WebServerManager::end() {
 }
 
 bool WebServerManager::basicAuth(httpd_req_t* req){
-  if(!m_configManager.getConfig<espConfig::misc_config_t>().webAuthEnabled){
+  const auto cred = m_configManager.snapshot<espConfig::misc_config_t>();
+  if(!cred.webAuthEnabled){
     return true;
   }
   size_t hdr_len = httpd_req_get_hdr_value_len(req, "Authorization");
@@ -476,7 +542,6 @@ bool WebServerManager::basicAuth(httpd_req_t* req){
     ESP_LOGD(TAG, "Invalid HTTP Header, authorization failed");
     return false;
   }
-  const auto& cred = m_configManager.getConfig<espConfig::misc_config_t>();
   std::scoped_lock lock(m_authDigestMutex);
   if (!m_authDigestValid || m_authDigestUser != cred.webUsername || m_authDigestPass != cred.webPassword) {
     const std::string userpass = fmt::format("{}:{}", cred.webUsername, cred.webPassword);
@@ -489,7 +554,11 @@ bool WebServerManager::basicAuth(httpd_req_t* req){
     m_authDigestPass = cred.webPassword;
     m_authDigestValid = true;
   }
-  return authReq == m_authDigest;
+  // Compare only the header bytes (authReq carries the API's trailing NUL in
+  // its capacity-sized string) with libsodium's constant-time primitive.
+  return basicAuth::authDigestMatches(
+      std::string_view(m_authDigest), std::string_view(authReq.data(), hdr_len),
+      [](const void *a, const void *b, size_t n) { return sodium_memcmp(a, b, n); });
 }
 
 // ============================================================================
@@ -620,6 +689,8 @@ void WebServerManager::setupRoutes() {
       // The cheap half of watching this board, for a poll that runs every few seconds.
       // See the handler for why this exists separately from /eqiva/status.
       {"/debug/watch", HTTP_GET, handleWatch, this},
+      // Read-only GPIO allocator query, for checking pin ownership without serial.
+      {"/debug/gpio", HTTP_GET, handleDebugGpio, this},
 
       // Catch-all (must be last)
       {"/*", HTTP_GET, handleRootOrHash, this}};
@@ -1080,7 +1151,7 @@ esp_err_t WebServerManager::handleGetEthConfig(httpd_req_t *req) {
     }
   });
 
-  eth_config.addBool("ethEnabled", instance->m_configManager.getConfig<espConfig::misc_config_t>().ethernetEnabled);
+  eth_config.addBool("ethEnabled", instance->m_configManager.snapshot<espConfig::misc_config_t>().ethernetEnabled);
   eth_config.addNumber("numSpiBuses", SPI_HOST_MAX - 1);
 
   httpd_resp_set_type(req, "application/json");
@@ -1122,16 +1193,12 @@ esp_err_t WebServerManager::handleSaveConfig(httpd_req_t *req) {
   }
 
   const size_t max_content_size = 2048;
-  if (req->content_len >= max_content_size) {
-    return sendJsonError(req, "Request body too large", "413 Payload Too Large");
-  }
-
   std::vector<char> content(max_content_size, 0);
-  int ret = httpd_req_recv(req, content.data(), content.size() - 1);
-  if (ret <= 0) {
-    return ESP_FAIL;
+  // Buffer holds max_content_size bytes including the NUL terminator.
+  const HttpBodyReadOutcome body = readHttpBody(req, content, max_content_size - 1);
+  if (body.error != httpbody::ReadError::None) {
+    return sendJsonError(req, body.message, body.status);
   }
-  content[ret] = '\0';
 
   JsonGuard obj(cJSON_Parse(content.data()));
   if (!obj) {
@@ -1170,66 +1237,67 @@ esp_err_t WebServerManager::handleSaveConfig(httpd_req_t *req) {
   // Safe string representation that cleans itself up
   std::string data_str = to_string_unformatted(obj);
   std::string result;
-  
-  while (it) {
-    cJSON *configSchemaItem = cJSON_GetObjectItem(configSchema.get(), it->string);
-    if (cJSON_Compare(it, configSchemaItem, true)) {
-      it = it->next;
-      continue;
-    }
 
-    const std::string keyStr = it->string;
+  // Change events are only published by ConfigManager after the candidate has
+  // been validated, written and committed (and the config lock released), so
+  // a failed save never announces a change and a reader never sees half of it.
+  auto publishChanges = [&]() {
+    for (cJSON *item = obj.get()->child; item != NULL; item = item->next) {
+      cJSON *configSchemaItem = cJSON_GetObjectItem(configSchema.get(), item->string);
+      if (cJSON_Compare(item, configSchemaItem, true)) {
+        continue;
+      }
 
-    if (keyStr == "setupCode") {
-      EventValueChanged s{.name = keyStr, .str = it->valuestring};
-      std::vector<uint8_t> d;
-      alpaca::serialize(s, d);
-      HomekitEvent event{.type = HomekitEventType::SETUP_CODE_CHANGED, .data = d};
-      std::vector<uint8_t> event_data;
-      alpaca::serialize(event, event_data);
-      AppEventLoop::publish(HK_EVENT, HK_INTERNAL_EVENT, event_data.data(), event_data.size());
-    } else if (keyStr == "nfcNeopixelPin") {
-      rebootNeeded = true;
-      rebootMsg = "Pixel GPIO pin changed, reboot needed! Rebooting...";
-    } else if (str_ends_with(keyStr.c_str(), "Pin")) {
-      EventValueChanged s{.name = keyStr, .oldValue = (uint8_t)configSchemaItem->valueint, .newValue = (uint8_t)it->valueint};
-      std::vector<uint8_t> d;
-      alpaca::serialize(s, d);
-      AppEventLoop::publish(HW_EVENT, HW_CONFIG_CHANGED, d.data(), d.size());
-    } else if (keyStr == "btrLowStatusThreshold") {
-      EventValueChanged s{.name = "btrLowThreshold", .newValue = (uint8_t)it->valueint};
-      std::vector<uint8_t> d;
-      alpaca::serialize(s, d);
-      HomekitEvent event{.type = HomekitEventType::BTR_PROP_CHANGED, .data = d};
-      std::vector<uint8_t> event_data;
-      alpaca::serialize(event, event_data);
-      AppEventLoop::publish(HK_EVENT, HK_INTERNAL_EVENT, event_data.data(), event_data.size());
-    } else if (keyStr == "neoPixelType") {
-      rebootNeeded = true;
-      rebootMsg = "Pixel Type changed, reboot needed! Rebooting...";
+      const std::string keyStr = item->string;
+
+      if (keyStr == "setupCode") {
+        EventValueChanged s{.name = keyStr, .str = item->valuestring};
+        std::vector<uint8_t> d;
+        alpaca::serialize(s, d);
+        HomekitEvent event{.type = HomekitEventType::SETUP_CODE_CHANGED, .data = d};
+        std::vector<uint8_t> event_data;
+        alpaca::serialize(event, event_data);
+        AppEventLoop::publish(HK_EVENT, HK_INTERNAL_EVENT, event_data.data(), event_data.size());
+      } else if (keyStr == "nfcNeopixelPin") {
+        rebootNeeded = true;
+        rebootMsg = "Pixel GPIO pin changed, reboot needed! Rebooting...";
+      } else if (str_ends_with(keyStr.c_str(), "Pin")) {
+        EventValueChanged s{.name = keyStr, .oldValue = (uint8_t)configSchemaItem->valueint, .newValue = (uint8_t)item->valueint};
+        std::vector<uint8_t> d;
+        alpaca::serialize(s, d);
+        AppEventLoop::publish(HW_EVENT, HW_CONFIG_CHANGED, d.data(), d.size());
+      } else if (keyStr == "btrLowStatusThreshold") {
+        EventValueChanged s{.name = "btrLowThreshold", .newValue = (uint8_t)item->valueint};
+        std::vector<uint8_t> d;
+        alpaca::serialize(s, d);
+        HomekitEvent event{.type = HomekitEventType::BTR_PROP_CHANGED, .data = d};
+        std::vector<uint8_t> event_data;
+        alpaca::serialize(event, event_data);
+        AppEventLoop::publish(HK_EVENT, HK_INTERNAL_EVENT, event_data.data(), event_data.size());
+      } else if (keyStr == "neoPixelType") {
+        rebootNeeded = true;
+        rebootMsg = "Pixel Type changed, reboot needed! Rebooting...";
+      }
     }
-    it = it->next;
-  }
+  };
 
   if (type == "mqtt") {
-    result = instance->m_configManager.updateFromJson<espConfig::mqttConfig_t>(data_str);
-    if (!result.empty()) {
-      success = instance->m_configManager.saveConfig<espConfig::mqttConfig_t>();
+    success = instance->m_configManager.updateAndSaveFromJson<espConfig::mqttConfig_t>(
+        data_str, result, publishChanges);
+    if (success) {
       rebootNeeded = true;
       rebootMsg = "MQTT config saved, reboot needed! Rebooting...";
     }
   } else if (type == "misc") {
-    result = instance->m_configManager.updateFromJson<espConfig::misc_config_t>(data_str);
-    if (!result.empty()) {
-      success = instance->m_configManager.saveConfig<espConfig::misc_config_t>();
+    success = instance->m_configManager.updateAndSaveFromJson<espConfig::misc_config_t>(
+        data_str, result, publishChanges);
+    if (success) {
       rebootNeeded = true;
       rebootMsg = "Misc config saved, reboot needed! Rebooting...";
     }
   } else if (type == "actions") {
-    result = instance->m_configManager.updateFromJson<espConfig::actions_config_t>(data_str);
-    if (!result.empty()) {
-      success = instance->m_configManager.saveConfig<espConfig::actions_config_t>();
-    }
+    success = instance->m_configManager.updateAndSaveFromJson<espConfig::actions_config_t>(
+        data_str, result, publishChanges);
   }
 
   httpd_resp_set_type(req, "application/json");
@@ -1265,14 +1333,14 @@ bool WebServerManager::validateRequest(httpd_req_t *req, cJSON *currentData, cJS
   if (ovrStrItem) {
     overrideStrapping = cJSON_IsBool(ovrStrItem) && cJSON_IsTrue(ovrStrItem);
   } else {
-    overrideStrapping = getInstance(req)->m_configManager.getConfig<espConfig::misc_config_t>().overrideStrappingRestriction;
+    overrideStrapping = getInstance(req)->m_configManager.snapshot<espConfig::misc_config_t>().overrideStrappingRestriction;
   }
 
   cJSON *readerTypeItem = cJSON_GetObjectItem(obj, "nfcReaderType");
   const uint8_t effectiveReaderType =
       (readerTypeItem && cJSON_IsNumber(readerTypeItem))
           ? static_cast<uint8_t>(readerTypeItem->valueint)
-          : getInstance(req)->m_configManager.getConfig<espConfig::misc_config_t>().nfcReaderType;
+          : getInstance(req)->m_configManager.snapshot<espConfig::misc_config_t>().nfcReaderType;
 
   cJSON *it = obj->child;
   while (it) {
@@ -1445,10 +1513,10 @@ bool WebServerManager::validateRequest(httpd_req_t *req, cJSON *currentData, cJS
     }
     // --- Heap Memory Guard Checks ---
     if (keyStr == "webHttpsEnabled" && cJSON_IsTrue(it)) {
-      bool mqttSsl = getInstance(req)->m_configManager.getConfig<espConfig::mqttConfig_t>().useSSL;
+      bool mqttSsl = getInstance(req)->m_configManager.snapshot<espConfig::mqttConfig_t>().useSSL;
       if (!heapGuardOk(req, mqttSsl, "HTTPS", "MQTT SSL")) { return false; }
     } else if (keyStr == "useSSL" && cJSON_IsTrue(it)) {
-      bool https = getInstance(req)->m_configManager.getConfig<espConfig::misc_config_t>().webHttpsEnabled;
+      bool https = getInstance(req)->m_configManager.snapshot<espConfig::misc_config_t>().webHttpsEnabled;
       if (!heapGuardOk(req, https, "MQTT SSL", "HTTPS")) { return false; }
     }
 
@@ -1532,7 +1600,13 @@ esp_err_t WebServerManager::handleHKReset(httpd_req_t *req) {
       .addString("message", "Erasing HomeKit pairings, device will reboot")
       .toStringUnformatted();
   httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
-  instance->m_readerDataManager.deleteAllReaderData();
+  if (!instance->m_readerDataManager.deleteAllReaderData()) {
+    ESP_LOGE(TAG, "Failed to erase HomeKey reader data during HK reset");
+  }
+  // HomeSpan's 'H' command erases the pairing NVS and restarts without firing
+  // the controller callback, so the unpair wipe of access codes has to happen
+  // here too (persisted regardless of keypad config, plus the live table).
+  HomeKitLock::wipeAccessCodes();
   homeSpan.processSerialCommand("H");
   return ESP_OK;
 }
@@ -1952,6 +2026,39 @@ esp_err_t WebServerManager::handleCoredumpErase(httpd_req_t *req) {
 }
 #endif
 
+esp_err_t WebServerManager::handleDebugGpio(httpd_req_t *req) {
+  WebServerManager *instance = getInstance(req);
+  if (!instance || !instance->basicAuth(req)) {
+    return sendAuthFailure(req);
+  }
+  char query[64], pin_param[16];
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+      httpd_query_key_value(query, "pin", pin_param, sizeof(pin_param)) != ESP_OK) {
+    return sendJsonError(req, "Missing 'pin' parameter");
+  }
+  char *end = nullptr;
+  errno = 0;
+  const long pin = std::strtol(pin_param, &end, 10);
+  if (errno != 0 || end == pin_param || *end != '\0' || pin < 0 || pin > 255 ||
+      pin_param[0] == '-' || pin_param[0] == '+') {
+    return sendJsonError(req, "Invalid 'pin' parameter");
+  }
+  const uint8_t pin_num = static_cast<uint8_t>(pin);
+  const GPIOAllocator::PinStatus status = GPIOAllocator::instance().status_of(pin_num);
+  const std::optional<std::string> owner = GPIOAllocator::instance().owner_of(pin_num);
+
+  JsonBuilder response = JsonBuilder::object();
+  response.addNumber("pin", pin_num);
+  response.addBool("claimed", status.claimed());
+  response.addBool("restricted", status.restricted);
+  response.addBool("strapping", status.strapping);
+  response.addString("owner", owner ? *owner : "");
+  response.addBool("success", true);
+  httpd_resp_set_type(req, "application/json");
+  const std::string rendered = response.toStringUnformatted();
+  return httpd_resp_send(req, rendered.c_str(), rendered.length());
+}
+
 esp_err_t WebServerManager::handleWatch(httpd_req_t *req) {
   WebServerManager *instance = getInstance(req);
   if (!instance->basicAuth(req)) {
@@ -2064,7 +2171,7 @@ esp_err_t WebServerManager::handleGetCaptivePortalConfig(httpd_req_t *req) {
     return ESP_FAIL;
   }
 
-  const auto &miscConfig = instance->m_configManager.getConfig<espConfig::misc_config_t>();
+  const auto miscConfig = instance->m_configManager.snapshot<espConfig::misc_config_t>();
 
   JsonBuilder config = JsonBuilder::object();
   config.addString("setupCode", miscConfig.setupCode.c_str());
@@ -2176,13 +2283,26 @@ static constexpr int ETH_IP_WAIT_MS = 3000;
 void WebServerManager::captivePortalEthSaveTask(void *pvParameters) {
   EthSaveParams *params = static_cast<EthSaveParams *>(pvParameters);
 
+  std::string savedJson;
+  if (!params->instance->m_configManager.updateAndSaveFromJson<espConfig::misc_config_t>(
+          params->cleaned_body_str, savedJson)) {
+    httpd_resp_set_status(params->req, HTTPD_500);
+    httpd_resp_set_type(params->req, "application/json");
+    std::string response = JsonBuilder::object()
+        .addBool("success", false)
+        .addString("error", "Failed to save configuration")
+        .toStringUnformatted();
+    httpd_resp_send(params->req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+    httpd_req_async_handler_complete(params->req);
+    params->instance->m_saveInFlight.fetch_sub(1, std::memory_order_relaxed);
+    delete params;
+    memdiag::reportOwnStackMark("eth_save_task");
+    vTaskDelete(NULL);
+  }
+
   if (params->hasSetupCode) {
     homeSpan.setPairingCode(params->setupCode.c_str(), false);
   }
-
-  params->instance->m_configManager.updateFromJson<espConfig::misc_config_t>(
-      params->cleaned_body_str);
-  params->instance->m_configManager.saveConfig<espConfig::misc_config_t>();
 
   EventGroupHandle_t ethEvents = xEventGroupCreate();
   auto gotIpSub = AppEventLoop::subscribe(ETH_APP_EVENT, ETH_GOT_IP,
@@ -2191,7 +2311,7 @@ void WebServerManager::captivePortalEthSaveTask(void *pvParameters) {
       });
 
   const auto miscConfig =
-      params->instance->m_configManager.getConfig<espConfig::misc_config_t>();
+      params->instance->m_configManager.snapshot<espConfig::misc_config_t>();
   const bool driverStarted = EthernetDriver::start(miscConfig);
 
   bool gotIp = false;
@@ -2256,63 +2376,73 @@ void WebServerManager::captivePortalSaveTask(void *pvParameters) {
       connectWiFi(params->ssid.c_str(), params->password.c_str(), 15000);
 
   if (connected) {
-    homeSpan.setWifiCredentials(params->ssid.c_str(), params->password.c_str());
+    std::string savedJson;
+    if (!params->instance->m_configManager.updateAndSaveFromJson<espConfig::misc_config_t>(
+            params->cleaned_body_str, savedJson)) {
+      httpd_resp_set_status(params->req, HTTPD_500);
+      httpd_resp_set_type(params->req, "application/json");
+      std::string response =
+          JsonBuilder::object()
+              .addBool("success", false)
+              .addString("error", "Failed to save configuration")
+              .toStringUnformatted();
+      httpd_resp_send(params->req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+      httpd_req_async_handler_complete(params->req);
+      delete params;
+    } else {
+      homeSpan.setWifiCredentials(params->ssid.c_str(), params->password.c_str());
+      if (params->hasSetupCode) {
+        homeSpan.setPairingCode(params->setupCode.c_str(), false);
+      }
 
-    if (params->hasSetupCode) {
-      homeSpan.setPairingCode(params->setupCode.c_str(), false);
+      std::string ipAddr = WiFi.localIP().toString().c_str();
+
+      // Let iOS offer its Safari hand-off on the next link: the answer is about to make
+      // this page reload, and that request is what prompts the connectivity probe
+      // again. The access point itself stays up until the landing page reached the
+      // browser and asks the board to finish (handleFinishWifiSetup) - not until any
+      // lock work is done.
+      captiveHandoffDone.store(true);
+
+      httpd_resp_set_type(params->req, "application/json");
+      JsonBuilder res = JsonBuilder::object();
+      res.addBool("success", true);
+      res.addString("message", "Configuration saved successfully.");
+      // The address this very page is being served from, and the only one the phone can
+      // certainly reach at this moment: the page offered after the save links to it,
+      // because the board does not forward between its two interfaces, so a home-network
+      // address is unreachable from a phone that is still associated with the access point
+      // (measured at the door, 2026-12-03, when such a link was a page that never loaded).
+      //
+      // Absolute and named by the board rather than derived in the page, because inside
+      // iOS's captive-network window the document's host is Apple's: a relative href there
+      // copies out as `http://captive.apple.com/join` - a link to Apple. Measured on the
+      // bench (2026-12-02): tapping it still reached the board (that window resolves names
+      // through our DNS), but copying it and pasting it into Safari was useless.
+      const std::string apUrl = std::string("http://") + WiFi.softAPIP().toString().c_str();
+
+      // Says whether a lock is already on the board. Reported for the bench and for the
+      // page's own copy; it decides nothing about the access point, which ends when the
+      // landing page asks it to, and the board serves the lock page on its own address
+      // either way.
+      bool lockRegistered = false;
+      if (params->instance->m_eqivaController) {
+        const auto snap = params->instance->m_eqivaController->snapshot();
+        lockRegistered = snap.credentialConfirmed && !snap.pairingInProgress;
+      }
+
+      res.withObject("data", [&](JsonBuilder &data) {
+        data.addString("ip_addr", ipAddr.c_str());
+        data.addString("ap_url", apUrl.c_str());
+        data.addBool("registered", lockRegistered);
+      });
+
+      std::string response = res.toStringUnformatted();
+      httpd_resp_send(params->req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+
+      httpd_req_async_handler_complete(params->req);
+      delete params;
     }
-
-    params->instance->m_configManager.updateFromJson<espConfig::misc_config_t>(
-        params->cleaned_body_str);
-    params->instance->m_configManager.saveConfig<espConfig::misc_config_t>();
-
-    std::string ipAddr = WiFi.localIP().toString().c_str();
-
-    // Let iOS offer its Safari hand-off on the next link: the answer is about to make
-    // this page reload, and that request is what prompts the connectivity probe
-    // again. The access point itself stays up until the landing page reached the
-    // browser and asks the board to finish (handleFinishWifiSetup) - not until any
-    // lock work is done.
-    captiveHandoffDone.store(true);
-
-    httpd_resp_set_type(params->req, "application/json");
-    JsonBuilder res = JsonBuilder::object();
-    res.addBool("success", true);
-    res.addString("message", "Configuration saved successfully.");
-    // The address this very page is being served from, and the only one the phone can
-    // certainly reach at this moment: the page offered after the save links to it,
-    // because the board does not forward between its two interfaces, so a home-network
-    // address is unreachable from a phone that is still associated with the access point
-    // (measured at the door, 2026-12-03, when such a link was a page that never loaded).
-    //
-    // Absolute and named by the board rather than derived in the page, because inside
-    // iOS's captive-network window the document's host is Apple's: a relative href there
-    // copies out as `http://captive.apple.com/join` - a link to Apple. Measured on the
-    // bench (2026-12-02): tapping it still reached the board (that window resolves names
-    // through our DNS), but copying it and pasting it into Safari was useless.
-    const std::string apUrl = std::string("http://") + WiFi.softAPIP().toString().c_str();
-
-    // Says whether a lock is already on the board. Reported for the bench and for the
-    // page's own copy; it decides nothing about the access point, which ends when the
-    // landing page asks it to, and the board serves the lock page on its own address
-    // either way.
-    bool lockRegistered = false;
-    if (params->instance->m_eqivaController) {
-      const auto snap = params->instance->m_eqivaController->snapshot();
-      lockRegistered = snap.credentialConfirmed && !snap.pairingInProgress;
-    }
-
-    res.withObject("data", [&](JsonBuilder &data) {
-      data.addString("ip_addr", ipAddr.c_str());
-      data.addString("ap_url", apUrl.c_str());
-      data.addBool("registered", lockRegistered);
-    });
-
-    std::string response = res.toStringUnformatted();
-    httpd_resp_send(params->req, response.c_str(), HTTPD_RESP_USE_STRLEN);
-
-    httpd_req_async_handler_complete(params->req);
-    delete params;
   } else {
     httpd_resp_set_status(params->req, "400 Bad Request");
     httpd_resp_set_type(params->req, "application/json");
@@ -2343,30 +2473,13 @@ esp_err_t WebServerManager::handleSaveCaptivePortalConfig(httpd_req_t *req) {
   }
 
   const size_t max_content_size = 2048;
-  if (req->content_len >= max_content_size) {
-    httpd_resp_set_status(req, "413 Payload Too Large");
-    httpd_resp_set_type(req, "application/json");
-    std::string response = JsonBuilder::object()
-        .addBool("success", false)
-        .addString("error", "Request body too large")
-        .toStringUnformatted();
-    httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
-    return ESP_FAIL;
-  }
-
   std::vector<char> content(max_content_size, 0);
-  int ret = httpd_req_recv(req, content.data(), content.size() - 1);
-  if (ret <= 0) {
-    httpd_resp_set_status(req, "400 Bad Request");
-    httpd_resp_set_type(req, "application/json");
-    std::string response = JsonBuilder::object()
-        .addBool("success", false)
-        .addString("error", "Invalid request body")
-        .toStringUnformatted();
-    httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
-    return ESP_FAIL;
+  // Buffer holds max_content_size bytes including the NUL terminator.
+  const HttpBodyReadOutcome body = readHttpBody(req, content, max_content_size - 1);
+  if (body.error != httpbody::ReadError::None) {
+    ESP_LOGW(TAG, "Captive portal config body rejected: %s", body.message);
+    return sendJsonError(req, body.message, body.status);
   }
-  content[ret] = '\0';
 
   JsonGuard obj(cJSON_Parse(content.data()));
   if (!obj) {
@@ -2462,6 +2575,39 @@ esp_err_t WebServerManager::handleSaveCaptivePortalConfig(httpd_req_t *req) {
   
   std::string cleaned_body_str = to_string_unformatted(obj);
 
+  // Both branches hand req to the async HTTP handler before spawning a task.
+  // From that point only reqCopy may be answered, and it must be completed
+  // exactly once after the response goes out; the original req stays owned by
+  // the httpd task.
+  auto launchSaveTask = [instance](httpd_req_t *reqCopy, auto *params,
+                                   void (*taskEntry)(void *), const char *taskName,
+                                   const char *label) -> esp_err_t {
+    // The guard is taken here, before the task exists, and not inside the task:
+    // between xTaskCreate and that task's first instruction the recovery watchdog
+    // can tick, and a save it cannot see is a config written and never applied.
+    instance->m_saveInFlight.fetch_add(1, std::memory_order_relaxed);
+
+    BaseType_t task;
+#ifndef CONFIG_FREERTOS_UNICORE
+    task = xTaskCreatePinnedToCore(taskEntry, taskName, 8192, params, 5, nullptr, 1);
+#else
+    task = xTaskCreate(taskEntry, taskName, 8192, params, 5, nullptr);
+#endif
+    if (task != pdPASS) {
+      ESP_LOGE(TAG, "Failed to create %s", label);
+      return httpasync::failLaunch(
+          reqCopy, params,
+          [instance]() {
+            instance->m_saveInFlight.fetch_sub(1, std::memory_order_relaxed);
+          },
+          [](httpd_req_t *copy) {
+            return WebServerManager::sendJsonError(copy, "Failed to create save task");
+          },
+          [](httpd_req_t *copy) { httpd_req_async_handler_complete(copy); });
+    }
+    return ESP_OK;
+  };
+
   if (wifiProvided) {
     httpd_req_t* reqCopy = nullptr;
     if (httpd_req_async_handler_begin(req, &reqCopy) != ESP_OK) {
@@ -2478,26 +2624,8 @@ esp_err_t WebServerManager::handleSaveCaptivePortalConfig(httpd_req_t *req) {
       .cleaned_body_str = cleaned_body_str
     };
 
-    // The guard is taken here, before the task exists, and not inside the task:
-    // between xTaskCreate and that task's first instruction the recovery watchdog
-    // can tick, and a save it cannot see is a config written and never applied.
-    instance->m_saveInFlight.fetch_add(1, std::memory_order_relaxed);
-
-    BaseType_t task;
-#ifndef CONFIG_FREERTOS_UNICORE
-    task = xTaskCreatePinnedToCore(captivePortalSaveTask, "wifi_save_task", 8192, params, 5, nullptr, 1);
-#else
-    task = xTaskCreate(captivePortalSaveTask, "wifi_save_task", 8192, params, 5, nullptr);
-#endif
-    if (task != pdPASS) {
-      instance->m_saveInFlight.fetch_sub(1, std::memory_order_relaxed);
-      ESP_LOGE(TAG, "Failed to create WiFi save task");
-      delete params;
-      httpd_req_async_handler_complete(reqCopy);
-      return sendJsonError(req, "Failed to create save task");
-    }
-
-    return ESP_OK;
+    return launchSaveTask(reqCopy, params, captivePortalSaveTask, "wifi_save_task",
+                          "WiFi save task");
   }
 
   if (ethernetEnabled) {
@@ -2514,23 +2642,8 @@ esp_err_t WebServerManager::handleSaveCaptivePortalConfig(httpd_req_t *req) {
       .cleaned_body_str = cleaned_body_str
     };
 
-    instance->m_saveInFlight.fetch_add(1, std::memory_order_relaxed);
-
-    BaseType_t task;
-#ifndef CONFIG_FREERTOS_UNICORE
-    task = xTaskCreatePinnedToCore(captivePortalEthSaveTask, "eth_save_task", 8192, params, 5, nullptr, 1);
-#else
-    task = xTaskCreate(captivePortalEthSaveTask, "eth_save_task", 8192, params, 5, nullptr);
-#endif
-    if (task != pdPASS) {
-      instance->m_saveInFlight.fetch_sub(1, std::memory_order_relaxed);
-      ESP_LOGE(TAG, "Failed to create Ethernet save task");
-      delete params;
-      httpd_req_async_handler_complete(reqCopy);
-      return sendJsonError(req, "Failed to create save task");
-    }
-
-    return ESP_OK;
+    return launchSaveTask(reqCopy, params, captivePortalEthSaveTask, "eth_save_task",
+                          "Ethernet save task");
   }
 
   httpd_resp_set_type(req, "application/json");
@@ -2951,25 +3064,29 @@ std::string WebServerManager::getDeviceMetrics() {
   status.addNumber("free_heap", esp_get_free_heap_size());
   status.addNumber("wifi_rssi", WiFi.RSSI());
   status.addBool("nfc_connected", m_nfcManager ? m_nfcManager->isConnected() : false);
-  status.addNumber("nfc_reader_type", m_configManager.getConfig<espConfig::misc_config_t>().nfcReaderType);
-  status.addBool("mqtt_connected", m_mqttManager ? m_mqttManager->isConnected() : false);
-  status.addNumber("mqtt_error_code", m_mqttManager ? static_cast<uint8_t>(m_mqttManager->getLastErrorCode()) : 0);
+  const auto miscConfig = m_configManager.snapshot<espConfig::misc_config_t>();
+  status.addNumber("nfc_reader_type", miscConfig.nfcReaderType);
+  const MqttStatusState::Snapshot mqttStatus =
+      m_mqttManager ? m_mqttManager->getStatusSnapshot() : MqttStatusState::Snapshot{};
+  status.addBool("mqtt_connected", mqttStatus.connected);
+  status.addNumber("mqtt_error_code", mqttStatus.errorCode);
   // Publishes accepted since boot. The only way to see, from the board alone, whether
   // the bridge is still putting things on the broker.
   status.addNumber("mqtt_publishes", m_mqttManager ? m_mqttManager->publishCount() : 0u);
   status.addNumber("ws_frames_dropped", static_cast<uint64_t>(getWsFrameDropCount()));
-  if (m_mqttManager && !m_mqttManager->getLastErrorMessage().empty()) {
-    status.addString("mqtt_error_message", m_mqttManager->getLastErrorMessage().c_str());
+  if (!mqttStatus.errorMessage.empty()) {
+    status.addString("mqtt_error_message", mqttStatus.errorMessage.c_str());
   }
   return status.toStringUnformatted();
 }
 
 std::string WebServerManager::getDeviceInfo() {
   JsonBuilder info = JsonBuilder::object();
+  const auto miscConfig = m_configManager.snapshot<espConfig::misc_config_t>();
   info.addString("type", "sysinfo");
-  info.addString("deviceName", m_configManager.getConfig<espConfig::misc_config_t>().deviceName.c_str());
+  info.addString("deviceName", miscConfig.deviceName.c_str());
   info.addString("version", esp_app_get_description()->version);
-  info.addBool("eth_enabled", m_configManager.getConfig<espConfig::misc_config_t>().ethernetEnabled);
+  info.addBool("eth_enabled", miscConfig.ethernetEnabled);
   info.addString("wifi_ssid", WiFi.SSID().c_str());
   info.addNumber("log_level", esp_log_level_get("*"));
   esp_chip_info_t chipInfo;
@@ -3401,6 +3518,7 @@ void WebServerManager::otaTask(void *pvParameters) {
 
   const size_t buffer_size = 4096;
   char *buffer = (char *)heap_caps_malloc(buffer_size, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+  bool littlefsUnmounted = false;
   if (!buffer) {
     params->state->error = "Buffer allocation failed";
     goto error;
@@ -3427,6 +3545,7 @@ void WebServerManager::otaTask(void *pvParameters) {
       goto error;
     }
     LittleFS.end();
+    littlefsUnmounted = true;
     if (esp_partition_erase_range(params->state->littlefsPartition, 0, params->state->littlefsPartition->size) != ESP_OK) {
       params->state->error = "Erase failed";
       goto error;
@@ -3434,42 +3553,61 @@ void WebServerManager::otaTask(void *pvParameters) {
   }
 
   {
-    size_t remaining = params->contentLength;
     size_t last_broadcast = 0;
-    int received;
-    while (remaining > 0) {
-        received = httpd_req_recv(req, buffer, std::min(remaining, buffer_size));
-        if (received < 0) {
-            if (received == HTTPD_SOCK_ERR_TIMEOUT) {
-                continue;
-            }
-            params->state->error = "Receive error";
-            goto error;
+    bool writeFailed = false;
+    const auto recv = [req](char *buf, size_t len) {
+      const int got = httpd_req_recv(req, buf, len);
+      if (got == HTTPD_SOCK_ERR_TIMEOUT) {
+        return httpbody::RecvOutcome{0, true};
+      }
+      return httpbody::RecvOutcome{got, false};
+    };
+    const auto onChunk = [&](char *chunk, size_t len) {
+      if (params->uploadType == OTAUploadType::FIRMWARE) {
+        if (esp_ota_write(params->state->handle, chunk, len) != ESP_OK) {
+          writeFailed = true;
+          return false;
         }
-        
-        if (received > 0) {
-            if (params->uploadType == OTAUploadType::FIRMWARE) {
-                if (esp_ota_write(params->state->handle, buffer, received) != ESP_OK) {
-                    params->state->error = "Write error";
-                    goto error;
-                }
-            } else {
-                if (esp_partition_write(params->state->littlefsPartition, params->state->writtenBytes, buffer, received) != ESP_OK) {
-                    params->state->error = "Write error";
-                    goto error;
-                }
-            }
-            params->state->writtenBytes += received;
-            remaining -= received;
-            
-            if ((params->state->writtenBytes - last_broadcast) >= std::max(params->contentLength / 20, (size_t)1) || remaining == 0) {
-                instance->broadcastOTAStatus(*params->state);
-                last_broadcast = params->state->writtenBytes;
-            }
-        } else {
-            params->state->error = "Received empty payload, aborting";
-            goto error;
+      } else {
+        if (esp_partition_write(params->state->littlefsPartition,
+                                params->state->writtenBytes, chunk, len) != ESP_OK) {
+          writeFailed = true;
+          return false;
         }
+      }
+      params->state->writtenBytes += len;
+      const bool finished = params->state->writtenBytes >= params->contentLength;
+      if ((params->state->writtenBytes - last_broadcast) >=
+              std::max(params->contentLength / 20, (size_t)1) ||
+          finished) {
+        instance->broadcastOTAStatus(*params->state);
+        last_broadcast = params->state->writtenBytes;
+      }
+      return true;
+    };
+    const auto nowMs = []() -> uint64_t {
+      return static_cast<uint64_t>(esp_timer_get_time() / 1000);
+    };
+    const httpbody::ReadResult received = httpbody::streamFixedLength(
+        params->contentLength, buffer_size, buffer, recv, onChunk, nowMs,
+        kOtaReadPolicy);
+    if (received.error != httpbody::ReadError::None) {
+      switch (received.error) {
+        case httpbody::ReadError::Timeout:
+        case httpbody::ReadError::Deadline:
+          ESP_LOGW(TAG, "OTA receive timed out after %zu/%zu bytes (%u timeouts)",
+                   received.bytesRead, params->contentLength, received.timeouts);
+          params->state->error = "Receive timeout";
+          break;
+        case httpbody::ReadError::EarlyClose:
+          params->state->error = "Received empty payload, aborting";
+          break;
+        case httpbody::ReadError::RecvFailed:
+        default:
+          params->state->error = writeFailed ? "Write error" : "Receive error";
+          break;
+      }
+      goto error;
     }
   }
 
@@ -3490,10 +3628,10 @@ void WebServerManager::otaTask(void *pvParameters) {
     bool shouldReboot = !params->skipReboot;
     params->state->inProgress = false;
     instance->broadcastOTAStatus(*params->state);
+    instance->m_otaInProgress = false;
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr(req, "{\"success\":true,\"message\":\"Update Complete\"}");
     httpd_req_async_handler_complete(req);
-    instance->m_otaInProgress = false;
 
     // Reported here, before the reboot branch: this task runs an HTTPS client, an
     // mbedTLS session and esp_ota_write on 8,192 bytes, and it is the one transient
@@ -3515,10 +3653,44 @@ void WebServerManager::otaTask(void *pvParameters) {
 
 error:
   params->state->inProgress = false;
+  if (littlefsUnmounted) {
+    // The web partition was erased before this failure. Try to mount it again
+    // so the HTTP server serves the filesystem (even if empty) instead of
+    // leaving it unmounted until reboot. A partial image is usually not
+    // mountable, so fall back to formatting an empty filesystem that /ota/file
+    // can refill; either way report the resulting state truthfully.
+    bool formatted = false;
+    bool remounted = LittleFS.begin();
+    if (!remounted) {
+      remounted = LittleFS.begin(/*formatOnFail=*/true);
+      formatted = remounted;
+    }
+    if (remounted) {
+      ESP_LOGW(TAG, "LittleFS remounted after OTA failure%s",
+               formatted ? " (partition formatted empty)" : "; web assets may be incomplete");
+      if (params->state->error == "LittleFS remount failed after OTA") {
+        params->state->error = formatted
+            ? "LittleFS remounted empty after formatting (web assets missing)"
+            : "LittleFS remounted after OTA (web assets may be incomplete)";
+      } else if (params->state->error.find("LittleFS remounted") == std::string::npos) {
+        params->state->error += formatted
+            ? "; LittleFS remounted empty after formatting (web assets missing)"
+            : "; LittleFS remounted (web assets may be incomplete)";
+      }
+    } else {
+      ESP_LOGE(TAG, "LittleFS remount failed after OTA failure; web UI unavailable until a web image is pushed");
+      if (params->state->error.find("remount failed") == std::string::npos) {
+        params->state->error += "; LittleFS remount failed";
+      }
+    }
+  }
   instance->broadcastOTAStatus(*params->state);
   if (params->state->handle) esp_ota_abort(params->state->handle);
   if (buffer) free(buffer);
-  
+  // Cleared before answering, so the next upload cannot see a stale 409 once the
+  // failed request's response has been received.
+  instance->m_otaInProgress = false;
+
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_status(req, "500 Internal Server Error");
   std::string errJson = JsonBuilder::object()
@@ -3527,7 +3699,6 @@ error:
       .toStringUnformatted();
   httpd_resp_sendstr(req, errJson.c_str());
   httpd_req_async_handler_complete(req);
-  instance->m_otaInProgress = false;
   memdiag::reportOwnStackMark("ota_task");
   delete params->state;
   delete params;
@@ -3730,29 +3901,27 @@ esp_err_t WebServerManager::handleCertificateDelete(httpd_req_t *req) {
 
 namespace {
 
-JsonGuard parseJsonBody(httpd_req_t *req, const char *&errorOut) {
+JsonGuard parseJsonBody(httpd_req_t *req, const char *&errorOut, const char *&statusOut) {
   constexpr size_t kMaxBody = 1024;
   errorOut = nullptr;
+  statusOut = "400 Bad Request";
   if (req->content_len == 0) {
     errorOut = "Empty request body";
     return JsonGuard(nullptr);
   }
-  if (req->content_len >= kMaxBody) {
-    errorOut = "Request body too large";
+  std::vector<char> content(kMaxBody, 0);
+  // Buffer holds kMaxBody bytes including the NUL terminator.
+  const HttpBodyReadOutcome body = readHttpBody(req, content, kMaxBody - 1);
+  if (body.error != httpbody::ReadError::None) {
+    errorOut = body.message;
+    statusOut = body.status;
     return JsonGuard(nullptr);
   }
-  std::vector<char> content(req->content_len + 1, 0);
-  const int received = httpd_req_recv(req, content.data(), content.size() - 1);
-  if (received <= 0) {
-    errorOut = "Failed to read request body";
-    return JsonGuard(nullptr);
-  }
-  content[received] = '\0';
-  JsonGuard body(cJSON_Parse(content.data()));
-  if (!body) {
+  JsonGuard parsed(cJSON_Parse(content.data()));
+  if (!parsed) {
     errorOut = "Invalid JSON";
   }
-  return body;
+  return parsed;
 }
 
 const char *jsonStringField(const cJSON *root, const char *key) {
@@ -3996,9 +4165,10 @@ esp_err_t WebServerManager::handleEqivaAction(httpd_req_t *req) {
   }
 
   const char *parseError = nullptr;
-  JsonGuard body = parseJsonBody(req, parseError);
+  const char *parseStatus = "400 Bad Request";
+  JsonGuard body = parseJsonBody(req, parseError, parseStatus);
   if (!body) {
-    return sendJsonError(req, parseError);
+    return sendJsonError(req, parseError, parseStatus);
   }
   const char *action = jsonStringField(body.get(), "action");
   if (action == nullptr) {
@@ -4029,9 +4199,10 @@ esp_err_t WebServerManager::handleEqivaPair(httpd_req_t *req) {
     return sendJsonError(req, "EQIVA controller is not running", "503 Service Unavailable");
   }
   const char *parseError = nullptr;
-  JsonGuard body = parseJsonBody(req, parseError);
+  const char *parseStatus = "400 Bad Request";
+  JsonGuard body = parseJsonBody(req, parseError, parseStatus);
   if (!body) {
-    return sendJsonError(req, parseError);
+    return sendJsonError(req, parseError, parseStatus);
   }
   const char *card = jsonStringField(body.get(), "card");
   if (card == nullptr) {
@@ -4053,10 +4224,30 @@ esp_err_t WebServerManager::handleEqivaPair(httpd_req_t *req) {
   }
   const char *name = jsonStringField(body.get(), "name");
   const std::string user = name != nullptr ? name : "ESP_HOMEKIT";
+  const cJSON *confirm = cJSON_GetObjectItemCaseSensitive(body.get(), "confirm");
+  if (confirm != nullptr && !cJSON_IsBool(confirm)) {
+    return sendJsonError(req, "'confirm' must be a boolean");
+  }
+  const bool confirmed = cJSON_IsTrue(confirm);
 
   ESP_LOGI(TAG, "Registration requested for card ending %.4s", card + (strlen(card) > 4 ? strlen(card) - 4 : 0));
-  const bool queued = instance->m_eqivaController->enqueuePair(card, user);
-  return sendQueued(req, queued, "Key Card rejected or worker queue full");
+  switch (instance->m_eqivaController->enqueuePair(card, user, confirmed)) {
+    case EqivaController::PairEnqueueResult::Queued:
+      return sendQueued(req, true, "Key Card rejected or worker queue full");
+    case EqivaController::PairEnqueueResult::Busy:
+      return sendJsonError(req,
+                           "A pairing or forget is already queued or in progress; wait for it to finish before pairing again",
+                           "409 Conflict");
+    case EqivaController::PairEnqueueResult::NeedsConfirmation:
+      return sendJsonError(req,
+                           "That lock address already has a stored credential; pass \"confirm\":true to register again and take another user slot",
+                           "409 Conflict");
+    case EqivaController::PairEnqueueResult::QueueFull:
+      return sendQueued(req, false, "Key Card rejected or worker queue full");
+    case EqivaController::PairEnqueueResult::Rejected:
+    default:
+      return sendJsonError(req, "Key Card rejected");
+  }
 }
 
 esp_err_t WebServerManager::handleEqivaSettings(httpd_req_t *req) {
@@ -4069,9 +4260,10 @@ esp_err_t WebServerManager::handleEqivaSettings(httpd_req_t *req) {
   }
 
   const char *parseError = nullptr;
-  JsonGuard body = parseJsonBody(req, parseError);
+  const char *parseStatus = "400 Bad Request";
+  JsonGuard body = parseJsonBody(req, parseError, parseStatus);
   if (!body) {
-    return sendJsonError(req, parseError);
+    return sendJsonError(req, parseError, parseStatus);
   }
 
   bool changed = false;
@@ -4091,7 +4283,8 @@ esp_err_t WebServerManager::handleEqivaSettings(httpd_req_t *req) {
   }
   const cJSON *persistent = cJSON_GetObjectItemCaseSensitive(body.get(), "persistentLink");
   if (persistent != nullptr && cJSON_IsBool(persistent)) {
-    // Diagnostic-only switch used to compare short sessions against a held link.
+    // Persisted opt-in setting: faster repeated sessions, at the cost of lock
+    // battery drain and blocking the phone app / other central connections.
     instance->m_eqivaController->setPersistentConnection(cJSON_IsTrue(persistent));
     changed = true;
   }
@@ -4135,6 +4328,7 @@ esp_err_t WebServerManager::handleEqivaSettings(httpd_req_t *req) {
           .addBool("success", true)
           .addNumber("pollIntervalSec", instance->m_eqivaController->pollInterval())
           .addBool("autoActuation", instance->m_eqivaController->autoActuation())
+          .addBool("persistentLink", after.persistentLink)
           .addString("cccdMode", eqiva::ble::cccdModeName(static_cast<eqiva::ble::CccdMode>(after.cccdMode)))
           .toStringUnformatted();
   httpd_resp_send(req, rendered.c_str(), rendered.length());
@@ -4151,9 +4345,10 @@ esp_err_t WebServerManager::handleEqivaForget(httpd_req_t *req) {
   }
 
   const char *parseError = nullptr;
-  JsonGuard body = parseJsonBody(req, parseError);
+  const char *parseStatus = "400 Bad Request";
+  JsonGuard body = parseJsonBody(req, parseError, parseStatus);
   if (!body) {
-    return sendJsonError(req, parseError);
+    return sendJsonError(req, parseError, parseStatus);
   }
   const cJSON *confirm = cJSON_GetObjectItemCaseSensitive(body.get(), "confirm");
   if (confirm == nullptr || !cJSON_IsTrue(confirm)) {

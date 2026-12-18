@@ -6,6 +6,7 @@
 #   pair-eq3.sh 'M1234567890ABK…'   pass it directly
 #   pair-eq3.sh -f card.txt     read it from a file
 #   pair-eq3.sh -y              send without the confirmation enter
+#   pair-eq3.sh -C              confirm re-registration (takes another lock user slot)
 #   pair-eq3.sh -c skip         set the CCCD experiment first (see act-eq3.sh)
 #
 # The Key Card is the whole payload from the eQ-3 app / QR code:
@@ -24,6 +25,7 @@ command -v pbpaste >/dev/null 2>&1 || true
 card=''
 card_file=''
 assume_yes=0
+confirm_reregister=0
 cccd=${EQ3_CCCD:-}
 # Hand-written rather than getopts on purpose: getopts stops at the first
 # non-option, so `pair-eq3.sh PAYLOAD -c skip` silently ignored -c and ran in the
@@ -38,6 +40,10 @@ while [ $# -gt 0 ]; do
       ;;
     -y)
       assume_yes=1
+      shift
+      ;;
+    -C)
+      confirm_reregister=1
       shift
       ;;
     -c)
@@ -126,6 +132,9 @@ fi
 # body, so a payload with odd characters still arrives intact.
 body=$(jq -Rn --arg card "$card" --arg name "${EQ3_USER:-ESP_HOMEKIT}" \
   '{card:$card,name:$name}')
+if [ "$confirm_reregister" = 1 ]; then
+  body=$(jq -c '. + {confirm:true}' <<<"$body")
+fi
 posted=$(eq3_post_json "$host" /eqiva/pair "$body") || {
   echo "FAIL the board refused the request before queuing (message above)" >&2
   eq3_record "pair result=http-refused payload=${flat:1:12}"

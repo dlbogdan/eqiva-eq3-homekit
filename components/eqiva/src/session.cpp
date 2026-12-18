@@ -50,35 +50,44 @@ std::vector<std::vector<uint8_t>> Session::pairWithCard(const AesKey &cardKey, c
     return {};
   }
 
-  // The lock protects its answer with the new key, so the session must already
-  // use it for decryption; the credential is only reported as registered once
-  // the lock answers with security.
-  m_haveCandidateKey = true;
-  m_credentials.userKey = newKey;
-
   const uint8_t userId = m_connectionInfo.userId;
   const uint16_t counter = m_localCounter;
 
-  std::vector<uint8_t> encryptedKey =
-      cryptData(std::span<const uint8_t>(newKey.data(), newKey.size()), msg::kPairingRequest, m_connectionInfo.remoteNonce,
-                counter, cardKey);
-  encryptedKey.resize(22, 0);
+  const std::optional<std::vector<uint8_t>> encryptedKey = cryptData(
+      std::span<const uint8_t>(newKey.data(), newKey.size()), msg::kPairingRequest, m_connectionInfo.remoteNonce,
+      counter, cardKey);
+  if (!encryptedKey.has_value()) {
+    return {};
+  }
+  std::vector<uint8_t> paddedKey = *encryptedKey;
+  paddedKey.resize(22, 0);
 
   std::vector<uint8_t> authInput;
   authInput.reserve(23);
   authInput.push_back(userId);
   authInput.insert(authInput.end(), newKey.begin(), newKey.end());
   authInput.resize(23, 0);
-  const AuthValue auth =
+  const std::optional<AuthValue> auth =
       computeAuthenticationValue(authInput, msg::kPairingRequest, m_connectionInfo.remoteNonce, counter, cardKey);
+  if (!auth.has_value()) {
+    return {};
+  }
 
   std::vector<uint8_t> body;
-  body.reserve(1 + encryptedKey.size() + 2 + auth.size());
+  body.reserve(1 + paddedKey.size() + 2 + auth->size());
   body.push_back(userId);
-  body.insert(body.end(), encryptedKey.begin(), encryptedKey.end());
+  body.insert(body.end(), paddedKey.begin(), paddedKey.end());
   body.push_back(static_cast<uint8_t>((counter >> 8) & 0xFFU));
   body.push_back(static_cast<uint8_t>(counter & 0xFFU));
-  body.insert(body.end(), auth.begin(), auth.end());
+  body.insert(body.end(), auth->begin(), auth->end());
+
+  // Only commit the candidate key after all encryption work succeeded: a
+  // crypto failure must not leave the session encrypting with an unconfirmed key.
+  if (!m_haveCandidateKey) {
+    m_previousCredentials = m_credentials;
+  }
+  m_haveCandidateKey = true;
+  m_credentials.userKey = newKey;
 
   // PAIRING_REQUEST is not a "secure" message id, so the counter is not
   // advanced here; the next secure message reuses it, as the references do.
@@ -101,16 +110,23 @@ std::vector<std::vector<uint8_t>> Session::sendSecure(uint8_t messageId, std::sp
   const std::vector<uint8_t> padded = padSecureBody(body);
   const uint16_t counter = m_localCounter;
 
-  std::vector<uint8_t> encrypted = cryptData(padded, messageId, m_connectionInfo.remoteNonce, counter, m_credentials.userKey);
-  const AuthValue auth =
+  const std::optional<std::vector<uint8_t>> encrypted =
+      cryptData(padded, messageId, m_connectionInfo.remoteNonce, counter, m_credentials.userKey);
+  if (!encrypted.has_value()) {
+    return {};
+  }
+  const std::optional<AuthValue> auth =
       computeAuthenticationValue(padded, messageId, m_connectionInfo.remoteNonce, counter, m_credentials.userKey);
+  if (!auth.has_value()) {
+    return {};
+  }
 
   std::vector<uint8_t> out;
-  out.reserve(encrypted.size() + 2 + auth.size());
-  out.insert(out.end(), encrypted.begin(), encrypted.end());
+  out.reserve(encrypted->size() + 2 + auth->size());
+  out.insert(out.end(), encrypted->begin(), encrypted->end());
   out.push_back(static_cast<uint8_t>((counter >> 8) & 0xFFU));
   out.push_back(static_cast<uint8_t>(counter & 0xFFU));
-  out.insert(out.end(), auth.begin(), auth.end());
+  out.insert(out.end(), auth->begin(), auth->end());
 
   ++m_localCounter;
   return framing::fragmentMessage(messageId, out);
@@ -140,34 +156,51 @@ Session::Event Session::handleSecure(uint8_t messageId, std::span<const uint8_t>
     event.detail = "security counter did not advance";
     return event;
   }
-  m_remoteCounter = counter;
 
   const std::span<const uint8_t> cipher(body.data(), plainLen);
-  const std::vector<uint8_t> plain = cryptData(cipher, messageId, m_localNonce, counter, m_credentials.userKey);
-  const AuthValue expected = computeAuthenticationValue(plain, messageId, m_localNonce, counter, m_credentials.userKey);
+  const std::optional<std::vector<uint8_t>> plain =
+      cryptData(cipher, messageId, m_localNonce, counter, m_credentials.userKey);
+  if (!plain.has_value()) {
+    event.kind = Event::Kind::SecurityFailure;
+    event.detail = "cryptographic operation failed";
+    rejectCandidate();
+    return event;
+  }
+  const std::optional<AuthValue> expected =
+      computeAuthenticationValue(*plain, messageId, m_localNonce, counter, m_credentials.userKey);
+  if (!expected.has_value()) {
+    event.kind = Event::Kind::SecurityFailure;
+    event.detail = "cryptographic operation failed";
+    rejectCandidate();
+    return event;
+  }
 
-  if (!std::equal(expected.begin(), expected.end(), receivedAuth.begin())) {
+  if (!std::equal(expected->begin(), expected->end(), receivedAuth.begin())) {
     event.kind = Event::Kind::SecurityFailure;
     event.detail = m_haveCandidateKey ? "pairing answer failed authentication" : "authentication value mismatch";
+    rejectCandidate();
     return event;
   }
 
   switch (messageId) {
     case msg::kStatusInfo: {
-      if (!message::parseStatusInfo(plain, event.status)) {
+      if (!message::parseStatusInfo(*plain, event.status)) {
         event.kind = Event::Kind::Unexpected;
         event.detail = "STATUS_INFO payload empty";
         return event;
       }
+      m_remoteCounter = counter;  // commit only after authentication and parse
       event.kind = Event::Kind::StatusInfo;
       return event;
     }
     case msg::kAnswerWithSecurity: {
-      message::parsePairAnswer(plain, true, event.pairAnswer);
+      message::parsePairAnswer(*plain, true, event.pairAnswer);
+      m_remoteCounter = counter;
       if (m_haveCandidateKey) {
         m_credentials.hasUserKey = true;
         m_credentials.userId = m_connectionInfo.userId;
         m_haveCandidateKey = false;
+        m_previousCredentials = Credentials{};
         event.newUserKey = m_credentials.userKey;
       }
       event.userId = m_credentials.userId;
@@ -175,6 +208,7 @@ Session::Event Session::handleSecure(uint8_t messageId, std::span<const uint8_t>
       return event;
     }
     case msg::kUserInfo:
+      m_remoteCounter = counter;
       event.kind = Event::Kind::UserNameAccepted;
       return event;
     default:
@@ -240,6 +274,9 @@ Session::Event Session::onMessage(uint8_t messageId, std::span<const uint8_t> bo
 
     case msg::kAnswerWithoutSecurity: {
       message::parsePairAnswer(body, false, event.pairAnswer);
+      // A rejection must not leave the candidate key installed or hasUserKey
+      // claiming a credential the lock just refused.
+      rejectCandidate();
       event.kind = Event::Kind::PairingRejected;
       return event;
     }
@@ -249,6 +286,15 @@ Session::Event Session::onMessage(uint8_t messageId, std::span<const uint8_t> bo
       event.detail = "unhandled message";
       return event;
   }
+}
+
+void Session::rejectCandidate() {
+  if (!m_haveCandidateKey) {
+    return;
+  }
+  m_credentials = m_previousCredentials;
+  m_previousCredentials = Credentials{};
+  m_haveCandidateKey = false;
 }
 
 }  // namespace eqiva

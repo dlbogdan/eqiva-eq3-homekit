@@ -15,6 +15,8 @@
 #include "EqivaRequests.hpp"
 #include "EqivaCalibration.hpp"
 #include "EqivaFollowUp.hpp"
+#include "EqivaPairingPolicy.hpp"
+#include "EqivaSnapshotState.hpp"
 #include "LockManager.hpp"
 #include "app_event_loop.hpp"
 #include "eqiva_ble/runner.hpp"
@@ -182,9 +184,25 @@ public:
     /** Read the status, publish what the lock says. */
     Status,
     Pair,
+    /** Worker-owned erase of every stored lock record, ordered with pair/status. */
+    Forget,
+    /** Worker-owned apply of a persistent-link disable requested from HTTP. */
+    LinkDrop,
   };
 
-  explicit EqivaController(EqivaStore &store);
+  enum class PairEnqueueResult : uint8_t {
+    Queued,
+    /** The card payload is invalid / has no usable address. */
+    Rejected,
+    /** A pair or forget is already queued/in progress (HTTP 409). */
+    Busy,
+    /** The address already has a pending/confirmed record; pass confirm:true. */
+    NeedsConfirmation,
+    /** Worker queue unavailable or full. */
+    QueueFull,
+  };
+
+  EqivaController(EqivaStore &store, int8_t bleTxPowerDbm);
   EqivaController(const EqivaController &) = delete;
   EqivaController &operator=(const EqivaController &) = delete;
 
@@ -213,10 +231,12 @@ public:
   uint32_t bootId() const { return m_bootId; }
   /**
    * @brief Queue a Key Card registration.
-   * @param cardKeyHex 32 hex characters recovered from the card.
+   * @param cardKeyHex full Key Card payload recovered from the card.
    * @param name user name the lock should store for this device.
+   * @param confirmed explicit server-side confirmation for re-registration of
+   *        an address that already has a pending/confirmed record.
    */
-  bool enqueuePair(const std::string &cardKeyHex, const std::string &name);
+  PairEnqueueResult enqueuePair(const std::string &cardKeyHex, const std::string &name, bool confirmed = false);
 
   /** 0 disables polling: commands only. */
   void setPollInterval(uint16_t seconds);
@@ -237,13 +257,21 @@ public:
   /**
    * @brief Erase every stored lock record and credential from NVS.
    *
-   * Needed on the bench: a registration interrupted by a board reset after the
-   * pending credential was staged leaves a record that would otherwise steer
-   * every later poll and command at a lock nobody paired.
+   * Runs on the BLE worker so it cannot race an in-flight pairing, command or
+   * status session or a queued pairing. Any queued pair is cancelled and an
+   * in-flight session is cooperatively aborted. Waits a bounded time for the
+   * worker to execute the forget and returns its real outcome.
    */
   bool forgetLocks();
 
-  /** Diagnostic mode for the milestone-1 comparison runs. */
+  /**
+   * @brief Keep the BLE link open between jobs, persisted in NVS.
+   *
+   * Off by default. Enabling it speeds up repeated sessions (~0.2 s instead of
+   * 1-5 s), but continuously drains the lock's batteries and blocks the vendor
+   * phone app (or any other central) while this board holds the lock's single
+   * connection. Disabling closes a held link at the next worker boundary.
+   */
   void setPersistentConnection(bool persistent);
 
   /** Diagnostic mode: whether a session writes the notify CCCD (see eqiva::ble). */
@@ -288,6 +316,8 @@ private:
   /** Returns false when the job must be dropped as stale. */
   bool fresh(Job &job);
   void handleJob(const Job &job);
+  /** Worker-only body of forget (store erase, request/follow-up reset, events). */
+  bool performForgetLocks();
   void applyResult(const Job &job, const eqiva::ble::Result &result);
   /**
    * @brief Publish the position the lock reported, as HomeKit understands it.
@@ -344,6 +374,8 @@ private:
   static constexpr uint32_t kFollowUpDelayMs = 5000;
   /** Bound on those follow-ups, so a lock stuck moving cannot drive constant polling. */
   static constexpr uint8_t kFollowUpMaxTries = 6;
+  /** HTTP waits at most this long for a queued forget to finish on the worker. */
+  static constexpr uint32_t kForgetWaitMs = 15000;
   static constexpr UBaseType_t kWorkerPriority = 4;
   /**
    * Worker stack, in words: 3,072 words = 12,288 bytes.
@@ -362,10 +394,13 @@ private:
 
   EqivaStore &m_store;
   const uint32_t m_bootId;
+  const int8_t m_bleTxPowerDbm;
   eqiva::ble::Runner m_runner;
   QueueHandle_t m_queue = nullptr;
   TaskHandle_t m_task = nullptr;
-  SemaphoreHandle_t m_snapMutex = nullptr;
+  SemaphoreHandle_t m_forgetDone = nullptr;
+  std::atomic<bool> m_forgetOutcome{false};
+  eqivaPolicy::PairGate m_pairGate;
   AppEventLoop::SubscriptionHandle m_hw_action_event;
 
   std::atomic<int> m_verifiedState{-1};
@@ -402,7 +437,7 @@ private:
   std::atomic<int> m_calReason {0};
   std::atomic<uint8_t> m_calUnknownReads {0};
 
-  Snapshot m_last{};
+  eqivaRuntime::SnapshotState<Snapshot> m_last;
   uint32_t m_jobsRun = 0;
   uint32_t m_jobsFailed = 0;
   /** COMMAND writes and read-suppressed writes since boot; worker task only. */

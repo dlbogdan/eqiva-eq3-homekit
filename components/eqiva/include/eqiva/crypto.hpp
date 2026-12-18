@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -47,8 +48,13 @@ std::vector<uint8_t> computeNonce(uint8_t messageId, const SessionNonce &session
  * @param securityCounter Counter used for this message.
  * @param key User key, or card key while pairing.
  */
-AuthValue computeAuthenticationValue(std::span<const uint8_t> data, uint8_t messageId, const SessionNonce &sessionNonce,
-                                     uint16_t securityCounter, const AesKey &key);
+/**
+ * @return The authentication value, or std::nullopt when the AES primitive
+ *         failed. Callers must never treat zero output as a valid value.
+ */
+std::optional<AuthValue> computeAuthenticationValue(std::span<const uint8_t> data, uint8_t messageId,
+                                                    const SessionNonce &sessionNonce, uint16_t securityCounter,
+                                                    const AesKey &key);
 
 /**
  * @brief XOR the AES keystream over a body; encrypt and decrypt are the same call.
@@ -57,8 +63,13 @@ AuthValue computeAuthenticationValue(std::span<const uint8_t> data, uint8_t mess
  * protocol block size (see padSecureBody) before encrypting, otherwise the
  * lock rejects the authentication value.
  */
-std::vector<uint8_t> cryptData(std::span<const uint8_t> data, uint8_t messageId, const SessionNonce &sessionNonce,
-                               uint16_t securityCounter, const AesKey &key);
+/**
+ * @return Encrypted/decrypted bytes, or std::nullopt when the AES primitive
+ *         failed. Never returns an all-zero buffer as if it were ciphertext.
+ */
+std::optional<std::vector<uint8_t>> cryptData(std::span<const uint8_t> data, uint8_t messageId,
+                                               const SessionNonce &sessionNonce, uint16_t securityCounter,
+                                               const AesKey &key);
 
 /**
  * @brief Pad an outgoing secure body to the protocol length class.
@@ -79,5 +90,15 @@ bool isSecureBodyLength(size_t len);
  * still gets real randomness for session nonces and new user keys.
  */
 bool fillRandom(uint8_t *out, size_t len);
+
+#ifdef EQIVA_CRYPTO_TEST_HOOK
+/**
+ * @brief Test-only fault injection for host builds.
+ *
+ * Sets how many AES block operations succeed before one fails; -1 disables
+ * injection. Only compiled into the dedicated host failure test.
+ */
+void setCryptoFaultInjectionForTest(int blocksBeforeFailure);
+#endif
 
 }  // namespace eqiva

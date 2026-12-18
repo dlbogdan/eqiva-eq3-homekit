@@ -3,17 +3,8 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "AccessCodeTable.hpp"
 #include "TLV8.h"
-
-/**
- * @brief Represents a stored access code.
- */
-struct AccessCode {
-    uint16_t id;
-    std::string code;
-    uint8_t flags;
-    uint8_t status;
-};
 
 /**
  * @class AccessCodeManager
@@ -21,7 +12,9 @@ struct AccessCode {
  *
  * Implements the Access Code control-point TLV8 protocol (LIST/READ/ADD/
  * UPDATE/REMOVE operations), persists the code list to NVS, and validates
- * codes entered on the keypad.
+ * codes entered on the keypad. Validation, ID allocation and locking live in
+ * the pure AccessCodeTable; this class owns TLV8 parsing/rendering and the NVS
+ * codec.
  */
 class AccessCodeManager {
 public:
@@ -60,23 +53,28 @@ public:
 
     /**
      * @brief Deletes all stored access codes and erases them from NVS.
+     *
+     * Erases NVS first; on failure the in-memory table is left unchanged so
+     * RAM and flash stay consistent. Returns whether the purge succeeded.
      */
-    void purge_codes();
+    bool purge_codes();
+
+    /**
+     * @brief Erase the persisted access-code blob without a live manager.
+     *
+     * Used on unpair paths (last HomeKit controller removed, /reset_hk_pair)
+     * where the keypad may be disabled and no AccessCodeManager exists.
+     */
+    static bool erasePersistedCodes();
 
     // Configured constraints (exposed for the supported-configuration characteristic)
-    uint8_t minCodeLength() const { return min_code_length; }
-    uint8_t maxCodeLength() const { return max_code_length; }
-    uint8_t maxCodes() const { return max_access_codes; }
+    uint8_t minCodeLength() const { return table_.minLength(); }
+    uint8_t maxCodeLength() const { return table_.maxLength(); }
+    uint8_t maxCodes() const { return table_.maxCodes(); }
 
 private:
-    const char* TAG = "AccessCodeManager";
-    uint8_t min_code_length;
-    uint8_t max_code_length;
-    uint8_t max_access_codes;
-    std::vector<AccessCode> access_codes;
-    uint16_t next_id = 1; // Keep track of the next available ID
-    const char* nvs_namespace = "acc_codes";
-    const char* nvs_key = "access_codes";
+    static constexpr const char* TAG = "AccessCodeManager";
+    AccessCodeTable table_;
 
     // --- Operation handlers ---
     std::vector<uint8_t> list_codes(TLV8& response);
@@ -84,12 +82,6 @@ private:
     std::vector<uint8_t> add_code(TLV8& request, TLV8& response);
     std::vector<uint8_t> remove_code(TLV8& request, TLV8& response);
     std::vector<uint8_t> update_code(TLV8& request, TLV8& response);
-
-    /**
-     * @brief Validates a code against the supported configuration constraints.
-     * @return STATUS_SUCCESS, or the first matching validation failure status.
-     */
-    uint8_t validate_constraints(const std::string& code);
 
     // --- Helper functions ---
     /**
@@ -100,17 +92,10 @@ private:
     TLV8 build_code_response_fragment(const AccessCode& code);
 
     /**
-     * @brief Finds an access code by its 1-based identifier.
-     * @param id The identifier to search for.
-     * @return A pointer to the AccessCode if found, otherwise nullptr.
-     */
-    AccessCode* find_code_by_id(uint16_t id);
-
-    /**
-     * @brief Saves the current list of access codes to NVS.
+     * @brief Saves a snapshot of the access-code list to NVS.
      * @return true on success, false on failure.
      */
-    bool save_codes();
+    bool save_codes(const std::vector<AccessCode>& codes);
 
     /**
      * @brief Extracts an identifier from a request fragment, accepting 1- or 2-byte encodings.

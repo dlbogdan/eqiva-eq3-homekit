@@ -603,7 +603,7 @@ static void start_setup_ap(void *)
   uint8_t mac[6];
   esp_read_mac(mac, ESP_MAC_BT);
   const std::string macStr = fmt::format("HK_{:02X}{:02X}{:02X}{:02X}", mac[2], mac[3], mac[4], mac[5]);
-  auto misc = configManager.getConfig<espConfig::misc_config_t>();
+  auto misc = configManager.snapshot<espConfig::misc_config_t>();
   // Channel chosen by listening, WPA2, HT20: see pick_setup_ap_channel().
   const uint8_t apChannel = pick_setup_ap_channel();
   // scanNetworks enables STA. Keep an existing LAN connection, otherwise let
@@ -716,7 +716,7 @@ static void request_setup_ap(const char *reason, const bool raisedByWatchdog)
  */
 static void wifi_loss_watchdog_tick(void)
 {
-  const auto &misc = configManager.getConfig<espConfig::misc_config_t>();
+  const auto misc = configManager.snapshot<espConfig::misc_config_t>();
   const uint32_t now = now_ms();
   const wifi_loss::Decision decision = wifi_loss::decide({
       .featureEnabled = misc.apOnWifiLossEnabled,
@@ -747,7 +747,7 @@ static void portal_watchdog_tick(void)
   if (!s_portalUp.load()) {
     return;   // no portal of ours is up; the ordinary loop carries on
   }
-  const auto &misc = configManager.getConfig<espConfig::misc_config_t>();
+  const auto misc = configManager.snapshot<espConfig::misc_config_t>();
   const uint32_t now = now_ms();
 
   // First pass over the decision, with only the facts that cost nothing to read. The
@@ -1037,21 +1037,21 @@ void setup() {
   }
 
   configManager.begin();
+  const espConfig::misc_config_t miscConfig = configManager.snapshot<espConfig::misc_config_t>();
   // EQIVA: the store loads before the controller starts, so the very first
   // hardware action can already use a stored credential. begin() also brings up
   // the NimBLE host and subscribes to hardware actions.
   eqivaStore.begin();
-  eqivaController = std::make_unique<EqivaController>(eqivaStore);
+  eqivaController = std::make_unique<EqivaController>(eqivaStore, miscConfig.bleTxPowerDbm);
   eqivaController->begin();
-  hardwareManager = std::make_unique<HardwareManager>(configManager.getConfig<espConfig::actions_config_t>());
-  lockManager = std::make_unique<LockManager>(configManager.getConfig<espConfig::misc_config_t>(), configManager.getConfig<espConfig::actions_config_t>());
+  hardwareManager = std::make_unique<HardwareManager>(configManager);
+  lockManager = std::make_unique<LockManager>(configManager);
   lockManager->setEqivaController(eqivaController.get());
   mqttManager = std::make_unique<MqttManager>(configManager, *lockManager);
   // The MQTT bridge answers a reconnecting broker with the position the lock layer
   // verified, which is the only position this board has evidence for.
   mqttManager->setEqivaController(eqivaController.get());
   homekitLock = std::make_unique<HomeKitLock>(lambda, *lockManager, configManager, readerDataManager);
-  espConfig::misc_config_t miscConfig = configManager.getConfig<espConfig::misc_config_t>();
   static const char* TAG = "Main";
   if(miscConfig.nfcPinsPreset != PIN_UNSET){
     ESP_LOGI(TAG, "NFC GPIO pins preset: %s", nfcGpioPinsPresets[miscConfig.nfcPinsPreset].name);

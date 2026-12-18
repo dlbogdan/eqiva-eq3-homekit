@@ -1,6 +1,8 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "config.hpp"
+#include "ConfigManager.hpp"
+#include "HardwarePolicy.hpp"
 #include "LockManager.hpp"
 #include "EqivaController.hpp"
 #include "HardwareManager.hpp"
@@ -15,13 +17,11 @@ const char* LockManager::TAG = "LockManager";
  * subscriptions for lock state updates and NFC events, and creates the momentary-state
  * timer used to revert temporary unlocks.
  *
- * @param miscConfig Configuration controlling NFC behavior, momentary timeout, and high-level lock flags
- *                   (for example: lockAlwaysUnlock, lockAlwaysLock, and HK-related GPIO settings).
- * @param actionsConfig Configuration defining which sources can trigger momentary unlocks and related action masks/timeouts.
+ * @param configManager Source of snapshots for NFC behavior, momentary timeout, high-level lock
+ *                      flags and which sources can trigger momentary unlocks.
  */
-LockManager::LockManager(const espConfig::misc_config_t& miscConfig, const espConfig::actions_config_t& actionsConfig)
-    : m_miscConfig(miscConfig),
-      m_actionsConfig(actionsConfig),
+LockManager::LockManager(ConfigManager& configManager)
+    : m_configManager(configManager),
       m_currentState(lockStates::LOCKED),
       m_targetState(lockStates::LOCKED)
 {
@@ -98,9 +98,10 @@ void LockManager::begin() {
         EventHKTap s = alpaca::deserialize<EventHKTap>(nfc_event.data, ec);
         if (!ec) {
           if (s.status) {
-            if (m_miscConfig.lockAlwaysUnlock) {
+            const auto miscConfig = m_configManager.snapshot<espConfig::misc_config_t>();
+            if (miscConfig.lockAlwaysUnlock) {
               requestTargetState(lockStates::UNLOCKED, Source::NFC);
-            } else if (m_miscConfig.lockAlwaysLock) {
+            } else if (miscConfig.lockAlwaysLock) {
               requestTargetState(lockStates::LOCKED, Source::NFC);
             } else {
               int newState = (m_currentState == lockStates::LOCKED) ? lockStates::UNLOCKED : lockStates::LOCKED;
@@ -143,16 +144,17 @@ bool LockManager::isActuating() const {
 }
 
 void LockManager::startMomentaryTimerIfNeeded(Source source) {
+    if (m_targetState != lockStates::UNLOCKED) {
+        return;
+    }
+    const auto actionsConfig = m_configManager.snapshot<espConfig::actions_config_t>();
     // The momentary re-lock is a GPIO action feature: it exists to pulse an output back
-    // to its resting level. With no action pin configured (`gpioActionPin` 255) the OR of
-    // the two is 255 and no source qualifies, which is the honest answer. The
+    // to its resting level. With no action pin configured (`gpioActionPin` 255) no source
+    // qualifies, which is the honest answer. The sentinel is checked explicitly instead
+    // of OR-ing it with the flags, which an odd pin number could collide with. The
     // dummy-switch flag used to override exactly that and re-lock the *state* on a timer
     // with nothing behind it - and a board whose bolt is read from hardware must not move
     // a wanted state on a timer either.
-    uint8_t momentarySources = ((m_actionsConfig.gpioActionMomentaryEnabled |
-                                 m_actionsConfig.gpioActionPin) == 255)
-                                   ? 0
-                                   : m_actionsConfig.gpioActionMomentaryEnabled;
     uint8_t sourceMask = 0;                                   
     switch (source) {
       case LockManager::HOMEKIT:
@@ -164,9 +166,10 @@ void LockManager::startMomentaryTimerIfNeeded(Source source) {
       default:
           break;
     }
-    bool isMomentarySource = ((sourceMask & momentarySources) != 0);
+    const bool isMomentarySource = hardwarePolicy::momentaryActiveForSource(
+        actionsConfig.gpioActionPin, actionsConfig.gpioActionMomentaryEnabled, sourceMask);
 
-    if (m_targetState == lockStates::UNLOCKED && isMomentarySource) {
+    if (isMomentarySource) {
         if (!momentaryStateTimer) {
             ESP_LOGE(TAG, "Cannot start momentary unlock timer: timer was not created.");
             return;
@@ -176,9 +179,9 @@ void LockManager::startMomentaryTimerIfNeeded(Source source) {
         }
         ESP_LOGI(TAG,
                  "Starting momentary unlock timer for %d ms from source %d.",
-                 m_actionsConfig.gpioActionMomentaryTimeout,
+                 actionsConfig.gpioActionMomentaryTimeout,
                  static_cast<int>(source));
-        esp_err_t err = esp_timer_start_once(momentaryStateTimer, m_actionsConfig.gpioActionMomentaryTimeout * 1000);
+        esp_err_t err = esp_timer_start_once(momentaryStateTimer, actionsConfig.gpioActionMomentaryTimeout * 1000);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "Failed to start momentary unlock timer: %s", esp_err_to_name(err));
         }
@@ -288,7 +291,10 @@ void LockManager::setTargetState(uint8_t state, Source source) {
     };
     std::array<uint8_t, sizeof(EventLockState)> d{};
     size_t d_len = alpaca::serialize(s, d);
-    if ((source == NFC && m_actionsConfig.hkGpioControlledState) || source != NFC) {
+    const bool publishHardwareAction =
+        source != NFC ||
+        m_configManager.snapshot<espConfig::actions_config_t>().hkGpioControlledState;
+    if (publishHardwareAction) {
       AppEventLoop::publish(HW_EVENT, HW_ACTION, d.data(), d_len);
     }
     AppEventLoop::publish(LOCK_EVENT, LOCK_STATE_CHANGED, d.data(), d_len);

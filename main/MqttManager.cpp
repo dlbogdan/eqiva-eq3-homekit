@@ -27,10 +27,10 @@ const char* MqttManager::TAG = "MqttManager";
  * @param configManager Source of runtime configuration values used to initialize the MQTT manager.
  */
 MqttManager::MqttManager(const ConfigManager& configManager, LockManager& lockManager)
-    : m_mqttConfig(configManager.getConfig<espConfig::mqttConfig_t>()),
+    : m_mqttConfig(configManager.snapshot<espConfig::mqttConfig_t>()),
       m_mqttSslConfig(configManager.getMqttSslConfig()),
       m_client(nullptr),
-      device_name(configManager.getConfig<espConfig::misc_config_t>().deviceName),
+      device_name(configManager.snapshot<espConfig::misc_config_t>().deviceName),
       m_sslConfigured(false), m_lockManager(lockManager)
 {
 }
@@ -60,7 +60,7 @@ void MqttManager::end() {
         esp_mqtt_client_stop(m_client);
         esp_mqtt_client_destroy(m_client);
         m_client = nullptr;
-        m_isConnected = false;
+        m_status.setConnected(false);
         ESP_LOGI(TAG, "MQTT client stopped");
     }
 }
@@ -254,13 +254,13 @@ void MqttManager::onMqttEvent(esp_event_base_t base, int32_t event_id, void* eve
     switch (event->event_id) {
         case MQTT_EVENT_CONNECTED:
             ESP_LOGI(TAG, "MQTT_EVENT_CONNECTED: Connection established successfully");
-            m_isConnected = true;
+            m_status.setConnected(true);
             publishMqttStatus(true, MqttErrorCode::NONE);
             onConnected();
             break;
         case MQTT_EVENT_DISCONNECTED:
             ESP_LOGW(TAG, "MQTT_EVENT_DISCONNECTED: Client disconnected from broker");
-            m_isConnected = false;
+            m_status.setConnected(false);
             publishMqttStatus(false, MqttErrorCode::NONE);
             break;
         case MQTT_EVENT_SUBSCRIBED:
@@ -351,7 +351,7 @@ void MqttManager::onMqttEvent(esp_event_base_t base, int32_t event_id, void* eve
  * The retained presence message is published to the configured LWT topic with QoS 1. Subscriptions include lock state/command topics and the battery level command topic; the custom lock state command topic is subscribed only when custom states are enabled. If Home Assistant discovery is enabled in configuration, discovery payloads are published.
  */
 void MqttManager::onConnected() {
-    m_isConnected = true;
+    m_status.setConnected(true);
 
     publish(m_mqttConfig.lwtTopic, "online", 1, true);
 
@@ -423,8 +423,9 @@ void MqttManager::answerStateQuery() {
     // Unconditional, whatever was published before this connect: a broker that came
     // back holds nothing, so the cache of "what the broker was last told" starts over
     // here rather than suppressing the answer.
-    m_lastStatePayload = std::to_string(code);
-    publish(m_mqttConfig.lockStateTopic, m_lastStatePayload, 0, true);
+    m_status.publishStateUnconditional(std::to_string(code), [&](const std::string &payload) {
+        publish(m_mqttConfig.lockStateTopic, payload, 0, true);
+    });
     const std::string age = snap.verifiedAgeMs == UINT32_MAX
                                 ? std::string("never")
                                 : std::to_string(snap.verifiedAgeMs / 1000) + "s";
@@ -665,9 +666,9 @@ void MqttManager::publishLockState(const int currentState, const int targetState
     // MQTT entity sets `_attr_force_update = False`). So the number is sent only when it
     // differs; what refreshes the house's idea of *when* the position was read is the
     // diagnostics payload below, whose attributes change every read.
-    if (stateStr != m_lastStatePayload) {
-        m_lastStatePayload = stateStr;
-        publish(m_mqttConfig.lockStateTopic, stateStr, 0, true);
+    if (m_status.publishStateIfChanged(stateStr, [&](const std::string &payload) {
+            publish(m_mqttConfig.lockStateTopic, payload, 0, true);
+        })) {
         // Logged because the state topic is the only thing Home Assistant looks at, and
         // a QoS 0 publish leaves no other trace: when the house disagrees with the board,
         // this is the line that says whether the board ever said otherwise.
@@ -943,11 +944,10 @@ void MqttManager::setEqivaController(EqivaController *controller) {
 }
 
 bool MqttManager::isConnected() const {
-    return m_isConnected;
+    return m_status.connected();
 }
 
 void MqttManager::publishMqttStatus(bool connected, MqttErrorCode errorCode, const std::string& errorMessage) {
-    m_lastErrorCode = errorCode;
-    m_lastErrorMessage = errorMessage;
+    m_status.setError(static_cast<uint8_t>(errorCode), errorMessage);
     ESP_LOGD(TAG, "Updated MQTT status: connected=%s, errorCode=%d", connected ? "true" : "false", static_cast<uint8_t>(errorCode));
 }

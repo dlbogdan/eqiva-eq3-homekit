@@ -39,6 +39,58 @@ if(GIT_COMMIT_HASH)
 endif()
 idf_build_set_property(MINIMAL_BUILD ON)
 project(HomeKey-ESP32)
+
+# Link-time optimization for the application-owned components only. IDF,
+# precompiled radio libraries and components with custom linker placement
+# (panic_box, NVS early init) are deliberately left out: LTO renames/merges
+# sections and would defeat their linker-script and --wrap hooks. fmt is a
+# dependency target rather than an IDF component, hence the separate entry.
+#
+# This is the same flag set as managed_components/espressif__cmake_utilities'
+# cu_gcc_lto_set(), applied directly: its check_ipo_supported() try_compile runs
+# with IDF's relative @/cxxflags response file and fails to resolve it, even
+# though the toolchain itself supports -flto (verified directly with gcc).
+if(CONFIG_CU_GCC_LTO_ENABLE)
+    set(EQIVA_LTO_COMPILE_OPTIONS
+        "-flto=auto"
+        "-ffat-lto-objects"
+        "-flto-compression-level=9")
+    set(EQIVA_LTO_LINK_OPTIONS
+        "-flto"
+        "-fuse-linker-plugin"
+        "-ffat-lto-objects"
+        "-flto-partition=max")
+
+    foreach(component IN ITEMS
+            main
+            DigitalDoorKey
+            HomeSpan
+            dns_server
+            eqiva
+            eqiva_ble
+            loggable
+            loggable_espidf
+            pn532_cxx
+            pn532_hal
+            pn7160)
+        idf_component_get_property(component_lib ${component} COMPONENT_LIB)
+        if(NOT component_lib)
+            message(FATAL_ERROR "LTO: no component library for '${component}'")
+        endif()
+        target_compile_options(${component_lib} PRIVATE ${EQIVA_LTO_COMPILE_OPTIONS})
+    endforeach()
+    target_compile_options(fmt PRIVATE ${EQIVA_LTO_COMPILE_OPTIONS})
+
+    # Archives need the LTO plugin-aware wrappers for fat LTO objects.
+    if(CMAKE_C_COMPILER_AR)
+        set(CMAKE_AR "${CMAKE_C_COMPILER_AR}")
+        string(REPLACE "gcc-ar" "gcc-ranlib" _eqiva_lto_ranlib "${CMAKE_C_COMPILER_AR}")
+        if(EXISTS "${_eqiva_lto_ranlib}")
+            set(CMAKE_RANLIB "${_eqiva_lto_ranlib}")
+        endif()
+    endif()
+    target_link_libraries(${project_elf} PRIVATE ${EQIVA_LTO_LINK_OPTIONS})
+endif()
 idf_build_get_property(IDF_TARGET IDF_TARGET)
 if(NOT IDF_TARGET STREQUAL "esp32" AND CONFIG_ARDUINO_USE_USB_JTAG STREQUAL "y")
 idf_build_set_property(COMPILE_OPTIONS "-DARDUINO_USB_CDC_ON_BOOT" APPEND)

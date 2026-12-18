@@ -56,7 +56,14 @@ Clone the project locally. Git must have access to the private
 
 3. **Test your changes**:
    - For ESP32 firmware: `idf.py build && idf.py flash monitor`
-   - For web interface: `cd data && bun run dev`
+   - For the web interface: `cd data && bun run dev`
+   - Host suites (no board needed): `cmake -S test/host -B build-host && cmake --build build-host && ctest --test-dir build-host --output-on-failure` (configure with `-DEQIVA_HOST_TSAN=ON` to build the TSan targets; run those with `setarch "$(uname -m)" -R ctest --test-dir build-host -R _tsan_ --output-on-failure` on kernels where TSan needs ASLR disabled)
+   - DDK host tests: `cmake -S components/DigitalDoorKey/tests -B build-ddk -DCMAKE_BUILD_TYPE=Release && cmake --build build-ddk --parallel && ctest --test-dir build-ddk --output-on-failure -E '^aliro_ble_flow_test$'` (the excluded test has a pre-existing timing-sensitive failure noted in `UPSTREAM_PR_DRAFTS.md`; CI runs the same subset)
+   - Web checks: `cd data && bun install --frozen-lockfile && cd .. && ./scripts/check-web-eq3.sh`
+
+   CI runs the host, DDK host and web suites on every PR (`host-checks` in
+   `.github/workflows/host-checks.yml`, called from `pr.yml`/`esp32.yml`); these jobs,
+   the firmware build matrix and the LittleFS build are required checks before merge.
 
 4. **Commit your changes**:
    ```bash

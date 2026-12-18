@@ -128,8 +128,23 @@ public:
      * survives the upgrade.
      */
     uint8_t autoActuation = 0;
-    uint8_t reserved[1] = {};
+    /**
+     * Keep the BLE link open between jobs instead of closing it at the end of
+     * each session. Off by default. It makes repeated reads/commands much faster
+     * (~0.2 s instead of 1-5 s on the measured lock), but it has two hard costs
+     * the UI warns about before enabling it:
+     *  - the lock's radio stays connected continuously, draining its batteries;
+     *  - the lock accepts only one BLE central at a time, so while this board
+     *    holds the link the vendor phone app (and any other controller) cannot
+     *    connect to control the door.
+     *
+     * This byte used to be reserved and was zero, so records written by the
+     * previous firmware load it as off; kVersion stays 1 so pollIntervalSec and
+     * autoActuation survive the upgrade.
+     */
+    uint8_t persistentLink = 0;
   };
+  static_assert(sizeof(Settings) == 8, "NVS Settings layout must stay stable across firmware upgrades");
 
   static constexpr size_t kMaxLocks = 4;
 
@@ -176,13 +191,17 @@ private:
   static constexpr const char *kNamespace = "eqiva_locks";
 
   bool openIfNeeded();
+  void abortTransactionLocked();
   bool loadLocked();
-  bool writeCountLocked();
-  bool writeRecordLocked(size_t index);
+  // NVS transaction staging: set/erase operations mutate the handle's working
+  // state; a single commit at the end of a public mutation makes it durable.
+  bool stageCountLocked();
+  bool stageRecordLocked(size_t index);
+  bool commitLocked();
   // Slot state in the shape the pairing-slot policy reasons about (PairingSlots.hpp);
   // taken under m_mutex, so the decision and the write see the same store.
   std::vector<eqiva::store::SlotFacts> slotFactsLocked() const;
-  void compactLocked();
+  bool compactLocked();
 
   mutable SemaphoreHandle_t m_mutex = nullptr;
   nvs_handle_t m_handle = 0;

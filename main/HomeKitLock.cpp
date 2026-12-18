@@ -14,6 +14,7 @@
 #include "HomeSpan.h"
 #include "LockManager.hpp"
 #include "ConfigManager.hpp"
+#include "IssuerSync.hpp"
 #include "ReaderDataManager.hpp"
 #include "AccessCodeManager.hpp"
 #include "KeypadManager.hpp"
@@ -96,7 +97,7 @@ HomeKitLock::HomeKitLock(std::function<void(int)> &conn_cb, LockManager& lockMan
  * unlock through the internal lock-state event.
  */
 void HomeKitLock::initKeypad() {
-    const auto& miscConfig = m_configManager.getConfig<espConfig::misc_config_t>();
+    const auto miscConfig = m_configManager.snapshot<espConfig::misc_config_t>();
     if (!miscConfig.keypadEnabled) {
         return;
     }
@@ -140,7 +141,7 @@ void HomeKitLock::initKeypad() {
  * observable behaviours.
  */
 void HomeKitLock::initializeETH() {
-  const auto& miscConfig = m_configManager.getConfig<espConfig::misc_config_t>();
+  const auto miscConfig = m_configManager.snapshot<espConfig::misc_config_t>();
   EthernetDriver::start(miscConfig);
 }
 /**
@@ -156,10 +157,14 @@ void HomeKitLock::begin() {
         std::error_code ec;
         EventLockState s = alpaca::deserialize<EventLockState>(payload, ec);
         if(ec) { ESP_LOGE(TAG, "Failed to deserialize EventLockState event: %s", ec.message().c_str()); return; }
-        ESP_LOGI(TAG, "Received lock state event: %d -> %d", m_lockTargetState->getVal(), s.targetState);
+        if (m_lockTargetState) {
+            ESP_LOGI(TAG, "Received lock state event: %d -> %d", m_lockTargetState->getVal(), s.targetState);
+        } else {
+            ESP_LOGI(TAG, "Received lock state event before HomeKit services are ready (target: %d)", s.targetState);
+        }
         updateLockState(s.currentState, m_lockManager.effectiveTarget(s.targetState));
     });
-    const auto& miscConfig = m_configManager.getConfig<espConfig::misc_config_t>();
+    const auto miscConfig = m_configManager.snapshot<espConfig::misc_config_t>();
     const auto& app_version = esp_app_get_description()->version;
     ESP_LOGI(TAG, "Starting HomeSpan setup...");
 
@@ -276,8 +281,11 @@ void HomeKitLock::begin() {
  */
 void HomeKitLock::setupDebugCommands() {
     new SpanUserCommand('D', "Delete Home Key Data", [](const char* c) {
-        s_instance->m_readerDataManager.deleteAllReaderData();
-        ESP_LOGI(TAG, "HomeKey Reader Data deleted.");
+        if (s_instance->m_readerDataManager.deleteAllReaderData()) {
+            ESP_LOGI(TAG, "HomeKey Reader Data deleted.");
+        } else {
+            ESP_LOGE(TAG, "Failed to delete HomeKey Reader Data.");
+        }
     });
 
     new SpanUserCommand('L', "Set Log Level", [](const char *buf){
@@ -358,7 +366,7 @@ void HomeKitLock::setupDebugCommands() {
     });
 
     new SpanUserCommand('P', "Print Issuers", [](const char* c) {
-        const auto& issuers = s_instance->m_readerDataManager.issuers();
+        const auto issuers = s_instance->m_readerDataManager.issuersSnapshot();
         ESP_LOGI(TAG, "--- Registered HomeKey Issuers ---");
         if (issuers.empty()) {
             ESP_LOGI(TAG, "None");
@@ -401,10 +409,10 @@ void HomeKitLock::updateLockState(int currentState, int targetState) {
     if (!current_valid || !target_valid) {
         ESP_LOGW(TAG, "Ignoring out-of-range lock state for HomeKit (c:%d t:%d)", currentState, targetState);
     }
-    if (current_valid && m_lockCurrentState->getNewVal() != currentState) {
+    if (current_valid && m_lockCurrentState && m_lockCurrentState->getNewVal() != currentState) {
         m_lockCurrentState->setVal(currentState);
     }
-    if (target_valid && m_lockTargetState->getNewVal() != targetState) {
+    if (target_valid && m_lockTargetState && m_lockTargetState->getNewVal() != targetState) {
         m_lockTargetState->setVal(targetState);
     }
 }
@@ -465,14 +473,27 @@ void HomeKitLock::apStarted() {
  * Side effects: may delete reader data, add or remove issuer entries, and write data to NVS; logs
  * success or failure.
  */
+void HomeKitLock::wipeAccessCodes() {
+    // The access-code wipe must not depend on the optional keypad having been
+    // enabled at boot: otherwise old PINs stay in NVS and work as soon as the
+    // keypad is enabled later.
+    if (!AccessCodeManager::erasePersistedCodes()) {
+        ESP_LOGE(TAG, "Failed to wipe persisted access codes during unpair/reset.");
+    }
+    if (s_instance && s_instance->m_accessCodeManager &&
+        !s_instance->m_accessCodeManager->purge_codes()) {
+        ESP_LOGE(TAG, "Failed to clear live access codes during unpair/reset.");
+    }
+}
+
 void HomeKitLock::controllerCallback() {
     ESP_LOGI(TAG, "HomeKit controller list changed.");
     if (HAPClient::nAdminControllers() == 0) {
         ESP_LOGW(TAG, "Last controller unpaired. Wiping HomeKey data.");
-        m_readerDataManager.deleteAllReaderData();
-        if (m_accessCodeManager) {
-            m_accessCodeManager->purge_codes();
+        if (!m_readerDataManager.deleteAllReaderData()) {
+            ESP_LOGE(TAG, "Failed to wipe HomeKey data after last controller unpaired.");
         }
+        wipeAccessCodes();
         return;
     }
 
@@ -490,26 +511,26 @@ void HomeKitLock::controllerCallback() {
         }
     }
 
-    // Remove any stored issuers that no longer correspond to a paired controller.
-    // Iterate over a snapshot copy since removeIssuerIfItExists locks internally
-    // and may mutate the manager's live issuer list.
-    auto readerDataSnapshot = m_readerDataManager.issuers();
-    for (const auto& issuer : readerDataSnapshot) {
-        bool stillPaired = std::any_of(currentIssuerIds.begin(), currentIssuerIds.end(),
-            [&issuer](const std::vector<uint8_t>& id) {
-                return issuer.id.size() == id.size() &&
-                       std::equal(issuer.id.begin(), issuer.id.end(), id.begin());
-            });
-        if (!stillPaired) {
-            if (m_readerDataManager.removeIssuerIfExists(issuer.id)) {
-                ESP_LOGI(TAG, "Controller unpaired, issuer removed.");
-                dataChanged = true;
-            }
+    // Remove stored issuers that no longer correspond to a paired controller.
+    // Work from copied IDs (never a live span) so removals cannot invalidate
+    // the iteration, then serialize one save after all mutations.
+    const auto snapshot = m_readerDataManager.snapshot();
+    std::vector<issuerSync::IssuerId> storedIssuerIds;
+    storedIssuerIds.reserve(snapshot.issuers.size());
+    for (const auto& issuer : snapshot.issuers) {
+        storedIssuerIds.push_back(issuer.id);
+    }
+    for (const auto& issuerId : issuerSync::issuersToRemove(currentIssuerIds, storedIssuerIds)) {
+        if (m_readerDataManager.removeIssuerIfExists(issuerId)) {
+            ESP_LOGI(TAG, "Controller unpaired, issuer removed.");
+            dataChanged = true;
         }
     }
 
     if (dataChanged) {
         ESP_LOGI(TAG, "Issuer list changed, saving reader data to NVS.");
-        m_readerDataManager.save();
+        if (!m_readerDataManager.save()) {
+            ESP_LOGE(TAG, "Failed to save reader data after controller list change.");
+        }
     }
 }

@@ -3,6 +3,7 @@
 #include "HomeKitLock.hpp"
 #include "LockManager.hpp"
 #include "ReaderDataManager.hpp"
+#include "SnapshotCredentialStore.hpp"
 #include "AccessCodeManager.hpp"
 #include "esp_mac.h"
 #include "HK_HomeKit.h"
@@ -168,7 +169,10 @@ boolean HomeKitLock::NFCAccessService::update() {
 
     auto remove_key_cb = [this]() { return m_readerDataManager.eraseReaderKey(); };
 
-    HK_HomeKit hkCtx(m_readerDataManager, remove_key_cb, tlvData);
+    // Run the provisioning transaction against a session-owned snapshot; its
+    // save() merges changes back into the live store under lock.
+    SnapshotCredentialStore storeSnapshot(m_readerDataManager);
+    HK_HomeKit hkCtx(storeSnapshot, remove_key_cb, tlvData);
     std::vector<uint8_t> result = hkCtx.processResult();
 
     TLV8 res(NULL, 0);

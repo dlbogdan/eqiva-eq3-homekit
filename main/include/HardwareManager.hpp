@@ -4,6 +4,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <map>
@@ -27,7 +28,7 @@ public:
      * @brief Constructs the HardwareManager.
      * @param configManager Reference to the application configuration manager.
      */
-    HardwareManager(const espConfig::actions_config_t &);
+    HardwareManager(ConfigManager &);
     /**
  * @brief Unsubscribes the manager's event listeners from the global EventBus.
  *
@@ -107,27 +108,29 @@ private:
 
     static void handleTimer(void *instance);
     
+    espConfig::actions_config_t actionsConfig() const;
+
     // --- Member Variables ---
-    const espConfig::actions_config_t& m_miscConfig;
+    ConfigManager& m_configManager;
 
     Pixel* m_pixel = nullptr;
   
-    esp_timer_handle_t m_gpioSuccessTimer;
-    esp_timer_handle_t m_gpioFailTimer;
-    esp_timer_handle_t m_tagEventTimer;
-    esp_timer_handle_t m_pixelSuccessTimer;
-    esp_timer_handle_t m_pixelFailTimer;
-    esp_timer_handle_t m_pixelTagEventTimer;
-    esp_timer_handle_t m_altActionTimer;
-    esp_timer_handle_t m_altActionInitTimer;
+    esp_timer_handle_t m_gpioSuccessTimer = nullptr;
+    esp_timer_handle_t m_gpioFailTimer = nullptr;
+    esp_timer_handle_t m_tagEventTimer = nullptr;
+    esp_timer_handle_t m_pixelSuccessTimer = nullptr;
+    esp_timer_handle_t m_pixelFailTimer = nullptr;
+    esp_timer_handle_t m_pixelTagEventTimer = nullptr;
+    esp_timer_handle_t m_altActionTimer = nullptr;
+    esp_timer_handle_t m_altActionInitTimer = nullptr;
 
-    TaskHandle_t m_hwEventTaskHandle;
-    QueueHandle_t m_hwEventQueue;
+    TaskHandle_t m_hwEventTaskHandle = nullptr;
+    QueueHandle_t m_hwEventQueue = nullptr;
 
     TaskHandle_t m_initiatorTaskHandle = nullptr;
     QueueHandle_t m_initiatorQueue = nullptr;
 
-    bool m_altActionArmed = false;
+    std::atomic<bool> m_altActionArmed{false};
 
     // Timer contexts (non-static to handle re-initialization correctly)
     TimerContext m_gpioS_context;
@@ -177,5 +180,8 @@ private:
     static bool live(const std::expected<GPIOAllocator::GPIOLease, GPIOAllocator::GPIOAllocatorError>& e) {
       return e.has_value() && e->valid();
     }
-    bool isr_service_installed;
+    bool isr_service_installed = false;
+
+    bool ensureInitiatorTask();
+    bool startTimerOnce(esp_timer_handle_t timer, uint64_t delay_us, const char *name);
 };

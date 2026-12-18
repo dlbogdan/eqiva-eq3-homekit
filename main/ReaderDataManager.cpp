@@ -1,5 +1,6 @@
 #include "ReaderDataManager.hpp"
 #include <algorithm>
+#include <cstring>
 #include <esp_log.h>
 #include <map>
 #include <nvs_flash.h>
@@ -172,6 +173,73 @@ void unpack_all(msgpack_object obj, ddk::ReaderIdentity& identity,
     }
 }
 
+
+bool bytesEqual(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    return a == b;
+}
+
+bool readerIdentityEqual(const ddk::ReaderIdentity& a, const ddk::ReaderIdentity& b) {
+    return bytesEqual(a.private_key, b.private_key) &&
+           bytesEqual(a.public_key, b.public_key) &&
+           bytesEqual(a.public_key_x, b.public_key_x) &&
+           bytesEqual(a.group_identifier, b.group_identifier) &&
+           bytesEqual(a.sub_identifier, b.sub_identifier) &&
+           a.certificate == b.certificate;
+}
+
+bool aliroEndpointDataEqual(const ddk::AliroEndpointData& a,
+                            const ddk::AliroEndpointData& b) {
+    return bytesEqual(a.key_slot, b.key_slot) &&
+           a.signaling_bitmask == b.signaling_bitmask &&
+           bytesEqual(a.credential_signed_timestamp, b.credential_signed_timestamp) &&
+           bytesEqual(a.revocation_signed_timestamp, b.revocation_signed_timestamp) &&
+           a.documents == b.documents &&
+           a.last_flow == b.last_flow;
+}
+
+bool endpointEqual(const ddk::Endpoint& a, const ddk::Endpoint& b) {
+    return bytesEqual(a.id, b.id) &&
+           bytesEqual(a.public_key, b.public_key) &&
+           bytesEqual(a.public_key_x, b.public_key_x) &&
+           bytesEqual(a.persistent_key, b.persistent_key) &&
+           a.used_at == b.used_at &&
+           a.counter == b.counter &&
+           a.key_type == b.key_type &&
+           aliroEndpointDataEqual(a.aliro, b.aliro);
+}
+
+const ddk::Issuer* findIssuer(const std::vector<ddk::Issuer>& issuers,
+                              const std::vector<uint8_t>& id) {
+    for (const auto& issuer : issuers) {
+        if (issuer.id == id) return &issuer;
+    }
+    return nullptr;
+}
+
+ddk::Issuer* findIssuer(std::vector<ddk::Issuer>& issuers,
+                        const std::vector<uint8_t>& id) {
+    for (auto& issuer : issuers) {
+        if (issuer.id == id) return &issuer;
+    }
+    return nullptr;
+}
+
+const ddk::Endpoint* findEndpoint(const std::vector<ddk::Endpoint>& endpoints,
+                                  const std::vector<uint8_t>& id) {
+    for (const auto& endpoint : endpoints) {
+        if (endpoint.id == id) return &endpoint;
+    }
+    return nullptr;
+}
+
+ddk::Endpoint* findEndpoint(std::vector<ddk::Endpoint>& endpoints,
+                            const std::vector<uint8_t>& id) {
+    for (auto& endpoint : endpoints) {
+        if (endpoint.id == id) return &endpoint;
+    }
+    return nullptr;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -181,13 +249,16 @@ void unpack_all(msgpack_object obj, ddk::ReaderIdentity& identity,
 NvsCredentialStore::NvsCredentialStore() = default;
 
 NvsCredentialStore::~NvsCredentialStore() {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (initialized_) {
         nvs_close(handle_);
+        initialized_ = false;
     }
 }
 
 bool NvsCredentialStore::begin() {
     esp_log_level_set(TAG, ESP_LOG_INFO);
+    std::lock_guard<std::mutex> lock(mutex_);
     if (initialized_) {
         ESP_LOGW(TAG, "Already initialized.");
         return true;
@@ -200,77 +271,189 @@ bool NvsCredentialStore::begin() {
     }
 
     initialized_ = true;
-    load();
+    loadLocked();
     return true;
 }
 
 // ---------------------------------------------------------------------------
-// ddk::CredentialStore — non-locking accessors
+// Copy-on-read accessors
 // ---------------------------------------------------------------------------
 
-const ddk::ReaderIdentity& NvsCredentialStore::reader_identity() const {
+NvsCredentialStore::Snapshot NvsCredentialStore::snapshot(uint64_t* generation_out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Snapshot snap;
+    snap.identity = identity_;
+    snap.issuers = issuers_;
+    if (generation_out) *generation_out = generation_;
+    return snap;
+}
+
+ddk::ReaderIdentity NvsCredentialStore::identitySnapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
     return identity_;
 }
 
-void NvsCredentialStore::provision_identity(const ddk::ReaderIdentity& identity) {
-  if(identity_.group_identifier.empty() && identity_.sub_identifier.empty() && identity_.private_key.empty()){
-    identity_ = identity;
-  } else ESP_LOGE(TAG, "Reader Identity already provisioned");
-}
-
-ddk::span<ddk::Issuer> NvsCredentialStore::issuers() {
+std::vector<ddk::Issuer> NvsCredentialStore::issuersSnapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
     return issuers_;
 }
 
-void NvsCredentialStore::save() {
-    if (!initialized_) {
-        ESP_LOGE(TAG, "Cannot save, not initialized.");
-        return;
-    }
+uint64_t NvsCredentialStore::generation() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return generation_;
+}
 
+// ---------------------------------------------------------------------------
+// Persistence
+// ---------------------------------------------------------------------------
+
+bool NvsCredentialStore::persistLocked(const ddk::ReaderIdentity& identity,
+                                       const std::vector<ddk::Issuer>& issuers) {
     PackedBlob blob;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        pack_all(&blob.packer, identity_, issuers_);
-    }
+    pack_all(&blob.packer, identity, issuers);
     if (!blob.ok()) {
         ESP_LOGE(TAG, "Cannot pack reader credentials");
-        return;
+        return false;
     }
-    esp_err_t set_err = nvs_set_blob(handle_, NVS_KEY, blob.data(), blob.size());
 
+    esp_err_t set_err = nvs_set_blob(handle_, NVS_KEY, blob.data(), blob.size());
     if (set_err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to set blob in NVS: %s", esp_err_to_name(set_err));
-        return;
+        return false;
     }
 
     esp_err_t commit_err = nvs_commit(handle_);
     if (commit_err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to commit NVS changes: %s", esp_err_to_name(commit_err));
-        return;
+        return false;
     }
-
-    ESP_LOGI(TAG, "Reader data successfully saved to NVS.");
+    return true;
 }
 
-// ---------------------------------------------------------------------------
-// Load / snapshot
-// ---------------------------------------------------------------------------
-
-void NvsCredentialStore::load() {
+bool NvsCredentialStore::save() {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (!initialized_) {
-        ESP_LOGE(TAG, "Cannot load, not initialized.");
-        return;
+        ESP_LOGE(TAG, "Cannot save, not initialized.");
+        return false;
+    }
+    if (!persistLocked(identity_, issuers_)) {
+        return false;
+    }
+    ESP_LOGI(TAG, "Reader data successfully saved to NVS.");
+    return true;
+}
+
+bool NvsCredentialStore::provision_identity(const ddk::ReaderIdentity& identity) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (identity_.group_identifier.empty() &&
+        identity_.sub_identifier.empty() &&
+        identity_.private_key.empty()) {
+        identity_ = identity;
+        ++generation_;
+        return true;
+    }
+    ESP_LOGE(TAG, "Reader Identity already provisioned");
+    return false;
+}
+
+bool NvsCredentialStore::commitSessionChanges(
+        const Snapshot& baseline,
+        const ddk::ReaderIdentity& modified_identity,
+        const std::vector<ddk::Issuer>& modified_issuers,
+        Snapshot& committed) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!initialized_) {
+        ESP_LOGE(TAG, "Cannot commit session changes, not initialized.");
+        return false;
     }
 
+    ddk::ReaderIdentity candidate_identity = identity_;
+    std::vector<ddk::Issuer> candidate_issuers = issuers_;
+    bool changed = false;
+
+    // Identity provisioning is only applied if the live identity still matches
+    // the session's baseline; otherwise another task won the provisioning race.
+    if (!readerIdentityEqual(baseline.identity, modified_identity)) {
+        if (readerIdentityEqual(identity_, baseline.identity)) {
+            candidate_identity = modified_identity;
+            changed = true;
+        } else {
+            ESP_LOGW(TAG, "Session identity change skipped; store changed concurrently.");
+        }
+    }
+
+    // Merge endpoint-level additions/updates/removals issuer by issuer. Issuers
+    // removed concurrently are never resurrected; endpoints removed concurrently
+    // are not re-added.
+    for (const auto& modified_issuer : modified_issuers) {
+        ddk::Issuer* live_issuer = findIssuer(candidate_issuers, modified_issuer.id);
+        if (live_issuer == nullptr) continue;
+        const ddk::Issuer* base_issuer = findIssuer(baseline.issuers, modified_issuer.id);
+
+        for (const auto& modified_endpoint : modified_issuer.endpoints) {
+            const ddk::Endpoint* base_endpoint = base_issuer
+                ? findEndpoint(base_issuer->endpoints, modified_endpoint.id)
+                : nullptr;
+            ddk::Endpoint* live_endpoint =
+                findEndpoint(live_issuer->endpoints, modified_endpoint.id);
+            if (base_endpoint == nullptr) {
+                if (live_endpoint == nullptr) {
+                    live_issuer->endpoints.push_back(modified_endpoint);
+                    changed = true;
+                }
+            } else if (!endpointEqual(*base_endpoint, modified_endpoint)) {
+                if (live_endpoint != nullptr) {
+                    *live_endpoint = modified_endpoint;
+                    changed = true;
+                }
+            }
+        }
+
+        if (base_issuer != nullptr) {
+            for (const auto& base_endpoint : base_issuer->endpoints) {
+                if (findEndpoint(modified_issuer.endpoints, base_endpoint.id) != nullptr) {
+                    continue;
+                }
+                ddk::Endpoint* live_endpoint =
+                    findEndpoint(live_issuer->endpoints, base_endpoint.id);
+                if (live_endpoint != nullptr) {
+                    auto it = std::find_if(live_issuer->endpoints.begin(),
+                        live_issuer->endpoints.end(),
+                        [&](const ddk::Endpoint& endpoint) {
+                            return endpoint.id == live_endpoint->id;
+                        });
+                    if (it != live_issuer->endpoints.end()) {
+                        live_issuer->endpoints.erase(it);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (changed) {
+        if (!persistLocked(candidate_identity, candidate_issuers)) {
+            return false;
+        }
+        identity_ = std::move(candidate_identity);
+        issuers_ = std::move(candidate_issuers);
+        ++generation_;
+    }
+
+    committed.identity = identity_;
+    committed.issuers = issuers_;
+    return true;
+}
+
+void NvsCredentialStore::loadLocked() {
     size_t required_size = 0;
     esp_err_t err = nvs_get_blob(handle_, NVS_KEY, NULL, &required_size);
 
     if (err == ESP_ERR_NVS_NOT_FOUND) {
         ESP_LOGI(TAG, "Reader data not found in NVS. Starting with a clean slate.");
-        std::lock_guard<std::mutex> lock(mutex_);
         identity_ = {};
         issuers_.clear();
+        ++generation_;
         return;
     }
     if (err != ESP_OK) {
@@ -296,21 +479,13 @@ void NvsCredentialStore::load() {
         ddk::ReaderIdentity loadedIdentity{};
         std::vector<ddk::Issuer> loadedIssuers;
         unpack_all(unpacked.data, loadedIdentity, loadedIssuers);
-        std::lock_guard<std::mutex> lock(mutex_);
         identity_ = std::move(loadedIdentity);
         issuers_ = std::move(loadedIssuers);
+        ++generation_;
     } else {
         ESP_LOGE(TAG, "Failed to parse msgpack for reader data. Data may be corrupt.");
     }
     msgpack_unpacked_destroy(&unpacked);
-}
-
-NvsCredentialStore::Snapshot NvsCredentialStore::snapshot() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    Snapshot snap;
-    snap.identity = identity_;
-    snap.issuers = issuers_;
-    return snap;
 }
 
 // ---------------------------------------------------------------------------
@@ -318,46 +493,46 @@ NvsCredentialStore::Snapshot NvsCredentialStore::snapshot() const {
 // ---------------------------------------------------------------------------
 
 bool NvsCredentialStore::eraseReaderKey() {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (!initialized_) {
         ESP_LOGE(TAG, "Cannot delete, not initialized.");
         return false;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        identity_ = {};
+    ddk::ReaderIdentity cleared;
+    if (!persistLocked(cleared, issuers_)) {
+        ESP_LOGE(TAG, "Reader key erase not persisted; keeping in-memory key.");
+        return false;
     }
-    ESP_LOGI(TAG, "In-memory reader key cleared.");
-
-    save();
-
+    identity_ = {};
+    ++generation_;
     ESP_LOGI(TAG, "Reader key successfully erased from NVS.");
     return true;
 }
 
 bool NvsCredentialStore::deleteAllReaderData() {
-    if (!initialized_) {
-        ESP_LOGE(TAG, "Cannot delete, not initialized.");
-        return false;
-    }
-
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!initialized_) {
+            ESP_LOGE(TAG, "Cannot delete, not initialized.");
+            return false;
+        }
+
+        esp_err_t erase_err = nvs_erase_key(handle_, NVS_KEY);
+        if (erase_err != ESP_OK && erase_err != ESP_ERR_NVS_NOT_FOUND) {
+            ESP_LOGE(TAG, "Failed to erase NVS key '%s': %s", NVS_KEY, esp_err_to_name(erase_err));
+            return false;
+        }
+
+        esp_err_t commit_err = nvs_commit(handle_);
+        if (commit_err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to commit NVS erase: %s", esp_err_to_name(commit_err));
+            return false;
+        }
+
         identity_ = {};
         issuers_.clear();
-    }
-    ESP_LOGI(TAG, "In-memory reader data cleared.");
-
-    esp_err_t erase_err = nvs_erase_key(handle_, NVS_KEY);
-    if (erase_err != ESP_OK && erase_err != ESP_ERR_NVS_NOT_FOUND) {
-        ESP_LOGE(TAG, "Failed to erase NVS key '%s': %s", NVS_KEY, esp_err_to_name(erase_err));
-        return false;
-    }
-
-    esp_err_t commit_err = nvs_commit(handle_);
-    if (commit_err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to commit NVS erase: %s", esp_err_to_name(commit_err));
-        return false;
+        ++generation_;
     }
 
     HomekitEvent event{.type=ACCESSDATA_CHANGED, .data={}};
@@ -371,12 +546,9 @@ bool NvsCredentialStore::deleteAllReaderData() {
 bool NvsCredentialStore::addIssuerIfNotExists(const std::vector<uint8_t>& issuerId,
                                               const uint8_t* publicKey) {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (const auto& issuer : issuers_) {
-        if (issuer.id.size() == issuerId.size() &&
-            std::equal(issuer.id.begin(), issuer.id.end(), issuerId.begin())) {
-            ESP_LOGD(TAG, "Issuer already exists, skipping.");
-            return false;
-        }
+    if (findIssuer(issuers_, issuerId) != nullptr) {
+        ESP_LOGD(TAG, "Issuer already exists, skipping.");
+        return false;
     }
 
     ESP_LOGI(TAG, "Adding new issuer.");
@@ -385,6 +557,7 @@ bool NvsCredentialStore::addIssuerIfNotExists(const std::vector<uint8_t>& issuer
     newIssuer.public_key.assign(publicKey, publicKey + 32);
 
     issuers_.emplace_back(std::move(newIssuer));
+    ++generation_;
     return true;
 }
 
@@ -392,8 +565,7 @@ bool NvsCredentialStore::removeIssuerIfExists(const std::vector<uint8_t>& issuer
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = std::find_if(issuers_.begin(), issuers_.end(),
         [&issuerId](const ddk::Issuer& issuer) {
-            return issuer.id.size() == issuerId.size() &&
-                   std::equal(issuer.id.begin(), issuer.id.end(), issuerId.begin());
+            return issuer.id == issuerId;
         });
 
     if (it == issuers_.end()) {
@@ -403,5 +575,6 @@ bool NvsCredentialStore::removeIssuerIfExists(const std::vector<uint8_t>& issuer
 
     ESP_LOGI(TAG, "Removing issuer.");
     issuers_.erase(it);
+    ++generation_;
     return true;
 }

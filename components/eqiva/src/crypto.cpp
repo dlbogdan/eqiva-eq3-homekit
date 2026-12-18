@@ -1,6 +1,7 @@
 #include "eqiva/crypto.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 
 #include "mbedtls/aes.h"
@@ -14,6 +15,11 @@
 
 namespace eqiva {
 namespace {
+
+#ifdef EQIVA_CRYPTO_TEST_HOOK
+std::atomic<int> g_cryptoFaultAfter{-1};
+#endif
+
 
 /**
  * @brief RAII ECB context so a multi-block operation sets the key once.
@@ -44,6 +50,15 @@ public:
     if (!m_ok) {
       return false;
     }
+#ifdef EQIVA_CRYPTO_TEST_HOOK
+    const int remaining = g_cryptoFaultAfter.load(std::memory_order_relaxed);
+    if (remaining == 0) {
+      return false;
+    }
+    if (remaining > 0) {
+      g_cryptoFaultAfter.store(remaining - 1, std::memory_order_relaxed);
+    }
+#endif
     return mbedtls_aes_crypt_ecb(&m_ctx, MBEDTLS_AES_ENCRYPT, in, out) == 0;
   }
 
@@ -80,12 +95,12 @@ std::vector<uint8_t> computeNonce(uint8_t messageId, const SessionNonce &session
   return nonce;
 }
 
-AuthValue computeAuthenticationValue(std::span<const uint8_t> data, uint8_t messageId, const SessionNonce &sessionNonce,
-                                     uint16_t securityCounter, const AesKey &key) {
+std::optional<AuthValue> computeAuthenticationValue(std::span<const uint8_t> data, uint8_t messageId,
+                                                    const SessionNonce &sessionNonce, uint16_t securityCounter,
+                                                    const AesKey &key) {
   AesEcb aes(key);
-  AuthValue auth{};
   if (!aes.ok()) {
-    return auth;
+    return std::nullopt;
   }
 
   const std::vector<uint8_t> nonce = computeNonce(messageId, sessionNonce, securityCounter);
@@ -98,7 +113,9 @@ AuthValue computeAuthenticationValue(std::span<const uint8_t> data, uint8_t mess
   block[15] = static_cast<uint8_t>(data.size() & 0xFFU);
 
   uint8_t acc[kBlockSize];
-  aes.block(block, acc);
+  if (!aes.block(block, acc)) {
+    return std::nullopt;
+  }
 
   // CBC-MAC-like chain over the zero-padded plaintext.
   const size_t paddedLen = ceilTo(data.size(), kBlockSize);
@@ -111,7 +128,7 @@ AuthValue computeAuthenticationValue(std::span<const uint8_t> data, uint8_t mess
       block[i] = static_cast<uint8_t>(acc[i] ^ chunk[i]);
     }
     if (!aes.block(block, chained)) {
-      return auth;
+      return std::nullopt;
     }
     std::memcpy(acc, chained, kBlockSize);
   }
@@ -123,16 +140,18 @@ AuthValue computeAuthenticationValue(std::span<const uint8_t> data, uint8_t mess
   std::memcpy(block + 1, nonce.data(), nonce.size());
   uint8_t tail[kBlockSize];
   if (!aes.block(block, tail)) {
-    return auth;
+    return std::nullopt;
   }
+  AuthValue auth{};
   for (size_t i = 0; i < auth.size(); ++i) {
     auth[i] = static_cast<uint8_t>(acc[i] ^ tail[i]);
   }
   return auth;
 }
 
-std::vector<uint8_t> cryptData(std::span<const uint8_t> data, uint8_t messageId, const SessionNonce &sessionNonce,
-                               uint16_t securityCounter, const AesKey &key) {
+std::optional<std::vector<uint8_t>> cryptData(std::span<const uint8_t> data, uint8_t messageId,
+                                               const SessionNonce &sessionNonce, uint16_t securityCounter,
+                                               const AesKey &key) {
   std::vector<uint8_t> out(data.size());
   if (data.empty()) {
     return out;
@@ -140,7 +159,7 @@ std::vector<uint8_t> cryptData(std::span<const uint8_t> data, uint8_t messageId,
 
   AesEcb aes(key);
   if (!aes.ok()) {
-    return out;
+    return std::nullopt;
   }
 
   const std::vector<uint8_t> nonce = computeNonce(messageId, sessionNonce, securityCounter);
@@ -156,7 +175,7 @@ std::vector<uint8_t> cryptData(std::span<const uint8_t> data, uint8_t messageId,
 
     uint8_t keystream[kBlockSize];
     if (!aes.block(block, keystream)) {
-      return std::vector<uint8_t>(data.size());
+      return std::nullopt;
     }
 
     const size_t offset = index * kBlockSize;
@@ -186,6 +205,12 @@ bool isSecureBodyLength(size_t len) {
   }
   return ((len - 8) % 15U) == 0U;
 }
+
+#ifdef EQIVA_CRYPTO_TEST_HOOK
+void setCryptoFaultInjectionForTest(int blocksBeforeFailure) {
+  g_cryptoFaultAfter.store(blocksBeforeFailure, std::memory_order_relaxed);
+}
+#endif
 
 bool fillRandom(uint8_t *out, size_t len) {
   if (out == nullptr || len == 0) {

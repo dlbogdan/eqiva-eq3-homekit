@@ -1,4 +1,5 @@
 #include "app_event_loop.hpp"
+#include "AppEventPayload.hpp"
 #include "esp_log.h"
 #include <cstring>
 #include <memory>
@@ -39,20 +40,21 @@ SubscriptionHandle subscribe(esp_event_base_t base, int32_t id,
 }
 
 esp_err_t publish(esp_event_base_t base, int32_t id, const void* data, size_t size) {
-    constexpr size_t MAX_PAYLOAD = 256;
-    if (size > MAX_PAYLOAD) {
-        ESP_LOGW(TAG, "Payload too large (%zu), truncating", size);
-        size = MAX_PAYLOAD;
+    uint8_t buffer[app_event_payload::kLengthPrefixBytes + app_event_payload::kMaxPayload];
+    size_t packed = 0;
+    const esp_err_t err =
+        app_event_payload::pack(data, size, buffer, sizeof(buffer), &packed);
+    if (err != ESP_OK) {
+        if (err == ESP_ERR_INVALID_SIZE) {
+            ESP_LOGE(TAG, "Payload too large (%zu > %zu), dropping event %ld", size,
+                     app_event_payload::kMaxPayload, static_cast<long>(id));
+        } else {
+            ESP_LOGE(TAG, "Cannot pack event %ld (%zu bytes): %s", static_cast<long>(id),
+                     size, esp_err_to_name(err));
+        }
+        return err;
     }
-
-    uint8_t buffer[sizeof(uint16_t) + MAX_PAYLOAD];
-    uint16_t len = static_cast<uint16_t>(size);
-    std::memcpy(buffer, &len, sizeof(len));
-    if (data && size > 0) {
-        std::memcpy(buffer + sizeof(len), data, size);
-    }
-
-    return esp_event_post(base, id, buffer, sizeof(len) + size, portMAX_DELAY);
+    return esp_event_post(base, id, buffer, packed, portMAX_DELAY);
 }
 
 } // namespace AppEventLoop

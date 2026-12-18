@@ -1,8 +1,14 @@
 #include "AccessCodeManager.hpp"
+#include "AccessCodeCodec.hpp"
 #include "esp_log.h"
 #include "nvs.h"
 #include "PackedBlob.hpp"
 #include <algorithm>
+
+namespace {
+constexpr const char* kNvsNamespace = "acc_codes";
+constexpr const char* kNvsKey = "access_codes";
+}
 
 namespace AcTlv {
     // Root Tags
@@ -24,82 +30,60 @@ namespace AcTlv {
     constexpr uint8_t OP_REMOVE = 0x05;
 
     // Status Codes
-    constexpr uint8_t STATUS_SUCCESS = 0x00;
-    constexpr uint8_t STATUS_EXCEEDED_MAX = 0x02;
-    constexpr uint8_t STATUS_DUPLICATE = 0x04;
-    constexpr uint8_t STATUS_TOO_SHORT = 0x05;
-    constexpr uint8_t STATUS_TOO_LONG = 0x06;
-    constexpr uint8_t STATUS_INVALID_CHAR = 0x07;
-    constexpr uint8_t STATUS_INVALID_REQUEST = 0x08;
-    constexpr uint8_t STATUS_DOES_NOT_EXIST = 0x09;
-
-    // Bulk responses separate consecutive fragments with 2 zero bytes
-    constexpr uint8_t PADDING[2] = {0x00, 0x00};
+    constexpr uint8_t STATUS_SUCCESS = AccessCodeStatus::Success;
+    constexpr uint8_t STATUS_UNKNOWN = AccessCodeStatus::Unknown;
+    constexpr uint8_t STATUS_EXCEEDED_MAX = AccessCodeStatus::ExceededMax;
+    constexpr uint8_t STATUS_DUPLICATE = AccessCodeStatus::Duplicate;
+    constexpr uint8_t STATUS_TOO_SHORT = AccessCodeStatus::TooShort;
+    constexpr uint8_t STATUS_TOO_LONG = AccessCodeStatus::TooLong;
+    constexpr uint8_t STATUS_INVALID_CHAR = AccessCodeStatus::InvalidChar;
+    constexpr uint8_t STATUS_INVALID_REQUEST = AccessCodeStatus::InvalidRequest;
+    constexpr uint8_t STATUS_DOES_NOT_EXIST = AccessCodeStatus::DoesNotExist;
 }
 
 AccessCodeManager::AccessCodeManager(uint8_t min_length, uint8_t max_length, uint8_t max_codes)
-    : min_code_length(min_length), max_code_length(max_length), max_access_codes(max_codes) {}
+    : table_(min_length, max_length, max_codes,
+             [this](const std::vector<AccessCode>& snapshot) { return save_codes(snapshot); },
+             []() { return erasePersistedCodes(); }) {}
 
 void AccessCodeManager::init() {
     nvs_handle handle;
-    if (nvs_open(nvs_namespace, NVS_READONLY, &handle) != ESP_OK) {
+    if (nvs_open(kNvsNamespace, NVS_READONLY, &handle) != ESP_OK) {
         ESP_LOGI(TAG, "No access codes found in NVS. Starting fresh.");
         return;
     }
     size_t blob_len = 0;
-    esp_err_t err = nvs_get_blob(handle, nvs_key, NULL, &blob_len);
+    esp_err_t err = nvs_get_blob(handle, kNvsKey, NULL, &blob_len);
     if (err != ESP_OK || blob_len == 0) {
         nvs_close(handle);
         ESP_LOGI(TAG, "No access codes found in NVS. Starting fresh.");
         return;
     }
     std::vector<uint8_t> blob(blob_len);
-    err = nvs_get_blob(handle, nvs_key, blob.data(), &blob_len);
+    err = nvs_get_blob(handle, kNvsKey, blob.data(), &blob_len);
     nvs_close(handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to read access codes blob: %d", err);
         return;
     }
 
-    msgpack_zone zone;
-    if (!msgpack_zone_init(&zone, MSGPACK_ZONE_CHUNK_SIZE)) {
-        ESP_LOGE(TAG, "Cannot allocate access-code decode buffer");
-        return;
-    }
-    msgpack_object obj;
-    if (msgpack_unpack(reinterpret_cast<const char*>(blob.data()), blob.size(), NULL, &zone, &obj) != MSGPACK_UNPACK_SUCCESS) {
+    accesscodes::DecodeResult decoded = accesscodes::decodeAccessCodes(blob.data(), blob.size());
+    if (!decoded.ok) {
         ESP_LOGE(TAG, "Failed to deserialize access codes. Starting fresh.");
-        msgpack_zone_destroy(&zone);
         return;
     }
-    // copy into local scope before destroying the zone
-    std::vector<AccessCode> loaded;
-    uint16_t max_id = 0;
-    if (obj.type == MSGPACK_OBJECT_ARRAY) {
-        for (uint32_t i = 0; i < obj.via.array.size; i++) {
-            const msgpack_object& entry = obj.via.array.ptr[i];
-            if (entry.type != MSGPACK_OBJECT_ARRAY || entry.via.array.size != 4) continue;
-            const msgpack_object* f = entry.via.array.ptr;
-            AccessCode code;
-            code.id = static_cast<uint16_t>(f[0].via.u64);
-            code.code.assign(f[1].via.str.ptr, f[1].via.str.size);
-            code.flags = static_cast<uint8_t>(f[2].via.u64);
-            code.status = static_cast<uint8_t>(f[3].via.u64);
-            loaded.push_back(code);
-            if (code.id > max_id) max_id = code.id;
-        }
+    if (decoded.dropped_entries) {
+        ESP_LOGW(TAG, "Ignored malformed access-code entries while loading from NVS");
     }
-    msgpack_zone_destroy(&zone);
-    access_codes = std::move(loaded);
-    next_id = max_id + 1;
-    ESP_LOGI(TAG, "Successfully loaded %d access codes from NVS.", access_codes.size());
+    ESP_LOGI(TAG, "Successfully loaded %zu access codes from NVS.", decoded.codes.size());
+    table_.load(std::move(decoded.codes));
 }
 
-bool AccessCodeManager::save_codes() {
+bool AccessCodeManager::save_codes(const std::vector<AccessCode>& codes) {
     PackedBlob blob;
     auto& pk = blob.packer;
-    msgpack_pack_array(&pk, access_codes.size());
-    for (const auto& code : access_codes) {
+    msgpack_pack_array(&pk, codes.size());
+    for (const auto& code : codes) {
         msgpack_pack_array(&pk, 4);
         msgpack_pack_unsigned_short(&pk, code.id);
         msgpack_pack_str(&pk, code.code.size());
@@ -113,12 +97,12 @@ bool AccessCodeManager::save_codes() {
         return false;
     }
     nvs_handle handle;
-    esp_err_t err = nvs_open(nvs_namespace, NVS_READWRITE, &handle);
+    esp_err_t err = nvs_open(kNvsNamespace, NVS_READWRITE, &handle);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to open NVS namespace '%s': %d", nvs_namespace, err);
+        ESP_LOGE(TAG, "Failed to open NVS namespace '%s': %d", kNvsNamespace, err);
         return false;
     }
-    err = nvs_set_blob(handle, nvs_key, blob.data(), blob.size());
+    err = nvs_set_blob(handle, kNvsKey, blob.data(), blob.size());
     if (err == ESP_OK) {
         err = nvs_commit(handle);
     }
@@ -130,36 +114,39 @@ bool AccessCodeManager::save_codes() {
     return true;
 }
 
-void AccessCodeManager::purge_codes() {
-    access_codes.clear();
-    next_id = 1;
+bool AccessCodeManager::erasePersistedCodes() {
     nvs_handle handle;
-    esp_err_t err = nvs_open(nvs_namespace, NVS_READWRITE, &handle);
+    esp_err_t err = nvs_open(kNvsNamespace, NVS_READWRITE, &handle);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Failed to open NVS namespace '%s' for purge: %d", nvs_namespace, err);
-        return;
+        ESP_LOGW(TAG, "Failed to open NVS namespace '%s' for purge: %d", kNvsNamespace, err);
+        return false;
     }
-    err = nvs_erase_key(handle, nvs_key);
+    err = nvs_erase_key(handle, kNvsKey);
     if (err == ESP_OK) {
         err = nvs_commit(handle);
     }
     nvs_close(handle);
     if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
         ESP_LOGE(TAG, "Failed to erase access codes from NVS: %d", err);
-        return;
+        return false;
+    }
+    return true;
+}
+
+bool AccessCodeManager::purge_codes() {
+    if (!table_.purge()) {
+        ESP_LOGE(TAG, "Failed to purge access codes; keeping the stored list");
+        return false;
     }
     ESP_LOGI(TAG, "All access codes purged.");
+    return true;
 }
 
 bool AccessCodeManager::validateCode(const std::string& code) const {
-    auto it = std::find_if(access_codes.begin(), access_codes.end(),
-        [&code](const AccessCode& ac){ return ac.code == code; });
-
-    if (it != access_codes.end()) {
+    if (table_.validateCode(code)) {
         ESP_LOGI(TAG, "Code is valid!");
         return true;
     }
-
     ESP_LOGW(TAG, "Code is invalid.");
     return false;
 }
@@ -195,37 +182,36 @@ std::vector<uint8_t> AccessCodeManager::handle_write(TLV8& request_tlv) {
 }
 
 /**
- * @brief Packs the response TLV, inserting 2 zero bytes between consecutive
- *        control-response fragments (required by bulk List/Read operations).
+ * @brief Pack a TLV8 value without reinterpreting scalar fields as nested TLV.
+ *
+ * HomeSpan's unpacker treats value bytes as a TLV stream, and its add() merges
+ * adjacent same-tag items. Packing directly and inserting a zero-length type 0
+ * separator between bulk responses keeps the operation scalar intact and stops
+ * later code entries from being hidden inside the first one.
  */
-static std::vector<uint8_t> pack_response(TLV8& response) {
-    TLV8 padded;
-    size_t fragments = 0;
-    for (auto it = response.begin(); it != response.end(); ++it) {
-        if (it->getTag() == AcTlv::TAG_CONTROL_RESPONSE) {
-            if (fragments > 0) {
-                padded.add(0x00, sizeof(AcTlv::PADDING), AcTlv::PADDING);
-            }
-            fragments++;
-        }
-        TLV8 sub;
-        sub.unpack(it->get(), it->getLen());
-        padded.add(it->getTag(), sub);
+static std::vector<uint8_t> pack_tlv(TLV8& tlv) {
+    std::vector<uint8_t> out(tlv.pack_size());
+    if (!out.empty()) {
+        tlv.pack(out.data());
     }
-    padded.pack_init();
-    std::vector<uint8_t> out(padded.pack_size());
-    padded.pack(out.data());
     return out;
+}
+
+static void append_control_response(TLV8& response, TLV8& fragment) {
+    if (response.find(AcTlv::TAG_CONTROL_RESPONSE) != response.end()) {
+        response.add(0x00);
+    }
+    response.add(AcTlv::TAG_CONTROL_RESPONSE, fragment);
 }
 
 // --- Operation Handlers ---
 
 std::vector<uint8_t> AccessCodeManager::list_codes(TLV8& response) {
-    for (const auto& code_entry : access_codes) {
+    for (const auto& code_entry : table_.list()) {
         TLV8 fragment = build_code_response_fragment(code_entry);
-        response.add(AcTlv::TAG_CONTROL_RESPONSE, fragment);
+        append_control_response(response, fragment);
     }
-    return pack_response(response);
+    return pack_tlv(response);
 }
 
 std::vector<uint8_t> AccessCodeManager::read_codes(TLV8& request, TLV8& response) {
@@ -235,33 +221,21 @@ std::vector<uint8_t> AccessCodeManager::read_codes(TLV8& request, TLV8& response
             req_fragment.unpack(it->get(), it->getLen());
             uint16_t id = 0;
             if (extract_id(req_fragment, id)) {
-                AccessCode* code = find_code_by_id(id);
-                if (code) {
-                    TLV8 res_fragment = build_code_response_fragment(*code);
-                    response.add(AcTlv::TAG_CONTROL_RESPONSE, res_fragment);
+                AccessCode code{};
+                if (table_.read(id, code)) {
+                    TLV8 res_fragment = build_code_response_fragment(code);
+                    append_control_response(response, res_fragment);
                 } else {
                     AccessCode err_code{};
                     err_code.id = id;
                     err_code.status = AcTlv::STATUS_DOES_NOT_EXIST;
                     TLV8 res_fragment = build_code_response_fragment(err_code);
-                    response.add(AcTlv::TAG_CONTROL_RESPONSE, res_fragment);
+                    append_control_response(response, res_fragment);
                 }
             }
         }
     }
-    return pack_response(response);
-}
-
-uint8_t AccessCodeManager::validate_constraints(const std::string& code) {
-    if (code.size() < min_code_length) return AcTlv::STATUS_TOO_SHORT;
-    if (code.size() > max_code_length) return AcTlv::STATUS_TOO_LONG;
-    if (!std::all_of(code.begin(), code.end(), [](char c){ return c >= '0' && c <= '9'; })) {
-        return AcTlv::STATUS_INVALID_CHAR;
-    }
-    for (const auto& existing : access_codes) {
-        if (existing.code == code) return AcTlv::STATUS_DUPLICATE;
-    }
-    return AcTlv::STATUS_SUCCESS;
+    return pack_tlv(response);
 }
 
 std::vector<uint8_t> AccessCodeManager::add_code(TLV8& request, TLV8& response) {
@@ -276,34 +250,19 @@ std::vector<uint8_t> AccessCodeManager::add_code(TLV8& request, TLV8& response) 
 
     std::string new_code_str(reinterpret_cast<const char*>(code_it->get()), code_it->getLen());
 
-    uint8_t validation_status = validate_constraints(new_code_str);
-    uint8_t status = validation_status;
-    if (status == AcTlv::STATUS_SUCCESS && access_codes.size() >= max_access_codes) {
-        ESP_LOGW(TAG, "Cannot add new code, max limit of %d reached.", max_access_codes);
-        status = AcTlv::STATUS_EXCEEDED_MAX;
-    }
-
     AccessCode result{};
+    const uint8_t status = table_.add(new_code_str, result);
     if (status == AcTlv::STATUS_SUCCESS) {
-        AccessCode new_code;
-        new_code.id = next_id++;
-        new_code.code = new_code_str;
-        new_code.flags = 0;
-        new_code.status = AcTlv::STATUS_SUCCESS;
-        access_codes.push_back(new_code);
-        save_codes();
-        ESP_LOGI(TAG, "Added new access code with ID: %d", new_code.id);
-        result = new_code;
+        ESP_LOGI(TAG, "Added new access code with ID: %d", result.id);
+    } else if (status == AcTlv::STATUS_UNKNOWN) {
+        ESP_LOGE(TAG, "Failed to persist new access code; table unchanged");
     } else {
-        // Error responses carry the attempted code so the controller can show it
-        result.code = new_code_str;
-        result.status = status;
         ESP_LOGW(TAG, "Add rejected with status %d", status);
     }
 
     TLV8 fragment = build_code_response_fragment(result);
     response.add(AcTlv::TAG_CONTROL_RESPONSE, fragment);
-    return pack_response(response);
+    return pack_tlv(response);
 }
 
 std::vector<uint8_t> AccessCodeManager::remove_code(TLV8& request, TLV8& response) {
@@ -316,26 +275,19 @@ std::vector<uint8_t> AccessCodeManager::remove_code(TLV8& request, TLV8& respons
     uint16_t id_to_remove = 0;
     if (!extract_id(req_fragment, id_to_remove)) return {};
 
-    auto it = std::find_if(access_codes.begin(), access_codes.end(),
-        [id_to_remove](const AccessCode& ac){ return ac.id == id_to_remove; });
-
-    AccessCode response_code;
-    response_code.id = id_to_remove;
-
-    if (it != access_codes.end()) {
-        response_code = *it; // Copy data before erasing
-        response_code.status = AcTlv::STATUS_SUCCESS;
-        access_codes.erase(it);
-        save_codes();
+    AccessCode response_code{};
+    const uint8_t status = table_.remove(id_to_remove, response_code);
+    if (status == AcTlv::STATUS_SUCCESS) {
         ESP_LOGI(TAG, "Removed access code with ID: %d", id_to_remove);
+    } else if (status == AcTlv::STATUS_UNKNOWN) {
+        ESP_LOGE(TAG, "Failed to persist removal of access code ID %d; table unchanged", id_to_remove);
     } else {
-        response_code.status = AcTlv::STATUS_DOES_NOT_EXIST;
         ESP_LOGW(TAG, "Attempted to remove non-existent access code with ID: %d", id_to_remove);
     }
 
     TLV8 fragment = build_code_response_fragment(response_code);
     response.add(AcTlv::TAG_CONTROL_RESPONSE, fragment);
-    return pack_response(response);
+    return pack_tlv(response);
 }
 
 std::vector<uint8_t> AccessCodeManager::update_code(TLV8& request, TLV8& response) {
@@ -352,27 +304,23 @@ std::vector<uint8_t> AccessCodeManager::update_code(TLV8& request, TLV8& respons
         return {};
     }
 
-    AccessCode* code_to_update = find_code_by_id(id_to_update);
-
-    if (code_to_update) {
-        code_to_update->code.assign(reinterpret_cast<const char*>(code_it->get()), code_it->getLen());
-        code_to_update->status = AcTlv::STATUS_SUCCESS;
-        save_codes();
-        TLV8 fragment = build_code_response_fragment(*code_to_update);
-        response.add(AcTlv::TAG_CONTROL_RESPONSE, fragment);
+    std::string new_code_str(reinterpret_cast<const char*>(code_it->get()), code_it->getLen());
+    AccessCode response_code{};
+    const uint8_t status = table_.update(id_to_update, new_code_str, response_code);
+    if (status == AcTlv::STATUS_SUCCESS) {
         ESP_LOGI(TAG, "Updated access code for ID: %d", id_to_update);
-    } else {
-        AccessCode error_response;
-        error_response.id = id_to_update;
-        error_response.status = AcTlv::STATUS_DOES_NOT_EXIST;
-        TLV8 fragment = build_code_response_fragment(error_response);
-        response.add(AcTlv::TAG_CONTROL_RESPONSE, fragment);
+    } else if (status == AcTlv::STATUS_UNKNOWN) {
+        ESP_LOGE(TAG, "Failed to persist update of access code ID %d; table unchanged", id_to_update);
+    } else if (status == AcTlv::STATUS_DOES_NOT_EXIST) {
         ESP_LOGW(TAG, "Attempted to update non-existent access code with ID: %d", id_to_update);
+    } else {
+        ESP_LOGW(TAG, "Update rejected for ID %d with status %d", id_to_update, status);
     }
 
-    return pack_response(response);
+    TLV8 fragment = build_code_response_fragment(response_code);
+    response.add(AcTlv::TAG_CONTROL_RESPONSE, fragment);
+    return pack_tlv(response);
 }
-
 
 // --- Helper Function Implementations ---
 
@@ -387,16 +335,6 @@ TLV8 AccessCodeManager::build_code_response_fragment(const AccessCode& code) {
     fragment_tlv.add(AcTlv::TAG_FLAGS, code.flags);
     fragment_tlv.add(AcTlv::TAG_STATUS_CODE, code.status);
     return fragment_tlv;
-}
-
-AccessCode* AccessCodeManager::find_code_by_id(uint16_t id) {
-    auto it = std::find_if(access_codes.begin(), access_codes.end(),
-        [id](const AccessCode& ac){ return ac.id == id; });
-
-    if (it != access_codes.end()) {
-        return &(*it);
-    }
-    return nullptr;
 }
 
 bool AccessCodeManager::extract_id(TLV8& fragment, uint16_t& id) {
