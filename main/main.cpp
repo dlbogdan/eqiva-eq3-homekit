@@ -941,6 +941,9 @@ bool initLogging(){
   if(!configManager.getBacklogMaxSize(backlogMaxSize)) return false;
   webServerManager.setWSBackLogSize(backlogMaxSize);
   esp_log_level_set("*", static_cast<esp_log_level_t>(logLevel));
+  // Clients routinely reset idle/probe sockets; httpd logs each as ECONNRESET at WARN.
+  // Keep it out of the WARN stream whatever the global level is.
+  esp_log_level_set("httpd_txrx", ESP_LOG_ERROR);
   loggable::Sinker::instance().set_level(static_cast<loggable::LogLevel>(logLevel));
   loggable::espidf::LogHook::install(false, true);
   SinkConfig console_cfg{};

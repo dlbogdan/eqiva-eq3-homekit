@@ -787,6 +787,26 @@ void testRequestAdmission() {
   CHECK(requests.snapshot().target == -1 && requests.snapshot().lastFinished == failed.seq);
   EqivaRequests rebooted;
   CHECK(rebooted.snapshot().seq == 0 && rebooted.snapshot().target == -1);
+
+  // A request that already wrote a COMMAND keeps that fact across follow-up reads.
+  // The follow-up session only reads (result.commandSent is false for it), so
+  // without this bit the policy would see an unwritten request, choose Reconcile,
+  // and send a second COMMAND - the lock's redundant-command double beep.
+  EqivaRequests followup;
+  const auto written = followup.admit(0, clock, [](uint32_t) { return true; });
+  followup.awaitRead(written.seq);
+  followup.markCommandWritten(written.seq);
+  const auto afterWrite = followup.snapshot();
+  CHECK(afterWrite.commandWritten && afterWrite.ownsResult(written.seq, false, true));
+  CHECK(eqivaPolicy::nextStep({.ownsRequest = true, .requestLive = true, .reachedLock = true,
+                               .boltMoving = true, .commandSent = afterWrite.commandWritten,
+                               .followUpsLeft = 6}) == eqivaPolicy::Next::Read);
+  CHECK(followup.finish(written.seq, "verified"));
+  CHECK(!followup.snapshot().commandWritten);
+  const auto fresh = followup.admit(1, clock, [](uint32_t) { return true; });
+  CHECK(!followup.snapshot().commandWritten);
+  followup.markCommandWritten(fresh.seq);
+  CHECK(followup.snapshot().commandWritten);
 }
 
 // What the worker does next about a bolt it has just looked at. The two rules under

@@ -13,6 +13,8 @@ public:
     int target = -1;
     uint32_t since = 0;
     bool awaitingRead = false;
+    /** A COMMAND was written for this request, in this or an earlier follow-up session. */
+    bool commandWritten = false;
     uint32_t lastFinished = 0;
     const char *verdict = "none";
 
@@ -47,6 +49,7 @@ public:
     state.target = target;
     state.since = now;
     state.awaitingRead = false;
+    state.commandWritten = false;
     return accepted;
   }
 
@@ -60,6 +63,17 @@ public:
     if (state.live(seq)) state.awaitingRead = true;
   }
 
+  /**
+   * Remember that a COMMAND reached the lock for this request. A follow-up read
+   * is a new session with `result.commandSent == false`; without this the policy
+   * would see an unwritten request and schedule a re-decide that sends a second
+   * COMMAND.
+   */
+  void markCommandWritten(uint32_t seq) {
+    std::lock_guard lock(mutex);
+    if (state.live(seq)) state.commandWritten = true;
+  }
+
   bool finish(uint32_t seq, const char *verdict) {
     std::lock_guard lock(mutex);
     if (!state.live(seq)) return false;
@@ -67,6 +81,7 @@ public:
     state.verdict = verdict;
     state.target = -1;
     state.awaitingRead = false;
+    state.commandWritten = false;
     return true;
   }
 

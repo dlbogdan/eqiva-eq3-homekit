@@ -534,6 +534,13 @@ void EqivaController::applyResult(const Job &job, const eqiva::ble::Result &resu
   // A request is owned by the job that carried it. A poll that happens to land
   // while an actuation is still queued says nothing about that actuation, so it
   // may update the current state but may never retire the request.
+  if (result.commandSent && job.trigger == Trigger::Reconcile) {
+    // A follow-up read is a new session in which result.commandSent is false. Keep
+    // the write attached to the request so the policy below watches it instead of
+    // re-deciding and sending a second COMMAND (which the lock answers with its
+    // redundant-command double beep).
+    m_requests.markCommandWritten(job.seq);
+  }
   const auto request = m_requests.snapshot();
   const bool owns_request = request.ownsResult(job.seq, job.trigger == Trigger::Reconcile,
                                                job.trigger == Trigger::Status);
@@ -555,7 +562,7 @@ void EqivaController::applyResult(const Job &job, const eqiva::ble::Result &resu
     .reachedLock = reached_lock,
     .terminalRead = at_rest,
     .boltMoving = moving,
-    .commandSent = result.commandSent,
+    .commandSent = result.commandSent || request.commandWritten,
     .followUpsLeft = static_cast<uint8_t>(tries < kFollowUpMaxTries ? kFollowUpMaxTries - tries : 0),
   };
   const eqivaPolicy::Next next = eqivaPolicy::nextStep(facts);

@@ -317,22 +317,52 @@ push() {
 # The digest helpers themselves live in _eq3.sh, because scripts/webassets-eq3.sh
 # asks the same question without pushing anything.
 push_file() {
-  local path=$1 file=$2 size out http
+  local path=$1 file=$2 size out http detail
+  local tries attempt delay
   size=$(wc -c <"$file" | tr -d ' ')
-  out=$(curl -sS -H 'Expect:' --max-time "${EQ3_PUSH_TIMEOUT:-120}" -X POST \
-        -H 'Content-Type: application/octet-stream' --data-binary "@$file" \
-        ${AUTH[@]+"${AUTH[@]}"} -w $'\n%{http_code}' \
-        "http://$host/ota/file?path=$path" 2>&1)
-  http=${out##*$'\n'}
-  out=${out%$'\n'*}
-  if [ "${http:0:1}" = 2 ]; then
-    echo "   $path ($size B): $(jq -r '.sha256 // "written"' <<<"$out" 2>/dev/null || printf 'written')"
-    return 0
-  fi
-  echo "   $path: ${http:-no response} $(jq -r '.error // "no message"' <<<"$out" 2>/dev/null || printf '%s' "${out:-no body}")" >&2
-  return 1
+  tries=${EQ3_PUSH_RETRIES:-3}
+  attempt=1
+  while :; do
+    out=$(curl -sS -H 'Expect:' --max-time "${EQ3_PUSH_TIMEOUT:-120}" -X POST \
+          -H 'Content-Type: application/octet-stream' --data-binary "@$file" \
+          ${AUTH[@]+"${AUTH[@]}"} -w $'\n%{http_code}' \
+          "http://$host/ota/file?path=$path" 2>&1)
+    http=${out##*$'\n'}
+    out=${out%$'\n'*}
+    if [ "${http:0:1}" = 2 ]; then
+      echo "   $path ($size B): $(jq -r '.sha256 // "written"' <<<"$out" 2>/dev/null || printf 'written')"
+      return 0
+    fi
+    detail=$(jq -r '.error // "no message"' <<<"$out" 2>/dev/null || printf '%s' "${out:-no body}")
+    echo "   $path: ${http:-no response} $detail" >&2
+    if [ "$http" = 401 ]; then
+      echo "  the board has web auth on: set EQ3_USER and EQ3_PASS" >&2
+      return 1
+    fi
+    # A full filesystem or a rename failure will not improve on retry. Leave the
+    # destructive whole-image fallback to the caller, which only takes it for a
+    # failure it knows a full rewrite can fix (classic boards need that when the
+    # old hashed assets still occupy the small LittleFS partition).
+    case "$detail" in
+      *"filesystem write failed"*|*"rename failed"*|*"cannot open the temporary file"*|*"could not replace the existing file"*)
+        PUSH_FILE_FALLBACK=1
+        return 1
+        ;;
+    esac
+    if [ "$http" = 400 ] || [ "$http" = 413 ]; then
+      return 1
+    fi
+    if [ "$attempt" -ge "$tries" ]; then
+      return 1
+    fi
+    attempt=$((attempt + 1))
+    delay=${EQ3_PUSH_RETRY_DELAY:-20}
+    echo "   retrying in ${delay} s (attempt $attempt/$tries)" >&2
+    sleep "$delay"
+  done
 }
 
+PUSH_FILE_FALLBACK=0
 web_pushed=all
 if [ "$MODE" != app ]; then
   if [ "$FULL_WEB" = 1 ]; then
@@ -372,7 +402,13 @@ if [ "$MODE" != app ]; then
       done <<<"$(eq3_web_manifest)"
 
       if [ "$web_pushed" = failed ]; then
-        echo ">> per-file push did not finish; falling back to the whole-image push"
+        if [ "$PUSH_FILE_FALLBACK" != 1 ]; then
+          echo "STOPPED before rebooting: the per-file web push failed in transport; refusing to erase the working web partition." >&2
+          echo "  Close any open board pages / WebSocket clients and re-run, or pass --full-web to rewrite the whole image." >&2
+          eq3_record "ota host=$host result=failed stage=web-files"
+          exit 1
+        fi
+        echo ">> per-file push hit a filesystem limitation; falling back to the whole-image push"
         web_pushed=all
         push littlefs "$WEB_BIN" || {
           echo "STOPPED before rebooting: both web routes failed." >&2

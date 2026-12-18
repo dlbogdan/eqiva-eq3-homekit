@@ -3028,6 +3028,7 @@ esp_err_t WebServerManager::handleWebSocketMessage(httpd_req_t *req, const std::
     if(level_item && cJSON_IsNumber(level_item)) {
       esp_log_level_t level = esp_log_level_t(level_item->valueint >= 0 && level_item->valueint < 6 ? level_item->valueint : ESP_LOG_WARN);
       esp_log_level_set("*", level);
+      esp_log_level_set("httpd_txrx", ESP_LOG_ERROR);
       loggable::Sinker::instance().set_level(level_item->valueint >= 0 && level_item->valueint < 6 ? (loggable::LogLevel)level_item->valueint : loggable::LogLevel::Warning);
       m_configManager.setNVSLogLevel(level);
     }

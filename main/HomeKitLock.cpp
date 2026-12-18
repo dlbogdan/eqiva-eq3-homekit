@@ -311,6 +311,7 @@ void HomeKitLock::setupDebugCommands() {
       }
 
       esp_log_level_set("*", level);
+      esp_log_level_set("httpd_txrx", ESP_LOG_ERROR);
     });
     new SpanUserCommand('F', "Set HomeKey Flow", [](const char *buf){
       ddk::KeyFlow hkFlow = ddk::KeyFlow::kFlowFAST;

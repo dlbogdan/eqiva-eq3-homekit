@@ -49,7 +49,13 @@ struct Facts {
   bool terminalRead = false;
   /** The session ended with the lock reporting the bolt travelling. */
   bool boltMoving = false;
-  /** A `COMMAND` was written during this session, whether or not it was obeyed. */
+  /**
+   * A `COMMAND` was written for this request, whether or not it was obeyed.
+   * On a follow-up read this is the request's remembered write state, not the
+   * current session's (a read never sends a COMMAND). `EqivaRequests` carries
+   * that bit across sessions so a mid-motion follow-up is watched, never asked
+   * to write a second time.
+   */
   bool commandSent = false;
   /** Follow-ups still available for this bolt's current motion. */
   uint8_t followUpsLeft = 0;
