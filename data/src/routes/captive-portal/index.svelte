@@ -278,229 +278,196 @@
 	}
 </script>
 
-<div class="card bg-base-200 shadow-xl border border-base-300">
-	<div class="card-body">
-		{#if saved && continueUrl}
-			<h2 class="card-title">Wi-Fi setup complete.</h2>
-			<p class="text-sm text-base-content/70">
-				The board is on your network at <span class="font-mono select-all">http://{acquiredIP}/</span>.
-				{saveMessage}
-			</p>
-			<!-- An explicit target also bypasses sv-router when the portal was opened by IP. -->
-			<a class="link link-primary" href={continueUrl} target="_blank" rel="noopener">Continue in Safari</a>
-			<p class="text-sm text-base-content/60">
-				Open it in <span class="font-semibold">Safari</span>. Registering a lock needs
-				the phone camera, which this window cannot open.
-			</p>
-		{:else if saved}
-			<h2 class="card-title">Configuration saved.</h2>
-			<p>{saveMessage}</p>
-			<!-- No address, so there is nothing to be handed to: the board keeps its
-			     access point up rather than leaving the person with neither. -->
-			<p class="text-sm">
-				Your network did not give the board an address, so it is still reachable at
-				<a class="link font-mono" href="/eqiva">{boardHost}/eqiva</a>. Check the
-				network name and password, then try again.
-			</p>
-		{:else}
-			<h2 class="card-title text-2xl justify-center mb-2">Configure Your Device</h2>
-			<p class="text-base-content/70 text-center mb-4">
-				Enter your WiFi credentials and device settings to get started.
-			</p>
-			<!-- Wi-Fi only, on purpose. Pairing needs the phone's camera, and iOS
-			     presents this page inside a Captive Network Assistant window that
-			     cannot open a camera sheet - pressing "Scan Key Card" here closed the
-			     window and dropped the phone back to the home access point. Safari on
-			     the same network can, and the board now serves /eqiva there instead of
-			     answering every other path with a 302 to this page. -->
-			<p class="text-sm text-base-content/70 mb-6 text-center">
-				To pair or forget a lock instead, open this in <span class="font-semibold">Safari</span>:<br />
-				<a class="link font-mono" href="/eqiva">{boardHost}/eqiva</a>
-			</p>
-			<form onsubmit={handleSubmit} class="space-y-4">
-				<!-- Tabs -->
-				<div class="flex bg-base-300 p-1 rounded-xl gap-1 mb-4">
-					<button
-						type="button"
-						class="flex-1 tab flex-col py-2 rounded-lg transition-colors {activeTab === 'wifi' ? 'bg-base-100 text-primary font-medium shadow-sm' : 'text-base-content/60 hover:bg-base-200'}"
-						onclick={() => activeTab = 'wifi'}
-					>
-						<svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-							<path stroke-linecap="round" stroke-linejoin="round" d="M8.111 16.404a5.5 5.5 0 017.778 0M12 20h.01m-7.08-7.071c3.904-3.905 10.236-3.905 14.141 0M1.394 9.393c5.857-5.857 15.355-5.857 21.213 0" />
-						</svg>
-						<span class="text-[10px] sm:text-xs mt-0.5">WiFi & HomeKit</span>
-					</button>
-					<button
-						type="button"
-						class="flex-1 tab flex-col py-2 rounded-lg transition-colors {activeTab === 'hardware' ? 'bg-base-100 text-primary font-medium shadow-sm' : 'text-base-content/60 hover:bg-base-200'}"
-						onclick={() => activeTab = 'hardware'}
-					>
-						<svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-							<rect x="7" y="7" width="10" height="10" rx="1"/>
-							<path d="M9 7V5" stroke-linecap="round"/>
-							<path d="M12 7V5" stroke-linecap="round"/>
-							<path d="M15 7V5" stroke-linecap="round"/>
-							<path d="M9 19v-2" stroke-linecap="round"/>
-							<path d="M12 19v-2" stroke-linecap="round"/>
-							<path d="M15 19v-2" stroke-linecap="round"/>
-							<path d="M7 9H5" stroke-linecap="round"/>
-							<path d="M7 12H5" stroke-linecap="round"/>
-							<path d="M7 15H5" stroke-linecap="round"/>
-							<path d="M19 9h-2" stroke-linecap="round"/>
-							<path d="M19 12h-2" stroke-linecap="round"/>
-							<path d="M19 15h-2" stroke-linecap="round"/>
-						</svg>
-						<span class="text-[10px] sm:text-xs mt-0.5">Hardware</span>
-					</button>
-				</div>
+<div class="panel panel-pad">
+	{#if saved && continueUrl}
+		<h2 class="panel-title text-lg">Wi-Fi setup complete.</h2>
+		<p class="mt-2 text-sm text-muted">
+			The board is on your network at <span class="font-mono select-all">http://{acquiredIP}/</span>.
+			{saveMessage}
+		</p>
+		<!-- An explicit target also bypasses sv-router when the portal was opened by IP. -->
+		<a class="link mt-3 inline-block text-sm" href={continueUrl} target="_blank" rel="noopener">Continue in Safari</a>
+		<p class="mt-2 text-sm text-muted">
+			Open it in <span class="font-semibold">Safari</span>. Registering a lock needs
+			the phone camera, which this window cannot open.
+		</p>
+	{:else if saved}
+		<h2 class="panel-title text-lg">Configuration saved.</h2>
+		<p class="mt-2 text-sm">{saveMessage}</p>
+		<!-- No address, so there is nothing to be handed to: the board keeps its
+		     access point up rather than leaving the person with neither. -->
+		<p class="mt-2 text-sm">
+			Your network did not give the board an address, so it is still reachable at
+			<a class="link font-mono" href="/eqiva">{boardHost}/eqiva</a>. Check the
+			network name and password, then try again.
+		</p>
+	{:else}
+		<h2 class="text-center text-xl font-bold">Configure Your Device</h2>
+		<p class="mb-3 mt-1 text-center text-sm text-muted">
+			Enter your WiFi credentials and device settings to get started.
+		</p>
+		<!-- Wi-Fi only, on purpose. Pairing needs the phone's camera, and iOS
+		     presents this page inside a Captive Network Assistant window that
+		     cannot open a camera sheet - pressing "Scan Key Card" here closed the
+		     window and dropped the phone back to the home access point. Safari on
+		     the same network can, and the board now serves /eqiva there instead of
+		     answering every other path with a 302 to this page. -->
+		<p class="mb-5 text-center text-xs leading-relaxed text-muted">
+			To pair or forget a lock instead, open this in <span class="font-semibold">Safari</span>:<br />
+			<a class="link font-mono" href="/eqiva">{boardHost}/eqiva</a>
+		</p>
+		<form onsubmit={handleSubmit} class="space-y-4">
+			<!-- Tabs -->
+			<div class="tabs" role="tablist" aria-label="Setup sections">
+				<button
+					type="button"
+					role="tab"
+					aria-selected={activeTab === 'wifi'}
+					class="tab {activeTab === 'wifi' ? 'tab-active' : ''}"
+					onclick={() => activeTab = 'wifi'}
+				>
+					WiFi &amp; HomeKit
+				</button>
+				<button
+					type="button"
+					role="tab"
+					aria-selected={activeTab === 'hardware'}
+					class="tab {activeTab === 'hardware' ? 'tab-active' : ''}"
+					onclick={() => activeTab = 'hardware'}
+				>
+					Hardware
+				</button>
+			</div>
 
-				<!-- WiFi Tab -->
-				{#if activeTab === 'wifi'}
+			<!-- WiFi Tab -->
+			{#if activeTab === 'wifi'}
 				<div class="space-y-4">
-					<!-- WiFi SSID -->
-					<div class="form-control">
-						<label class="label" for="wifiSsid">
-							<span class="label-text font-medium">WiFi Network Name (SSID)</span>
-						</label>
+					<div class="field">
+						<label class="field-label" for="wifiSsid">WiFi Network Name (SSID)</label>
 						<div class="flex gap-2">
 							<input
 								type="text"
 								id="wifiSsid"
 								bind:value={config.wifiSsid}
 								placeholder="Enter or select your WiFi name"
-								class="input input-bordered flex-1"
+								class="input flex-1"
 								maxlength="32"
 								disabled={loading}
 							/>
 							<button
 								type="button"
-								class="btn btn-outline btn-square"
+								class="btn btn-square shrink-0"
 								onclick={handleScan}
 								disabled={scanning || loading}
 								title="Scan for networks"
+								aria-label="Scan for networks"
 							>
 								{#if scanning}
-									<span class="loading loading-spinner loading-sm"></span>
+									<span class="loading-spinner loading-sm"></span>
 								{:else}
-									<svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-										<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+									<svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+										<path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
 									</svg>
 								{/if}
 							</button>
 						</div>
 						{#if showNetworkList && networks.length > 0}
-							<div class="mt-2 border border-base-300 rounded-lg overflow-hidden max-h-48 overflow-y-auto bg-base-100">
-								<div class="px-3 py-2 bg-base-200 text-xs font-medium text-base-content/70 border-b border-base-300">
+							<div class="mt-2 max-h-48 overflow-y-auto rounded-lg border border-line bg-base-200">
+								<div class="border-b border-line bg-base-300/50 px-3 py-2 text-xs font-medium text-muted">
 									Found {networks.length} network{networks.length === 1 ? '' : 's'} - Click to select
 								</div>
 								{#each networks as network (network.ssid)}
 									<button
 										type="button"
-										class="w-full text-left px-3 py-2 hover:bg-base-200 flex items-center justify-between gap-2"
+										class="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-base-300"
 										onclick={() => selectNetwork(network.ssid)}
 									>
-										<div class="flex items-center gap-2 min-w-0">
-											<svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-												<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8.111 16.404a5.5 5.5 0 017.778 0M12 20h.01m-7.08-7.071c3.904-3.905 10.236-3.905 14.141 0M1.394 9.393c5.857-5.857 15.355-5.857 21.213 0" />
+										<div class="flex min-w-0 items-center gap-2">
+											<svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+												<path stroke-linecap="round" stroke-linejoin="round" d="M8.111 16.404a5.5 5.5 0 017.778 0M12 20h.01m-7.08-7.071c3.904-3.905 10.236-3.905 14.141 0M1.394 9.393c5.857-5.857 15.355-5.857 21.213 0" />
 											</svg>
 											<span class="truncate">{network.ssid}</span>
 											{#if network.auth === 'OPEN'}
-												<span class="badge badge-sm badge-ghost">Open</span>
+												<span class="badge">Open</span>
 											{/if}
 										</div>
-										<div class="flex items-center gap-1 shrink-0 text-xs text-base-content/60">
+										<div class="flex shrink-0 items-center gap-1 text-[11px] text-muted">
 											{#if network.rssi > -50}
-												<span class="text-success">●●●●</span>
+												<span class="text-ok">●●●●</span>
 											{:else if network.rssi > -60}
-												<span class="text-success">●●●</span><span class="text-base-300">●</span>
+												<span class="text-ok">●●●</span><span class="text-base-300">●</span>
 											{:else if network.rssi > -70}
-												<span class="text-warning">●●</span><span class="text-base-300">●●</span>
+												<span class="text-warn">●●</span><span class="text-base-300">●●</span>
 											{:else}
-												<span class="text-error">●</span><span class="text-base-300">●●●</span>
+												<span class="text-bad">●</span><span class="text-base-300">●●●</span>
 											{/if}
-											<span class="text-xs">{network.rssi}dBm</span>
+											<span>{network.rssi}dBm</span>
 										</div>
 									</button>
 								{/each}
 								<button
 									type="button"
-									class="w-full text-center px-3 py-2 text-sm text-base-content/60 hover:bg-base-200 border-t border-base-300"
+									class="w-full border-t border-line px-3 py-2 text-center text-xs text-muted hover:bg-base-300"
 									onclick={() => showNetworkList = false}
 								>
 									Close list
 								</button>
 							</div>
 						{:else if showNetworkList && networks.length === 0}
-							<div class="mt-2 alert alert-warning alert-sm">
-								<svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 shrink-0 stroke-current" fill="none" viewBox="0 0 24 24">
-									<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-								</svg>
+							<div class="alert alert-warning mt-2 text-xs">
 								<span>No networks found</span>
 							</div>
 						{/if}
 					</div>
 
-					<!-- WiFi Password -->
-					<div class="form-control">
-						<label class="label" for="wifiPassword">
-							<span class="label-text font-medium">WiFi Password</span>
-						</label>
+					<div class="field">
+						<label class="field-label" for="wifiPassword">WiFi Password</label>
 						<input
 							type="password"
 							id="wifiPassword"
 							bind:value={config.wifiPassword}
 							placeholder="Enter your WiFi password"
-							class="input input-bordered w-full"
+							class="input"
 							maxlength="64"
 							disabled={loading}
 						/>
 					</div>
 
-					<div class="form-control">
-						<label class="label" for="accessPointPassword">
-							<span class="label-text font-medium">AP New Password</span>
-						</label>
+					<div class="field">
+						<label class="field-label" for="accessPointPassword">AP New Password</label>
 						<input
 							type="password"
 							id="accessPointPassword"
 							bind:value={config.accessPointPassword}
 							placeholder="Enter new AP password (optional)"
-							class="input input-bordered w-full"
+							class="input"
 							maxlength="64"
 							disabled={loading}
 						/>
 					</div>
 
-					<!-- HomeKit Setup Code -->
-					<div class="form-control">
-						<label class="label" for="setupCode">
-							<span class="label-text font-medium">HomeKit Setup Code</span>
-						</label>
+					<div class="field">
+						<label class="field-label" for="setupCode">HomeKit Setup Code</label>
 						<input
 							type="text"
 							id="setupCode"
 							bind:value={config.setupCode}
 							placeholder="8-digit code"
-							class="input input-bordered w-full font-mono tracking-wider"
+							class="input font-mono tracking-wider"
 							maxlength="8"
 							disabled={loading}
 						/>
-						<div class="label">
-							<span class="label-text-alt text-base-content/60">Exactly 8 digits required</span>
-						</div>
+						<span class="field-help">Exactly 8 digits required</span>
 					</div>
 
-					<!-- HomeKey Color -->
-					<div class="form-control">
-						<label class="label" for="hkColor">
-							<span class="label-text font-medium">HomeKey Finish Color</span>
-						</label>
+					<div class="field">
+						<label class="field-label" for="hkColor">HomeKey Finish Color</label>
 						<input type="hidden" id="hkColor" value={config.hk_key_color} />
 						<div class="grid grid-cols-2 gap-2">
 							{#each colorOptions as color}
 								<button
 									type="button"
-									class="btn {config.hk_key_color === color.value ? 'border-transparent ring-3 ring-primary' : ''} {color.class}"
+									class="btn border-transparent {config.hk_key_color === color.value ? 'ring-2 ring-primary ring-offset-2 ring-offset-base-200' : ''} {color.class}"
 									onclick={() => config.hk_key_color = color.value}
 									disabled={loading}
 								>
@@ -510,68 +477,50 @@
 						</div>
 					</div>
 				</div>
-				{/if}
+			{/if}
 
-				<!-- Hardware Tab -->
-				{#if activeTab === 'hardware'}
-					<div class="space-y-4">
-						<div>
-							<h3 class="text-sm font-semibold">Hardware Configuration</h3>
-							<p class="text-xs text-base-content/60">Configure GPIO pins for NFC reader and optional Ethernet connectivity.</p>
-						</div>
-
-						<HardwareConfig
-							bind:nfcGpioPins={config.nfcGpioPins}
-							bind:nfcPinsPreset={config.nfcPinsPreset}
-							nfcPresets={nfcPresets}
-							bind:nfcReaderType={config.nfcReaderType}
-							bind:nfcIrqPin={config.nfcIrqPin}
-							bind:nfcVenPin={config.nfcVenPin}
-							bind:ethernetEnabled={config.ethernetEnabled}
-							bind:ethActivePreset={config.ethActivePreset}
-							bind:ethPhyType={config.ethPhyType}
-							bind:ethSpiBus={config.ethSpiBus}
-							bind:ethRmiiConfig={config.ethRmiiConfig}
-							bind:ethSpiConfig={config.ethSpiConfig}
-							ethConfig={ethConfig}
-							loading={loading}
-              bind:nfcFastPollingEnabled={config.nfcFastPollingEnabled}
-              bind:overrideStrappingRestriction={config.overrideStrappingRestriction}
-						/>
-					</div>
-				{/if}
+			<!-- Hardware Tab -->
+			{#if activeTab === 'hardware'}
+				<HardwareConfig
+					bind:nfcGpioPins={config.nfcGpioPins}
+					bind:nfcPinsPreset={config.nfcPinsPreset}
+					nfcPresets={nfcPresets}
+					bind:nfcReaderType={config.nfcReaderType}
+					bind:nfcIrqPin={config.nfcIrqPin}
+					bind:nfcVenPin={config.nfcVenPin}
+					bind:ethernetEnabled={config.ethernetEnabled}
+					bind:ethActivePreset={config.ethActivePreset}
+					bind:ethPhyType={config.ethPhyType}
+					bind:ethSpiBus={config.ethSpiBus}
+					bind:ethRmiiConfig={config.ethRmiiConfig}
+					bind:ethSpiConfig={config.ethSpiConfig}
+					ethConfig={ethConfig}
+					loading={loading}
+					bind:nfcFastPollingEnabled={config.nfcFastPollingEnabled}
+					bind:overrideStrappingRestriction={config.overrideStrappingRestriction}
+				/>
+			{/if}
 
 			<!-- Error Message -->
-				{#if error}
-					<div class="alert alert-error">
-						<svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6 shrink-0 stroke-current" fill="none" viewBox="0 0 24 24">
-							<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z" />
-						</svg>
-						<span>{error}</span>
-					</div>
-				{/if}
+			{#if error}
+				<div class="alert alert-error text-xs">
+					<span>{error}</span>
+				</div>
+			{/if}
 
-				<!-- Submit Button -->
-				<button
-					type="submit"
-					class="btn btn-primary w-full"
-					disabled={loading || saved}
-				>
-					{#if loading}
-						<span class="loading loading-spinner loading-sm"></span>
-						Attempting connection...
-					{:else if saved}
-						<svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
-							<path fill-rule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clip-rule="evenodd" />
-						</svg>
-						Connected! Rebooting...
-					{:else}
-						Connect & Save
-					{/if}
-				</button>
-			</form>
-		{/if}
-	</div>
+			<!-- Submit Button -->
+			<button type="submit" class="btn btn-primary btn-block" disabled={loading || saved}>
+				{#if loading}
+					<span class="loading-spinner loading-sm"></span>
+					Attempting connection...
+				{:else if saved}
+					Connected! Rebooting...
+				{:else}
+					Connect &amp; Save
+				{/if}
+			</button>
+		</form>
+	{/if}
 </div>
 
 <!-- Deliberately no lock pairing on this page. iOS presents a captive network

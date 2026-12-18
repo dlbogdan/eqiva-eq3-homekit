@@ -4,8 +4,10 @@
 		eqivaAction,
 		explainEqivaError,
 		getEqivaStatus,
-		type EqivaStatus,
+		type EqivaStatus
 	} from '$lib/services/eqiva';
+
+	let { compact = false }: { compact?: boolean } = $props();
 
 	// Bench/door test surface: ask the board to lock or unlock and read back what the
 	// lock itself reported. Deliberately separate from the pairing card - pairing is a
@@ -36,7 +38,7 @@
 		0: 'unlocked',
 		1: 'locked',
 		2: 'jammed',
-		3: 'unknown',
+		3: 'unknown'
 	};
 	const WIRE_STATES: Record<number, string> = {
 		[-1]: 'no reading',
@@ -44,14 +46,16 @@
 		1: 'moving',
 		2: 'unlocked',
 		3: 'locked',
-		4: 'opened',
+		4: 'opened'
 	};
 	const homeName = (code?: number) => HOME_STATES[code ?? -1] ?? `code ${code}`;
 	const wireName = (code?: number) => WIRE_STATES[code ?? -1] ?? `code ${code}`;
 
 	// The board says "ok" when a session ended without fault; only a real fault name
 	// is worth explaining.
-	const fault = $derived(status?.lastJob?.error && status.lastJob.error !== 'ok' ? status.lastJob.error : '');
+	const fault = $derived(
+		status?.lastJob?.error && status.lastJob.error !== 'ok' ? status.lastJob.error : ''
+	);
 
 	const verified = $derived(homeName(status?.verifiedState));
 
@@ -68,12 +72,14 @@
 				: ''
 	);
 	const verifiedAge = $derived(
-		status?.verifiedAgeMs === undefined ? '' : `${Math.round(status.verifiedAgeMs / 1000)} s ago`,
+		status?.verifiedAgeMs === undefined
+			? ''
+			: `${Math.round(status.verifiedAgeMs / 1000)} s ago`
 	);
 	const wanted = $derived(
 		status?.requestedTarget === undefined || status.requestedTarget === status.verifiedState
 			? ''
-			: homeName(status.requestedTarget),
+			: homeName(status.requestedTarget)
 	);
 	const lastJob = $derived(status?.lastJob);
 	const canActuate = $derived(Boolean(status?.registered && status?.credentialConfirmed));
@@ -84,7 +90,7 @@
 				? 'no lock registered'
 				: !status.credentialConfirmed
 					? 'the credential is still pending confirmation'
-					: '',
+					: ''
 	);
 
 	async function refresh() {
@@ -113,10 +119,10 @@
 			await refresh();
 			const job = status?.lastJob;
 			if ((status?.counters.jobsRun ?? 0) <= prevJobs || !job) continue;
-			if (status?.inMotion) continue;  // bolt still travelling; the board is reading again
+			if (status?.inMotion) continue; // bolt still travelling; the board is reading again
 			if (want >= 0 && (status?.verifiedState ?? -1) === want) return;
 			if (fault || job.commandSent === false) return;
-			if (want < 0) return;  // a plain read: any new answer at rest is the answer
+			if (want < 0) return; // a plain read: any new answer at rest is the answer
 		}
 	}
 
@@ -129,10 +135,17 @@
 	function receiptLine(receipt: { seq: number; sendsBefore: number }) {
 		const sends = status?.counters.commandsSent;
 		const skips = status?.counters.writesSkipped;
-		const delta = typeof sends === 'number' && receipt.sendsBefore >= 0 ? sends - receipt.sendsBefore : undefined;
+		const delta =
+			typeof sends === 'number' && receipt.sendsBefore >= 0 ? sends - receipt.sendsBefore : undefined;
 		const asked =
-			delta === undefined ? '' : delta === 0 ? 'no COMMAND sent' : `${delta} COMMAND${delta === 1 ? '' : 's'} sent`;
-		const skipped = status?.lastJob?.writeSkipped ? ', a fresh read said the bolt was already there' : '';
+			delta === undefined
+				? ''
+				: delta === 0
+					? 'no COMMAND sent'
+					: `${delta} COMMAND${delta === 1 ? '' : 's'} sent`;
+		const skipped = status?.lastJob?.writeSkipped
+			? ', a fresh read said the bolt was already there'
+			: '';
 		return (
 			`request #${receipt.seq} ${status?.lastRequestVerdict ?? 'no verdict'}` +
 			`${asked ? `, ${asked}` : ''}${skipped} (sends ${sends ?? '-'} / skips ${skips ?? '-'})`
@@ -148,7 +161,8 @@
 		while (Date.now() < deadline) {
 			await new Promise((resolve) => setTimeout(resolve, 2000));
 			await refresh();
-			if (boot !== undefined && status?.bootId !== undefined && status.bootId !== boot) return 'rebooted';
+			if (boot !== undefined && status?.bootId !== undefined && status.bootId !== boot)
+				return 'rebooted';
 			if ((status?.lastFinishedRequest ?? 0) === seq) return 'finished';
 		}
 		return 'timeout';
@@ -164,7 +178,8 @@
 		if ((status?.verifiedState ?? -1) === want) {
 			return `${which}: bolt is ${verified}${job.commandSent ? '' : ', and no command was needed'}${facts}`;
 		}
-		if (status?.inMotion) return `${which}: bolt still moving (${said}); the board is reading again${facts}`;
+		if (status?.inMotion)
+			return `${which}: bolt still moving (${said}); the board is reading again${facts}`;
 		if (!job.commandSent) {
 			return `${which}: nothing was sent - ${said}${job.writeSkipped ? ', because a fresh read in that session found the bolt already there' : ''}${facts}`;
 		}
@@ -192,12 +207,11 @@
 				if (how === 'rebooted') {
 					note = `request #${ack.requestSeq}: the board restarted, so this boot has no answer for it`;
 				} else {
-					note = verdict(which, { seq: ack.requestSeq, sendsBefore }) +
+					note =
+						verdict(which, { seq: ack.requestSeq, sendsBefore }) +
 						(how === 'timeout' ? ' | no verdict within 120 s, and an unfinished request is not a pass' : '');
 				}
 			} else {
-				// Older firmware answers without a receipt: fall back to watching the job
-				// counters, and say so rather than presenting that as the same evidence.
 				note = `${which} queued (no request id from this board): the session runs on the board, then the bolt may take 5-15 s to start`;
 				await awaitVerdict(prevJobs, which === 'lock' ? 1 : 0);
 				note = verdict(which);
@@ -236,112 +250,122 @@
 	});
 </script>
 
-<div class="card bg-base-200 shadow-xl border border-base-300">
-	<div class="card-body gap-4">
-		<h2 class="card-title">Bolt test</h2>
-
-		<div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-			<span class="text-2xl font-semibold" role="status" aria-live="polite">{verified}</span>
-			{#if status?.inMotion}
-				<span class="badge badge-info badge-sm">bolt moving</span>
-			{/if}
-			{#if wanted}
-				<span class="badge badge-outline badge-sm">wanted: {wanted}</span>
-			{/if}
-			{#if verifiedAge}
-				<span class="text-sm text-base-content/60">verified {verifiedAge}</span>
-			{/if}
-			{#if status?.linkUp}
-				<span class="badge badge-outline badge-sm">link up</span>
-			{:else}
-				<span class="badge badge-outline badge-sm">link down</span>
-			{/if}
-			{#if status?.calibrationNeeded}
-				<span class="badge badge-warning badge-sm" role="alert">calibration needed</span>
-			{/if}
+<div class="panel panel-pad flex flex-col gap-4">
+	<div class="flex items-start justify-between gap-3">
+		<div>
+			<h2 class="panel-title">{compact ? 'Lock status' : 'Bolt control'}</h2>
+			<p class="panel-sub">Lock and unlock the door and read back what the lock reports.</p>
 		</div>
-
-		{#if status?.calibrationNeeded}
-			<p class="text-sm text-warning" role="alert">
-				The lock cannot tell where its bolt is{calibrationReasonNote}. It will answer
-				&laquo;unknown&raquo; to every read, and a Lock or Unlock now cannot be confirmed
-				either way. It learns again only once the bolt has travelled <strong>both</strong>
-				directions: run one Lock, let it finish however it ends, then one Unlock, and do not
-				press again while a request is still open.
-			</p>
-		{/if}
-
-		<p class="text-sm text-base-content/70">
-			{#if status}
-				registered {status.registered ? 'yes' : 'no'} · credential
-				{status.credentialConfirmed ? 'confirmed' : status.pendingPairing ? 'pending' : 'none'}
-				{#if status.address}· lock {status.address}{/if}
-				{#if status.userId !== undefined}· user {status.userId}{/if}
-				· jobs {status.counters.jobsRun} run / {status.counters.jobsFailed} failed
-				{#if status.counters.jobsDropped}/ {status.counters.jobsDropped} dropped{/if}
-				{#if status.counters.commandsSent !== undefined}
-					· since boot: {status.counters.commandsSent} COMMAND {status.counters.commandsSent === 1 ? 'write' : 'writes'}
-					/ {status.counters.writesSkipped ?? 0} skipped by a fresh read
-				{/if}
-				{#if status.requestSeq}
-					· request #{status.requestSeq} outstanding{#if status.lastFinishedRequest}
-						, last was #{status.lastFinishedRequest}: {status.lastRequestVerdict ?? 'unknown'}{/if}
-				{:else if status.lastFinishedRequest}
-					· last request #{status.lastFinishedRequest}: {status.lastRequestVerdict ?? 'unknown'}
-				{/if}
-			{:else}
-				Reading the board…
-			{/if}
-		</p>
-
-		{#if lastJob?.stage}
-			<p class="text-sm text-base-content/60">
-				last session: {lastJob.stage}
-				· lock said {wireName(lastJob.lockStatus)}
-				· {lastJob.commandSent ? 'command sent' : lastJob.writeSkipped ? 'write skipped: the bolt was already there' : 'read only'}
-				· {lastJob.motionSeen ? 'motion seen' : 'no motion'}
-				{#if fault}· {explainEqivaError(fault)}{/if}
-				{#if lastJob.bleRssi !== undefined}· BLE {lastJob.bleRssi} dBm{/if}
-			</p>
-		{/if}
-
-		{#if status?.followUpInMs}
-			<p class="text-sm text-base-content/60">
-				the board will {status.followUpDecides === false ? 'read the lock again' : 'read and decide again for the request it never wrote'} in {Math.ceil(status.followUpInMs / 1000)} s
-			</p>
-		{/if}
-
-		<div class="flex flex-wrap gap-2">
-			<button class="btn btn-primary" type="button" disabled={busy !== '' || !canActuate}
-				onclick={() => act('lock')}>
-				{#if busy === 'lock'}
-					<span class="loading loading-spinner loading-xs"></span>
-				{/if}
-				Lock
-			</button>
-			<button class="btn btn-secondary" type="button" disabled={busy !== '' || !canActuate}
-				onclick={() => act('unlock')}>
-				{#if busy === 'unlock'}
-					<span class="loading loading-spinner loading-xs"></span>
-				{/if}
-				Unlock
-			</button>
-			<button class="btn btn-ghost" type="button" disabled={busy !== ''} onclick={() => readState()}>
-				{#if busy === 'read'}
-					<span class="loading loading-spinner loading-xs"></span>
-				{/if}
-				Read state
-			</button>
-		</div>
-
-		{#if note}
-			<p class="text-sm" role="status">{note}</p>
-		{/if}
-		{#if error}
-			<p class="text-sm text-error" role="alert">{error}</p>
-		{/if}
-		{#if blockedBecause}
-			<p class="text-sm text-base-content/60">Lock/Unlock are disabled: {blockedBecause}.</p>
+		{#if status?.linkUp}
+			<span class="badge badge-success">Link up</span>
+		{:else}
+			<span class="badge">Link down</span>
 		{/if}
 	</div>
+
+	<div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+		<span class="text-3xl font-bold tracking-tight" role="status" aria-live="polite">{verified}</span>
+		{#if status?.inMotion}
+			<span class="badge badge-info">bolt moving</span>
+		{/if}
+		{#if wanted}
+			<span class="badge badge-outline">wanted: {wanted}</span>
+		{/if}
+		{#if verifiedAge}
+			<span class="text-xs text-muted">verified {verifiedAge}</span>
+		{/if}
+		{#if status?.calibrationNeeded}
+			<span class="badge badge-warning" role="alert">calibration needed</span>
+		{/if}
+	</div>
+
+	{#if status?.calibrationNeeded}
+		<p class="alert alert-warning" role="alert">
+			The lock cannot tell where its bolt is{calibrationReasonNote}. It will answer
+			&laquo;unknown&raquo; to every read, and a Lock or Unlock now cannot be confirmed
+			either way. It learns again only once the bolt has travelled <strong>both</strong>
+			directions: run one Lock, let it finish however it ends, then one Unlock, and do not
+			press again while a request is still open.
+		</p>
+	{/if}
+
+	<div class="flex flex-wrap gap-2">
+		<button class="btn btn-primary" type="button" disabled={busy !== '' || !canActuate}
+			onclick={() => act('lock')}>
+			{#if busy === 'lock'}
+				<span class="loading-spinner loading-xs"></span>
+			{/if}
+			Lock
+		</button>
+		<button class="btn btn-outline" type="button" disabled={busy !== '' || !canActuate}
+			onclick={() => act('unlock')}>
+			{#if busy === 'unlock'}
+				<span class="loading-spinner loading-xs"></span>
+			{/if}
+			Unlock
+		</button>
+		<button class="btn btn-ghost" type="button" disabled={busy !== ''} onclick={() => readState()}>
+			{#if busy === 'read'}
+				<span class="loading-spinner loading-xs"></span>
+			{/if}
+			Read state
+		</button>
+	</div>
+
+	{#if note}
+		<p class="text-[12.5px] leading-relaxed" role="status">{note}</p>
+	{/if}
+	{#if error}
+		<p class="alert alert-error" role="alert">{error}</p>
+	{/if}
+	{#if blockedBecause}
+		<p class="text-xs text-muted">Lock/Unlock are disabled: {blockedBecause}.</p>
+	{/if}
+
+	{#if !compact}
+		<details class="subpanel">
+			<summary class="text-xs font-semibold text-muted">Diagnostics</summary>
+			<div class="mt-3 space-y-2">
+				<p class="text-xs leading-relaxed text-muted">
+					{#if status}
+						registered {status.registered ? 'yes' : 'no'} · credential
+						{status.credentialConfirmed ? 'confirmed' : status.pendingPairing ? 'pending' : 'none'}
+						{#if status.address}· lock {status.address}{/if}
+						{#if status.userId !== undefined}· user {status.userId}{/if}
+						· jobs {status.counters.jobsRun} run / {status.counters.jobsFailed} failed
+						{#if status.counters.jobsDropped}/ {status.counters.jobsDropped} dropped{/if}
+						{#if status.counters.commandsSent !== undefined}
+							· since boot: {status.counters.commandsSent} COMMAND {status.counters.commandsSent === 1 ? 'write' : 'writes'}
+							/ {status.counters.writesSkipped ?? 0} skipped by a fresh read
+						{/if}
+						{#if status.requestSeq}
+							· request #{status.requestSeq} outstanding{#if status.lastFinishedRequest}
+								, last was #{status.lastFinishedRequest}: {status.lastRequestVerdict ?? 'unknown'}{/if}
+						{:else if status.lastFinishedRequest}
+							· last request #{status.lastFinishedRequest}: {status.lastRequestVerdict ?? 'unknown'}
+						{/if}
+					{:else}
+						Reading the board…
+					{/if}
+				</p>
+
+				{#if lastJob?.stage}
+					<p class="text-xs leading-relaxed text-muted">
+						last session: {lastJob.stage}
+						· lock said {wireName(lastJob.lockStatus)}
+						· {lastJob.commandSent ? 'command sent' : lastJob.writeSkipped ? 'write skipped: the bolt was already there' : 'read only'}
+						· {lastJob.motionSeen ? 'motion seen' : 'no motion'}
+						{#if fault}· {explainEqivaError(fault)}{/if}
+						{#if lastJob.bleRssi !== undefined}· BLE {lastJob.bleRssi} dBm{/if}
+					</p>
+				{/if}
+
+				{#if status?.followUpInMs}
+					<p class="text-xs leading-relaxed text-muted">
+						the board will {status.followUpDecides === false ? 'read the lock again' : 'read and decide again for the request it never wrote'} in {Math.ceil(status.followUpInMs / 1000)} s
+					</p>
+				{/if}
+			</div>
+		</details>
+	{/if}
 </div>

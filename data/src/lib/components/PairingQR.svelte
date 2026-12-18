@@ -30,8 +30,7 @@
 		if (digits.length !== 8) return null;
 
 		const code = BigInt(digits);
-		const value =
-			(BigInt(category) << 31n) | (2n << 27n) | code;
+		const value = (BigInt(category) << 31n) | (2n << 27n) | code;
 
 		let encoded = '';
 		let n = value;
@@ -61,29 +60,27 @@
 	});
 </script>
 
-<div class="py-2 px-3 bg-base-100 rounded-lg">
-	<p class="text-sm font-medium mb-2">HomeKit Pairing</p>
+<div class="subpanel">
+	<p class="text-sm font-semibold">HomeKit Pairing</p>
 
 	{#if svg}
-		<div class="flex flex-col sm:flex-row items-center gap-4">
+		<div class="mt-3 flex flex-col items-center gap-4 sm:flex-row">
 			<!-- White backing: QR scanners need light quiet-zone contrast, which a
 			     dark UI theme would otherwise destroy. -->
-			<div class="bg-white p-2 rounded-lg shrink-0 w-40 h-40 [&>svg]:w-full [&>svg]:h-full">
+			<div class="size-40 shrink-0 rounded-lg bg-white p-2 [&>svg]:h-full [&>svg]:w-full">
 				{@html svg}
 			</div>
 			<div class="text-center sm:text-left">
-				<p class="text-xs opacity-60 mb-1">Setup code</p>
-				<p class="text-2xl font-mono tracking-wider mb-2">{formattedCode}</p>
-				<p class="text-xs opacity-60">
+				<p class="mb-1 text-[11px] text-muted">Setup code</p>
+				<p class="mb-2 font-mono text-2xl tracking-wider">{formattedCode}</p>
+				<p class="text-[11px] leading-relaxed text-muted">
 					Scan with the Home app, or enter the code manually via
 					<span class="whitespace-nowrap">Add Accessory &rarr; More options</span>.
 				</p>
-				<p class="text-xs opacity-40 mt-2 font-mono break-all">{payloadUri}</p>
+				<p class="mt-2 font-mono text-[10px] break-all text-muted">{payloadUri}</p>
 			</div>
 		</div>
 	{:else}
-		<p class="text-xs opacity-60">
-			Set an 8-digit setup code to generate a pairing QR code.
-		</p>
+		<p class="mt-2 text-xs text-muted">Set an 8-digit setup code to generate a pairing QR code.</p>
 	{/if}
 </div>

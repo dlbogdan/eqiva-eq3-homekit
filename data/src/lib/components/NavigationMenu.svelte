@@ -1,246 +1,140 @@
 <script lang="ts">
-	import { onMount } from "svelte";
-	import {
-		getCurrentTheme,
-		toggleTheme,
-		initTheme,
-		logoSrc,
-	} from "$lib/stores/theme.svelte.js";
-	import { websocketState } from "$lib/stores/websocket.svelte";
-	import { p } from "sv-router/generated";
+	import { onMount } from 'svelte';
+	import { getCurrentTheme, toggleTheme, initTheme, logoSrc } from '$lib/stores/theme.svelte.js';
+	import { websocketState } from '$lib/stores/websocket.svelte';
+	import { p } from 'sv-router/generated';
 	import { isActiveLink } from 'sv-router';
-    import { systemInfo } from "$lib/stores/system.svelte";
+	import { systemInfo } from '$lib/stores/system.svelte';
+	import Icon from './Icon.svelte';
 
-	let { onClose, id } = $props();
+	let { onClose = () => {}, id }: { onClose?: () => void; id?: string } = $props();
 
 	onMount(() => {
 		initTheme();
 	});
+
+	const groups = [
+		{
+			label: 'Door',
+			items: [
+				{ href: '/eqiva', label: 'Lock', icon: 'lock' },
+				{ href: '/keypad', label: 'Keypad', icon: 'keypad' }
+			]
+		},
+		{
+			label: 'Integrations',
+			items: [
+				{ href: '/homekit', label: 'Apple Home', icon: 'home' },
+				{ href: '/mqtt', label: 'MQTT', icon: 'mqtt' }
+			]
+		},
+		{
+			label: 'Hardware',
+			items: [
+				{ href: '/hardware', label: 'Peripherals', icon: 'chip' },
+				{ href: '/triggers', label: 'Indicators & Triggers', icon: 'zap' }
+			]
+		},
+		{
+			label: 'System',
+			items: [
+				{ href: '/system', label: 'Settings', icon: 'settings' },
+				{ href: '/ota', label: 'Updates', icon: 'update' },
+				{ href: '/logs', label: 'Logs', icon: 'logs' }
+			]
+		}
+	] as const;
 </script>
 
 <div
-	class="lg:bg-base-200 bg-base-100 text-base-content w-64 lg:w-full max-lg:h-dvh h-full flex flex-col overflow-hidden"
+	class="flex h-full w-full flex-col overflow-hidden bg-base-200 text-base-content"
 	role="navigation"
 	aria-label="Main navigation"
 	{id}
 >
-	<!-- Header Section -->
-	<div class="hidden lg:block w-64">
-		<div class="flex items-center px-4 mt-4 mb-2 w-full">
-			<div class="flex size-10 items-center justify-center rounded-lg bg-info/20 w-12 p-2">
-				<img src={logoSrc()} alt="HomeKey-ESP32 logo" class="size-7" />
+	<!-- Brand -->
+	<div class="hidden lg:flex items-center gap-3 px-4 pt-5 pb-3">
+		<div class="flex size-9 items-center justify-center rounded-xl bg-primary/10 p-1.5">
+			<img src={logoSrc()} alt="HomeKey-ESP32 logo" class="size-6" />
+		</div>
+		<div class="min-w-0">
+			<div class="truncate text-sm font-bold leading-tight">
+				{#if !systemInfo.deviceName}
+					<span class="skeleton h-4 w-28"></span>
+				{:else}
+					{systemInfo.deviceName}
+				{/if}
 			</div>
-			<div class="flex items-start flex-col w-full">
-				<span class="pl-2 text-sm font-bold">
-          {#if !systemInfo.deviceName}
-            <div class="skeleton h-5 w-32"></div>
-          {:else}
-            {systemInfo.deviceName}
-          {/if}
-        </span>
-				<div class="pl-2 flex items-center gap-1">
-					<div class="inline-grid *:[grid-area:1/1]">
-						<div
-							class="status animate-ping"
-							class:status-success={websocketState.connected}
-							class:status-error={!websocketState.connected}
-							class:status-warning={websocketState.state ==
-								"reconnecting"}
-						></div>
-						<div
-							class="status"
-							class:status-success={websocketState.connected}
-							class:status-error={!websocketState.connected}
-							class:status-warning={websocketState.state ==
-								"reconnecting"}
-						></div>
-					</div>
-					<span
-						class="text-xs"
-						class:text-success={websocketState.connected}
-						class:text-error={!websocketState.connected}
-						class:text-warning={websocketState.state ==
-							"reconnecting"}
-						>{websocketState.state == "open"
-							? "Online"
-							: websocketState.state == "reconnecting"
-								? "Reconnecting"
-								: "Offline"}</span
-					>
-				</div>
+			<div class="mt-0.5 flex items-center gap-1.5">
+				<span
+					class="size-2 rounded-full {websocketState.connected
+						? 'bg-ok'
+						: websocketState.state === 'reconnecting'
+							? 'bg-warn'
+							: 'bg-bad'}"
+				></span>
+				<span
+					class="text-[11px] {websocketState.connected
+						? 'text-ok'
+						: websocketState.state === 'reconnecting'
+							? 'text-warn'
+							: 'text-bad'}"
+				>
+					{websocketState.state === 'open'
+						? 'Online'
+						: websocketState.state === 'reconnecting'
+							? 'Reconnecting'
+							: 'Offline'}
+				</span>
 			</div>
 		</div>
 	</div>
-	<div class="divider hidden lg:flex m-1"></div>
-	<!-- Menu Section -->
-	<!-- svelte-ignore a11y_click_events_have_key_events -->
-	<ul
-		class="menu flex-1 min-h-0 bg-base-100 lg:bg-base-200 overflow-y-auto w-full"
-		role="menu"
-		onclick={onClose}
-	>
-		<li class="my-1" role="menuitem">
-			<a href={p('/')} class="text-lg flex items-center" {@attach isActiveLink({ className: 'bg-neutral' })}>
-				<svg
-					xmlns="http://www.w3.org/2000/svg"
-					class="h-6 w-6 mr-1"
-					fill="none"
-					viewBox="0 0 24 24"
-					stroke="currentColor"
-					aria-hidden="true"
-				>
-					<path
-						stroke-linecap="round"
-						stroke-linejoin="round"
-						stroke-width="2"
-						d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
-					/>
-				</svg>
-				Info
-			</a>
-		</li>
-		<li class="my-1" role="menuitem">
-			<a href={p('/mqtt')} class="text-lg flex items-center" {@attach isActiveLink({ className: 'bg-neutral' })}>
-				<svg
-					xmlns="http://www.w3.org/2000/svg"
-					fill="none"
-					viewBox="0 0 24 24"
-					stroke-width="1.5"
-					stroke="currentColor"
-					class="w-6 mr-1"
-					aria-hidden="true"
-				>
-					<path
-						stroke-linecap="round"
-						stroke-linejoin="round"
-						d="M9.348 14.652a3.75 3.75 0 0 1 0-5.304m5.304 0a3.75 3.75 0 0 1 0 5.304m-7.425 2.121a6.75 6.75 0 0 1 0-9.546m9.546 0a6.75 6.75 0 0 1 0 9.546M5.106 18.894c-3.808-3.807-3.808-9.98 0-13.788m13.788 0c3.808 3.807 3.808 9.98 0 13.788M12 12h.008v.008H12V12Zm.375 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Z"
-					/>
-				</svg>
-				MQTT
-			</a>
-		</li>
-		<li class="my-1" role="menuitem">
-			<a href={p('/eqiva')} class="text-lg flex items-center" {@attach isActiveLink({ className: 'bg-neutral' })}>
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" class="h-6 w-6 mr-1">
-          <path fill-rule="evenodd" d="M8 1a3.5 3.5 0 0 0-3.5 3.5V7H4a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V8a1 1 0 0 0-1-1h-.5V4.5A3.5 3.5 0 0 0 8 1Zm2 6H6V4.5a2 2 0 1 1 4 0V7Z" clip-rule="evenodd" />
-        </svg>
-				Lock
-			</a>
-		</li>
-		<li class="my-1" role="menuitem">
-			<a href={p('/actions')} class="text-lg flex items-center" {@attach isActiveLink({ className: 'bg-neutral' })}>
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" class="h-6 w-6 mr-1">
-          <path fill-rule="evenodd" d="M9.58 1.077a.75.75 0 0 1 .405.82L9.165 6h4.085a.75.75 0 0 1 .567 1.241l-6.5 7.5a.75.75 0 0 1-1.302-.638L6.835 10H2.75a.75.75 0 0 1-.567-1.241l6.5-7.5a.75.75 0 0 1 .897-.182Z" clip-rule="evenodd" />
-        </svg>
-				Actions
-			</a>
-		</li>
-		<li class="my-1" role="menuitem">
-			<a href={p('/misc')} class="text-lg flex items-center" {@attach isActiveLink({ className: 'bg-neutral' })}>
-				<svg
-					xmlns="http://www.w3.org/2000/svg"
-					class="h-6 w-6 mr-1"
-					fill="none"
-					viewBox="0 0 24 24"
-					stroke="currentColor"
-					aria-hidden="true"
-				>
-					<path
-						stroke-linecap="round"
-						stroke-linejoin="round"
-						stroke-width="2"
-						d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"
-					/>
-					<path
-						stroke-linecap="round"
-						stroke-linejoin="round"
-						stroke-width="2"
-						d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
-					/>
-				</svg>
-				System
-			</a>
-		</li>
-		<li class="my-1" role="menuitem">
-			<a href={p('/ota')} class="text-lg flex items-center" {@attach isActiveLink({ className: 'bg-neutral' })}>
-				<svg
-					xmlns="http://www.w3.org/2000/svg"
-					class="h-6 w-6 mr-1"
-					fill="none"
-					viewBox="0 0 24 24"
-					stroke="currentColor"
-					aria-hidden="true"
-				>
-					<path
-						stroke-linecap="round"
-						stroke-linejoin="round"
-						stroke-width="2"
-						d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"
-					/>
-				</svg>
-				OTA Update
-			</a>
-		</li>
-		<li class="my-1" role="menuitem">
-			<a href={p('/logs')} class="text-lg flex items-center" {@attach isActiveLink({ className: 'bg-neutral' })}>
-				<svg
-					xmlns="http://www.w3.org/2000/svg"
-					class="h-6 w-6 mr-1"
-					fill="none"
-					viewBox="0 0 24 24"
-					stroke="currentColor"
-					aria-hidden="true"
-				>
-					<path
-						stroke-linecap="round"
-						stroke-linejoin="round"
-						stroke-width="2"
-						d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
-					/>
-				</svg>
-				Logs
-			</a>
-		</li>
-	</ul>
-  <div class="divider mb-0"></div>
-	<!-- Footer Section -->
-	<div class="flex self-start justify-between p-4">
-		<label class="swap swap-rotate" aria-label="Toggle theme">
-			<input
-				type="checkbox"
-				onclick={toggleTheme}
-				checked={getCurrentTheme() !== "dracula"}
-			/>
-			<svg
-				class="swap-on w-5 h-5"
-				xmlns="http://www.w3.org/2000/svg"
-				fill="none"
-				viewBox="0 0 24 24"
-				stroke="currentColor"
-				stroke-width="2"
-				aria-hidden="true"
-			>
-				<path
-					stroke-linecap="round"
-					stroke-linejoin="round"
-					d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"
-				/>
-			</svg>
-			<svg
-				class="swap-off w-5 h-5"
-				xmlns="http://www.w3.org/2000/svg"
-				fill="none"
-				viewBox="0 0 24 24"
-				stroke="currentColor"
-				stroke-width="2"
-				aria-hidden="true"
-			>
-				<path
-					stroke-linecap="round"
-					stroke-linejoin="round"
-					d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z"
-				/>
-			</svg>
-		</label>
+
+	<!-- Mobile brand / close -->
+	<div class="flex items-center justify-between border-b border-line px-4 py-3 lg:hidden">
+		<div class="flex items-center gap-2.5">
+			<img src={logoSrc()} alt="HomeKey-ESP32 logo" class="size-5" />
+			<span class="text-sm font-bold">{systemInfo.deviceName || 'HomeKey-ESP32'}</span>
+		</div>
+		<button type="button" class="btn btn-ghost btn-sm btn-square" onclick={onClose} aria-label="Close menu">
+			<Icon name="x" size={18} />
+		</button>
+	</div>
+
+	<!-- Links -->
+	<nav class="min-h-0 flex-1 overflow-y-auto px-3 py-2">
+		<a
+			href={p('/')}
+			class="nav-link"
+			onclick={onClose}
+			{@attach isActiveLink({ className: 'nav-active' })}
+		>
+			<Icon name="overview" />
+			<span>Overview</span>
+		</a>
+
+		{#each groups as group (group.label)}
+			<div class="nav-group-label">{group.label}</div>
+			<div class="flex flex-col gap-0.5">
+				{#each group.items as item (item.href)}
+					<a
+						href={p(item.href)}
+						class="nav-link"
+						onclick={onClose}
+						{@attach isActiveLink({ className: 'nav-active' })}
+					>
+						<Icon name={item.icon} />
+						<span>{item.label}</span>
+					</a>
+				{/each}
+			</div>
+		{/each}
+	</nav>
+
+	<div class="border-t border-line p-3">
+		<button type="button" class="nav-link w-full" onclick={toggleTheme} aria-label="Toggle theme">
+			<Icon name={getCurrentTheme() === 'dark' ? 'sun' : 'moon'} />
+			<span>{getCurrentTheme() === 'dark' ? 'Light theme' : 'Dark theme'}</span>
+		</button>
 	</div>
 </div>

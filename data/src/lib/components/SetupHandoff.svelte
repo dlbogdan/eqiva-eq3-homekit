@@ -10,20 +10,20 @@
 
 {#if setupHandoff.phase === 'finishing'}
 	<p role="status" class="flex items-center gap-3 text-sm">
-		<span class="loading loading-spinner loading-sm" aria-hidden="true"></span>
+		<span class="loading-spinner loading-sm" aria-hidden="true"></span>
 		Closing the board&rsquo;s access point&hellip;
 	</p>
 {:else if setupHandoff.phase === 'waiting'}
 	<p role="status" class="flex items-center gap-3 text-sm">
-		<span class="loading loading-spinner loading-sm" aria-hidden="true"></span>
+		<span class="loading-spinner loading-sm" aria-hidden="true"></span>
 		Restarting on your network&hellip;
 	</p>
-	<a class="link link-hover text-sm font-mono select-all" href={setupHandoff.boardUrl}>
+	<a class="link text-sm font-mono select-all" href={setupHandoff.boardUrl}>
 		{setupHandoff.boardUrl}
 	</a>
 {:else if setupHandoff.phase === 'refused'}
 	<p role="alert" class="text-sm">{setupHandoff.message}</p>
-	<p class="text-sm text-base-content/60">
+	<p class="text-sm text-muted">
 		The board kept its access point up &mdash;
 		<a class="link" href="/eqiva">set it up here</a>.
 	</p>
@@ -31,5 +31,5 @@
 	<p role="alert" class="text-sm">
 		Not answering at <span class="font-mono select-all">{setupHandoff.boardUrl}</span> yet.
 	</p>
-	<a class="link link-primary text-sm" href={setupHandoff.boardUrl}>Open it</a>
+	<a class="link text-sm" href={setupHandoff.boardUrl}>Open it</a>
 {/if}

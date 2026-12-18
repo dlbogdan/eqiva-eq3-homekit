@@ -20,7 +20,7 @@
 		nfcConnected?: boolean;
 		loading?: boolean;
 		nfcFastPollingEnabled: boolean;
-    overrideStrappingRestriction: boolean;
+		overrideStrappingRestriction: boolean;
 	}
 
 	let {
@@ -38,9 +38,9 @@
 		ethSpiConfig = $bindable(),
 		ethConfig,
 		nfcFastPollingEnabled = $bindable(false),
-    overrideStrappingRestriction = $bindable(),
+		overrideStrappingRestriction = $bindable(),
 		nfcConnected = false,
-		loading = false,
+		loading = false
 	}: Props = $props();
 
 	const isCaptivePortal = $derived(route.pathname.startsWith('/captive-portal'));
@@ -54,9 +54,7 @@
 	// presets, and no reader to be "connected" or not.
 	const nfcDisabled = $derived(nfcReaderType === 3);
 	const pinLabels = $derived(
-		isI2cReader
-			? ['SDA Pin', 'SCL Pin', '', '']
-			: ['SS Pin', 'SCK Pin', 'MISO Pin', 'MOSI Pin']
+		isI2cReader ? ['SDA Pin', 'SCL Pin', '', ''] : ['SS Pin', 'SCK Pin', 'MISO Pin', 'MOSI Pin']
 	);
 
 	let currentEthChip = $derived(() => {
@@ -68,59 +66,58 @@
 </script>
 
 <div class="space-y-4">
-  {#if ethernetEnabled && !currentEthChip()?.emac}
-    <SpiEthernetNote spiNumBuses={ethConfig?.numSpiBuses ?? 1} selectedBus={ethSpiBus} />
-  {/if}
-	<div class="py-2 px-3 bg-base-100 rounded-lg">
-		<div class="flex items-center justify-between mb-2">
-			<p class="text-sm font-medium">GPIO Allocation</p>
+	{#if ethernetEnabled && !currentEthChip()?.emac}
+		<SpiEthernetNote spiNumBuses={ethConfig?.numSpiBuses ?? 1} selectedBus={ethSpiBus} />
+	{/if}
+
+	<!-- GPIO Allocation -->
+	<div class="subpanel">
+		<div class="flex items-center justify-between">
+			<p class="panel-title text-sm">GPIO Allocation</p>
 		</div>
-    <div class="flex justify-between items-center py-2 px-3 bg-error/10 border border-error/20 rounded-lg">
-      <div class="flex items-center gap-2">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="max-w-5 text-error">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126ZM12 15.75h.007v.008H12v-.008Z" />
-        </svg>
-        <div>
-          <p class="text-sm font-medium">Override strapping pins restriction</p>
-          <p class="text-xs text-base-content/60">CAUTION! Using one of the strapping pins can disrupt normal operation if not handled with care.</p>
-        </div>
-      </div>
-      <input
-        type="checkbox"
-        bind:checked={overrideStrappingRestriction}
-        class="toggle toggle-primary toggle-sm"
-        disabled={loading}
-      />
-    </div>
+		<label class="mt-3 flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-bad/25 bg-badsoft px-3 py-2.5">
+			<div>
+				<p class="text-sm font-medium">Override strapping pins restriction</p>
+				<p class="text-xs text-muted">
+					CAUTION! Using one of the strapping pins can disrupt normal operation if not handled with care.
+				</p>
+			</div>
+			<input
+				type="checkbox"
+				class="switch"
+				bind:checked={overrideStrappingRestriction}
+				disabled={loading}
+			/>
+		</label>
 	</div>
+
 	<!-- NFC Reader -->
-	<div class="py-2 px-3 bg-base-100 rounded-lg">
-		<div class="flex items-center justify-between mb-2">
-			<p class="text-sm font-medium">NFC Reader</p>
+	<div class="subpanel space-y-3">
+		<div class="flex items-center justify-between gap-2">
+			<p class="panel-title text-sm">NFC Reader</p>
 			{#if nfcConnected !== undefined && !isCaptivePortal && !nfcDisabled}
 				<div class="flex items-center gap-2">
 					<span class="relative flex h-2.5 w-2.5">
 						{#if nfcConnected}
-							<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-success opacity-75"></span>
-							<span class="relative inline-flex rounded-full h-2.5 w-2.5 bg-success"></span>
+							<span class="absolute inline-flex h-full w-full animate-ping rounded-full bg-ok opacity-60"></span>
+							<span class="relative inline-flex h-2.5 w-2.5 rounded-full bg-ok"></span>
 						{:else}
-							<span class="relative inline-flex rounded-full h-2.5 w-2.5 bg-error"></span>
+							<span class="relative inline-flex h-2.5 w-2.5 rounded-full bg-bad"></span>
 						{/if}
 					</span>
-					<span class="text-xs font-medium {nfcConnected ? 'text-success' : 'text-error'}">
+					<span class="text-xs font-medium {nfcConnected ? 'text-ok' : 'text-bad'}">
 						{nfcConnected ? 'Connected' : 'Disconnected'}
 					</span>
 				</div>
 			{/if}
 		</div>
-		<div class="form-control mb-2">
-			<label class="label" for="nfcReaderType">
-				<span class="label-text text-xs">Reader Type</span>
-			</label>
+
+		<div class="field">
+			<label class="field-label" for="nfcReaderType">Reader Type</label>
 			<select
 				id="nfcReaderType"
 				bind:value={nfcReaderType}
-				class="select select-sm select-bordered w-full"
+				class="select"
 				disabled={loading}
 			>
 				<option value={0}>PN532</option>
@@ -129,162 +126,151 @@
 				<option value={3}>None</option>
 			</select>
 		</div>
+
 		{#if nfcDisabled}
-			<p class="text-xs opacity-60 mb-2">
+			<p class="text-xs leading-relaxed text-muted">
 				No NFC reader: no reader pins are claimed and nothing is polled. The
 				lock is operated from the Apple Home app and its state comes from the
 				lock itself.
 			</p>
 		{:else}
-		<div class="form-control mb-2">
-			<label class="label" for="nfcPreset">
-				<span class="label-text text-xs">Preset</span>
-			</label>
-			<select
-				id="nfcPreset"
-				bind:value={nfcPinsPreset}
-				class="select select-sm select-bordered w-full"
-				disabled={loading}
-			>
-				{#if nfcPresets?.presets}
-					{#each nfcPresets.presets as preset, i}
-						{#if preset.type === nfcReaderType}
-							<option value={i}>{preset.name}</option>
-						{/if}
-					{/each}
+			<div class="field">
+				<label class="field-label" for="nfcPreset">Preset</label>
+				<select
+					id="nfcPreset"
+					bind:value={nfcPinsPreset}
+					class="select"
+					disabled={loading}
+				>
+					{#if nfcPresets?.presets}
+						{#each nfcPresets.presets as preset, i}
+							{#if preset.type === nfcReaderType}
+								<option value={i}>{preset.name}</option>
+							{/if}
+						{/each}
+					{/if}
+					<option value={255}>Custom</option>
+				</select>
+			</div>
+
+			<div class="grid {isI2cReader ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-4'} gap-2">
+				<div class="field">
+					<label class="field-label" for="nfcSsPin">{pinLabels[0]}</label>
+					<input
+						id="nfcSsPin"
+						type="number"
+						disabled={nfcPinsPreset !== 255 || loading}
+						bind:value={nfcGpioPins[0]}
+						class="input"
+					/>
+				</div>
+				<div class="field">
+					<label class="field-label" for="nfcSckPin">{pinLabels[1]}</label>
+					<input
+						id="nfcSckPin"
+						type="number"
+						disabled={nfcPinsPreset !== 255 || loading}
+						bind:value={nfcGpioPins[1]}
+						class="input"
+					/>
+				</div>
+				{#if !isI2cReader}
+					<div class="field">
+						<label class="field-label" for="nfcMisoPin">{pinLabels[2]}</label>
+						<input
+							id="nfcMisoPin"
+							type="number"
+							disabled={nfcPinsPreset !== 255 || loading}
+							bind:value={nfcGpioPins[2]}
+							class="input"
+						/>
+					</div>
+					<div class="field">
+						<label class="field-label" for="nfcMosiPin">{pinLabels[3]}</label>
+						<input
+							id="nfcMosiPin"
+							type="number"
+							disabled={nfcPinsPreset !== 255 || loading}
+							bind:value={nfcGpioPins[3]}
+							class="input"
+						/>
+					</div>
 				{/if}
-				<option value={255}>Custom</option>
-			</select>
-		</div>
-		<div class="grid {isI2cReader ? 'grid-cols-2' : 'grid-cols-4'} gap-2 mb-2">
-			<div class="form-control">
-				<label class="label" for="nfcSsPin">
-					<span class="label-text text-xs">{pinLabels[0]}</span>
-				</label>
-				<input
-					id="nfcSsPin"
-					type="number"
-					disabled={nfcPinsPreset !== 255 || loading}
-					bind:value={nfcGpioPins[0]}
-					class="input input-sm input-bordered w-full"
-				/>
 			</div>
-			<div class="form-control">
-				<label class="label" for="nfcSckPin">
-					<span class="label-text text-xs">{pinLabels[1]}</span>
-				</label>
-				<input
-					id="nfcSckPin"
-					type="number"
-					disabled={nfcPinsPreset !== 255 || loading}
-					bind:value={nfcGpioPins[1]}
-					class="input input-sm input-bordered w-full"
-				/>
-			</div>
-			{#if !isI2cReader}
-				<div class="form-control">
-					<label class="label" for="nfcMisoPin">
-						<span class="label-text text-xs">{pinLabels[2]}</span>
-					</label>
-					<input
-						id="nfcMisoPin"
-						type="number"
-						disabled={nfcPinsPreset !== 255 || loading}
-						bind:value={nfcGpioPins[2]}
-						class="input input-sm input-bordered w-full"
-					/>
-				</div>
-				<div class="form-control">
-					<label class="label" for="nfcMosiPin">
-						<span class="label-text text-xs">{pinLabels[3]}</span>
-					</label>
-					<input
-						id="nfcMosiPin"
-						type="number"
-						disabled={nfcPinsPreset !== 255 || loading}
-						bind:value={nfcGpioPins[3]}
-						class="input input-sm input-bordered w-full"
-					/>
-				</div>
+
+			{#if isI2cReader}
+				<p class="text-xs leading-relaxed text-muted">
+					I2C reader: only SDA and SCL are used. On an M5Stack AtomS3 Lite Grove
+					port that is SDA&nbsp;=&nbsp;2, SCL&nbsp;=&nbsp;1.
+				</p>
 			{/if}
-		</div>
-		{#if isI2cReader}
-			<p class="text-xs opacity-60 mb-2">
-				I2C reader: only SDA and SCL are used. On an M5Stack AtomS3 Lite Grove
-				port that is SDA&nbsp;=&nbsp;2, SCL&nbsp;=&nbsp;1.
-			</p>
 		{/if}
-		{/if}
+
 		{#if nfcReaderType === 1}
-			<div class="grid grid-cols-2 gap-2 mb-2">
-				<div class="form-control">
-					<label class="label" for="nfcIrqPin">
-						<span class="label-text text-xs">IRQ Pin</span>
-					</label>
+			<div class="grid grid-cols-2 gap-2">
+				<div class="field">
+					<label class="field-label" for="nfcIrqPin">IRQ Pin</label>
 					<input
 						id="nfcIrqPin"
 						type="number"
 						disabled={nfcPinsPreset !== 255 || loading}
 						bind:value={nfcIrqPin}
-						class="input input-sm input-bordered w-full"
+						class="input"
 					/>
 				</div>
-				<div class="form-control">
-					<label class="label" for="nfcVenPin">
-						<span class="label-text text-xs">VEN Pin</span>
-					</label>
+				<div class="field">
+					<label class="field-label" for="nfcVenPin">VEN Pin</label>
 					<input
 						id="nfcVenPin"
 						type="number"
 						disabled={nfcPinsPreset !== 255 || loading}
 						bind:value={nfcVenPin}
-						class="input input-sm input-bordered w-full"
+						class="input"
 					/>
 				</div>
 			</div>
 		{/if}
-    {#if !nfcDisabled}
-    <div class="flex items-center justify-between py-2 px-3 bg-base-200 rounded-lg">
-      <div>
-        <p class="text-sm font-medium">Fast NFC Polling</p>
-        <p class="text-xs text-base-content/60">Reduces the delay between poll cycles for quicker tag detection.</p>
-      </div>
-      <input
-        type="checkbox"
-        bind:checked={nfcFastPollingEnabled}
-        class="toggle toggle-primary toggle-sm"
-		disabled={loading}
-      />
-    </div>
-    {/if}
+
+		{#if !nfcDisabled}
+			<label class="switch-row bg-base-200">
+				<div>
+					<p class="switch-row-title">Fast NFC Polling</p>
+					<p class="switch-row-sub">Reduces the delay between poll cycles for quicker tag detection.</p>
+				</div>
+				<input
+					type="checkbox"
+					class="switch"
+					bind:checked={nfcFastPollingEnabled}
+					disabled={loading}
+				/>
+			</label>
+		{/if}
 	</div>
 
 	<!-- Ethernet Configuration -->
-	<div class="py-2 px-3 bg-base-100 rounded-lg">
-		<p class="text-sm font-medium mb-2">Ethernet Configuration</p>
+	<div class="subpanel space-y-3">
+		<p class="panel-title text-sm">Ethernet Configuration</p>
 
-		<div class="flex items-center justify-between mb-3">
+		<label class="switch-row bg-base-200">
 			<div>
-				<p class="text-sm font-medium">Enable Ethernet</p>
-				<p class="text-xs text-base-content/60">Use wired Ethernet instead of WiFi</p>
+				<p class="switch-row-title">Enable Ethernet</p>
+				<p class="switch-row-sub">Use wired Ethernet instead of WiFi</p>
 			</div>
 			<input
 				type="checkbox"
+				class="switch"
 				bind:checked={ethernetEnabled}
-				class="toggle toggle-primary toggle-sm"
 				disabled={loading}
 			/>
-		</div>
+		</label>
 
 		{#if ethernetEnabled}
-			<div class="form-control">
-				<label class="label" for="ethPreset">
-					<span class="label-text text-xs">Board Preset</span>
-				</label>
+			<div class="field">
+				<label class="field-label" for="ethPreset">Board Preset</label>
 				<select
 					id="ethPreset"
 					bind:value={ethActivePreset}
-					class="select select-sm select-bordered w-full"
+					class="select"
 					disabled={loading}
 				>
 					{#if ethConfig?.boardPresets}
@@ -296,15 +282,13 @@
 				</select>
 			</div>
 
-			<div class="form-control">
-				<label class="label" for="ethPhyType">
-					<span class="label-text text-xs">PHY Type</span>
-				</label>
+			<div class="field">
+				<label class="field-label" for="ethPhyType">PHY Type</label>
 				<select
 					id="ethPhyType"
 					bind:value={ethPhyType}
 					disabled={ethActivePreset !== 255 || loading}
-					class="select select-sm select-bordered w-full"
+					class="select"
 				>
 					{#if ethConfig?.supportedChips}
 						{#each ethConfig.supportedChips as chip}
@@ -315,66 +299,56 @@
 			</div>
 
 			{#if currentEthChip()?.emac}
-				<div class="py-2 px-3 bg-base-100 rounded-lg">
-					<p class="text-sm font-medium mb-2">RMII Configuration</p>
-					<div class="grid grid-cols-2 md:grid-cols-3 gap-2">
-						<div class="form-control">
-							<label class="label" for="ethPhyAddr">
-								<span class="label-text text-xs">PHY Address</span>
-							</label>
+				<div class="rounded-lg border border-line bg-base-200 p-3">
+					<p class="mb-2 text-xs font-semibold text-muted">RMII Configuration</p>
+					<div class="grid grid-cols-2 gap-2 md:grid-cols-3">
+						<div class="field">
+							<label class="field-label" for="ethPhyAddr">PHY Address</label>
 							<input
 								id="ethPhyAddr"
 								type="number"
 								bind:value={ethRmiiConfig[0]}
 								disabled={ethActivePreset !== 255 || loading}
-								class="input input-sm input-bordered w-full"
+								class="input"
 							/>
 						</div>
-						<div class="form-control">
-							<label class="label" for="ethPinMdc">
-								<span class="label-text text-xs">Pin MDC</span>
-							</label>
+						<div class="field">
+							<label class="field-label" for="ethPinMdc">Pin MDC</label>
 							<input
 								id="ethPinMdc"
 								type="number"
 								bind:value={ethRmiiConfig[1]}
 								disabled={ethActivePreset !== 255 || loading}
-								class="input input-sm input-bordered w-full"
+								class="input"
 							/>
 						</div>
-						<div class="form-control">
-							<label class="label" for="ethPinMdio">
-								<span class="label-text text-xs">Pin MDIO</span>
-							</label>
+						<div class="field">
+							<label class="field-label" for="ethPinMdio">Pin MDIO</label>
 							<input
 								id="ethPinMdio"
 								type="number"
 								bind:value={ethRmiiConfig[2]}
 								disabled={ethActivePreset !== 255 || loading}
-								class="input input-sm input-bordered w-full"
+								class="input"
 							/>
 						</div>
-						<div class="form-control">
-							<label class="label" for="ethPinPower">
-								<span class="label-text text-xs">Pin Power</span>
-							</label>
+						<div class="field">
+							<label class="field-label" for="ethPinPower">Pin Power</label>
 							<input
 								id="ethPinPower"
 								type="number"
 								bind:value={ethRmiiConfig[3]}
 								disabled={ethActivePreset !== 255 || loading}
-								class="input input-sm input-bordered w-full"
+								class="input"
 							/>
 						</div>
-						<div class="form-control">
-							<label class="label" for="ethRmiiClock">
-								<span class="label-text text-xs">RMII Clock</span>
-							</label>
+						<div class="field">
+							<label class="field-label" for="ethRmiiClock">RMII Clock</label>
 							<select
 								id="ethRmiiClock"
 								bind:value={ethRmiiConfig[4]}
 								disabled={ethActivePreset !== 255 || loading}
-								class="select select-sm select-bordered w-full"
+								class="select"
 							>
 								<option value={0}>GPIO0_IN</option>
 								<option value={1}>GPIO0_OUT</option>
@@ -385,18 +359,16 @@
 					</div>
 				</div>
 			{:else}
-				<div class="py-2 px-3 bg-base-100 rounded-lg">
-					<p class="text-sm font-medium mb-2">SPI Configuration</p>
-					<div class="grid grid-cols-2 md:grid-cols-4 gap-2">
-						<div class="form-control">
-							<label class="label" for="ethSpiBus">
-								<span class="label-text text-xs">SPI Bus</span>
-							</label>
+				<div class="rounded-lg border border-line bg-base-200 p-3">
+					<p class="mb-2 text-xs font-semibold text-muted">SPI Configuration</p>
+					<div class="grid grid-cols-2 gap-2 md:grid-cols-4">
+						<div class="field">
+							<label class="field-label" for="ethSpiBus">SPI Bus</label>
 							<select
 								id="ethSpiBus"
 								bind:value={ethSpiBus}
 								disabled={ethActivePreset !== 255 || loading || ethConfig?.numSpiBuses === 1}
-								class="select select-sm select-bordered w-full"
+								class="select"
 							>
 								<option value={1}>SPI2</option>
 								{#if ethConfig?.numSpiBuses === 2}
@@ -404,88 +376,74 @@
 								{/if}
 							</select>
 						</div>
-						<div class="form-control">
-							<label class="label" for="ethSpiFreq">
-								<span class="label-text text-xs">Freq (MHz)</span>
-							</label>
+						<div class="field">
+							<label class="field-label" for="ethSpiFreq">Freq (MHz)</label>
 							<input
 								id="ethSpiFreq"
 								type="number"
 								bind:value={ethSpiConfig[0]}
 								disabled={ethActivePreset !== 255 || loading}
-								class="input input-sm input-bordered w-full"
+								class="input"
 							/>
 						</div>
-						<div class="form-control">
-							<label class="label" for="ethCsPin">
-								<span class="label-text text-xs">CS Pin</span>
-							</label>
+						<div class="field">
+							<label class="field-label" for="ethCsPin">CS Pin</label>
 							<input
 								id="ethCsPin"
 								type="number"
 								bind:value={ethSpiConfig[1]}
 								disabled={ethActivePreset !== 255 || loading}
-								class="input input-sm input-bordered w-full"
+								class="input"
 							/>
 						</div>
-						<div class="form-control">
-							<label class="label" for="ethIrqPin">
-								<span class="label-text text-xs">IRQ Pin</span>
-							</label>
+						<div class="field">
+							<label class="field-label" for="ethIrqPin">IRQ Pin</label>
 							<input
 								id="ethIrqPin"
 								type="number"
 								bind:value={ethSpiConfig[2]}
 								disabled={ethActivePreset !== 255 || loading}
-								class="input input-sm input-bordered w-full"
+								class="input"
 							/>
 						</div>
-						<div class="form-control">
-							<label class="label" for="ethRstPin">
-								<span class="label-text text-xs">RST Pin</span>
-							</label>
+						<div class="field">
+							<label class="field-label" for="ethRstPin">RST Pin</label>
 							<input
 								id="ethRstPin"
 								type="number"
 								bind:value={ethSpiConfig[3]}
 								disabled={ethActivePreset !== 255 || loading}
-								class="input input-sm input-bordered w-full"
+								class="input"
 							/>
 						</div>
-						<div class="form-control">
-							<label class="label" for="ethSckPin">
-								<span class="label-text text-xs">SCK Pin</span>
-							</label>
+						<div class="field">
+							<label class="field-label" for="ethSckPin">SCK Pin</label>
 							<input
 								id="ethSckPin"
 								type="number"
 								bind:value={ethSpiConfig[4]}
 								disabled={ethActivePreset !== 255 || loading}
-								class="input input-sm input-bordered w-full"
+								class="input"
 							/>
 						</div>
-						<div class="form-control">
-							<label class="label" for="ethMisoPin">
-								<span class="label-text text-xs">MISO Pin</span>
-							</label>
+						<div class="field">
+							<label class="field-label" for="ethMisoPin">MISO Pin</label>
 							<input
 								id="ethMisoPin"
 								type="number"
 								bind:value={ethSpiConfig[5]}
 								disabled={ethActivePreset !== 255 || loading}
-								class="input input-sm input-bordered w-full"
+								class="input"
 							/>
 						</div>
-						<div class="form-control">
-							<label class="label" for="ethMosiPin">
-								<span class="label-text text-xs">MOSI Pin</span>
-							</label>
+						<div class="field">
+							<label class="field-label" for="ethMosiPin">MOSI Pin</label>
 							<input
 								id="ethMosiPin"
 								type="number"
 								bind:value={ethSpiConfig[6]}
 								disabled={ethActivePreset !== 255 || loading}
-								class="input input-sm input-bordered w-full"
+								class="input"
 							/>
 						</div>
 					</div>

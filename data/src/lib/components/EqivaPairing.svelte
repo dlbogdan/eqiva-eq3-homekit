@@ -1,6 +1,13 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
-	import { getEqivaStatus, eqivaPair, eqivaPollInterval, eqivaPersistentLink, explainEqivaError, type EqivaStatus } from '$lib/services/eqiva';
+	import {
+		getEqivaStatus,
+		eqivaPair,
+		eqivaPollInterval,
+		eqivaPersistentLink,
+		explainEqivaError,
+		type EqivaStatus
+	} from '$lib/services/eqiva';
 	import { decodeQrFromPhoto, QrImageError } from '$lib/utils/qrDecode';
 	import { describeKeyCard } from '$lib/utils/keyCard';
 	import { judgePollInterval, pollIntervalSaved, pollIntervalShown } from '$lib/utils/pollInterval';
@@ -30,12 +37,12 @@
 	const preview = $derived(code.trim() === '' ? null : describeKeyCard(code));
 	const registered = $derived(status?.registered ?? false);
 	const canRegister = $derived(
-		code.trim() !== '' && preview?.ok === true && !busy && (!registered || replaceConfirmed),
+		code.trim() !== '' && preview?.ok === true && !busy && (!registered || replaceConfirmed)
 	);
 	const interval = $derived(judgePollInterval(intervalText, intervalBusy));
 	const shownInterval = $derived(intervalApplied ?? status?.pollIntervalSec ?? null);
 	const intervalSaved = $derived(
-		intervalApplied === null ? '' : pollIntervalSaved(intervalApplied),
+		intervalApplied === null ? '' : pollIntervalSaved(intervalApplied)
 	);
 
 	let timer: ReturnType<typeof setInterval> | undefined;
@@ -67,7 +74,7 @@
 	}
 
 	const persistentWarning =
-		'1. Battery drain: the lock\'s Bluetooth radio stays connected continuously, which will ' +
+		"1. Battery drain: the lock's Bluetooth radio stays connected continuously, which will " +
 		'drain its batteries much faster.\n\n' +
 		'2. No phone-app backup: the lock accepts only one Bluetooth connection at a time. While ' +
 		'this board holds the link, the vendor phone app (and any other controller) cannot connect ' +
@@ -75,7 +82,10 @@
 
 	async function applyPersistentLink(enabled: boolean): Promise<boolean> {
 		if (persistentBusy) return false;
-		if (enabled && !confirm(`Enable persistent Bluetooth link?\n\n${persistentWarning}\n\nEnable anyway?`)) {
+		if (
+			enabled &&
+			!confirm(`Enable persistent Bluetooth link?\n\n${persistentWarning}\n\nEnable anyway?`)
+		) {
 			return false;
 		}
 		persistentBusy = true;
@@ -90,7 +100,8 @@
 				: 'Persistent link disabled.';
 			return true;
 		} catch (err) {
-			persistentError = err instanceof Error ? err.message : 'The board did not accept the persistent-link setting.';
+			persistentError =
+				err instanceof Error ? err.message : 'The board did not accept the persistent-link setting.';
 			return false;
 		} finally {
 			persistentBusy = false;
@@ -141,14 +152,16 @@
 			if (result.text === null) {
 				note(
 					'No QR code found in that photo. Fill the frame with the card, tap the screen to focus, and shoot again. You can also paste the code below.',
-					true,
+					true
 				);
 				return;
 			}
 			code = result.text.trim();
 			const described = describeKeyCard(code);
 			if (described.ok) {
-				note(`Read the Key Card: lock ${described.address}${described.serial ? `, serial ${described.serial}` : ''}.`);
+				note(
+					`Read the Key Card: lock ${described.address}${described.serial ? `, serial ${described.serial}` : ''}.`
+				);
 			} else {
 				note(described.error ?? 'That code is not a Key Card payload.', true);
 			}
@@ -221,7 +234,7 @@
 					replaceConfirmed = false;
 					note(
 						`Registered. The lock assigned user id ${next.userId ?? '?'}${next.address ? ` at ${next.address}` : ''}. ` +
-							`Session ${next.lastJob.timingsMs.total} ms.`,
+							`Session ${next.lastJob.timingsMs.total} ms.`
 					);
 					return;
 				}
@@ -231,7 +244,7 @@
 				}
 				note(
 					'The pairing session completed but the lock did not confirm the credential. Check the code against the card.',
-					true,
+					true
 				);
 				return;
 			}
@@ -312,213 +325,218 @@
 	onDestroy(stopPolling);
 </script>
 
-<div class="card bg-base-100 shadow-md">
-	<div class="card-body gap-3">
-		<h3 class="card-title text-xl justify-center">Register a lock</h3>
-		<p class="text-base-content/70 text-sm">
+<div class="panel panel-pad flex flex-col gap-3.5">
+	<div>
+		<h3 class="panel-title">Register a lock</h3>
+		<p class="panel-sub">
 			Scans the Key Card QR with the phone camera. Keep the board within a metre or two of the lock.
 		</p>
-
-		{#if statusError}
-			<div class="alert alert-warning py-2 text-sm">
-				<span>{statusError}</span>
-			</div>
-		{:else if status === null}
-			<div class="text-sm text-base-content/60">Reading the board status\u2026</div>
-		{:else if status.pendingPairing}
-			<div class="alert alert-warning py-2 text-sm">
-				<span>Registration hasn&rsquo;t been confirmed by the lock.</span>
-			</div>
-		{:else if status.registered}
-			<div class="alert alert-info py-2 text-sm flex flex-col items-start gap-1">
-				<span class="font-medium">Registered: {status.address} &middot; user id {status.userId ?? '?'}</span>
-				<span>
-					{status.credentialConfirmed
-						? 'Credential confirmed. Registering again would take another user slot in the lock.'
-						: 'Credential not confirmed \u2014 the lock may not have stored it.'}
-				</span>
-				{#if status.credentialSuspect}
-					<span class="text-error">The lock has rejected this credential. It must be registered again.</span>
-				{/if}
-			</div>
-		{:else}
-			<div class="alert py-2 text-sm bg-base-200 border border-base-300">
-				<span>No lock registered yet.</span>
-			</div>
-		{/if}
-
-		<ol class="steps steps-vertical w-full text-sm">
-			<li class="step step-primary">Hold the lock's button until it signals pairing mode.</li>
-			<li class="step step-primary">Read the Key Card, then Register.</li>
-			<li class="step">Wait about ten seconds; the lock beeps when it accepts.</li>
-		</ol>
-
-		<div class="flex flex-col gap-2">
-			<button
-				type="button"
-				class="btn btn-primary btn-sm"
-				disabled={scanStage === 'reading' || busy}
-				onclick={() => fileInput?.click()}
-			>
-				{scanStage === 'reading' ? 'Reading the photo\u2026' : 'Scan Key Card'}
-			</button>
-			<!-- capture="environment" is what makes the OS open its camera sheet
-			     instead of a file picker, and it needs no HTTPS permission, which a
-			     captive portal over http:// cannot get. Rear camera only: a mirrored
-			     front-camera image does not decode. -->
-			<input
-				bind:this={fileInput}
-				type="file"
-				accept="image/*"
-				capture="environment"
-				class="hidden"
-				onchange={handlePhoto}
-			/>
-		</div>
-
-		<div class="form-control">
-			<label class="label" for="eqiva-card">
-				<span class="label-text">Or paste the Key Card code</span>
-			</label>
-			<textarea
-				id="eqiva-card"
-				class="textarea textarea-bordered textarea-sm w-full font-mono text-xs"
-				rows="2"
-				placeholder="M001A221844E2K&#8230;"
-				bind:value={code}
-				disabled={busy}
-			></textarea>
-		</div>
-
-		{#if preview}
-			<div class="text-xs {preview.ok ? 'text-success' : 'text-error'} font-mono break-all">
-				{preview.ok
-					? `lock ${preview.address}${preview.serial ? ` \u00b7 serial ${preview.serial}` : ''}`
-					: preview.error}
-			</div>
-		{/if}
-
-		{#if status?.registered}
-			<label class="label cursor-pointer justify-start gap-2">
-				<input type="checkbox" class="checkbox checkbox-xs" bind:checked={replaceConfirmed} />
-				<span class="label-text text-xs">Register anyway and take another user slot in the lock</span>
-			</label>
-		{/if}
-
-		<button type="button" class="btn btn-success btn-sm" disabled={!canRegister} onclick={handleRegister}>
-			{busy ? 'Registering\u2026' : 'Register'}
-		</button>
-
-		{#if message}
-			<div class="alert {failure ? 'alert-error' : 'alert-success'} py-2 text-sm">
-				<span>{message}</span>
-			</div>
-		{/if}
-
-		{#if status && status.lastJob.stage !== 'none'}
-			<div class="text-[10px] opacity-60 font-mono break-all">
-				last job: {status.lastJob.stage}/{status.lastJob.error} &middot; {status.lastJob.timingsMs.total} ms
-				{status.lastJob.bleRssi !== undefined ? `· ${status.lastJob.bleRssi} dBm` : ''}
-			</div>
-		{/if}
 	</div>
+
+	{#if statusError}
+		<div class="alert alert-warning py-2 text-sm">
+			<span>{statusError}</span>
+		</div>
+	{:else if status === null}
+		<div class="text-sm text-muted">Reading the board status…</div>
+	{:else if status.pendingPairing}
+		<div class="alert alert-warning py-2 text-sm">
+			<span>Registration hasn&rsquo;t been confirmed by the lock.</span>
+		</div>
+	{:else if status.registered}
+		<div class="alert alert-info py-2 text-sm flex-col items-start gap-1">
+			<span class="font-medium">Registered: {status.address} &middot; user id {status.userId ?? '?'}</span>
+			<span>
+				{status.credentialConfirmed
+					? 'Credential confirmed. Registering again would take another user slot in the lock.'
+					: 'Credential not confirmed — the lock may not have stored it.'}
+			</span>
+			{#if status.credentialSuspect}
+				<span class="text-error">The lock has rejected this credential. It must be registered again.</span>
+			{/if}
+		</div>
+	{:else}
+		<div class="alert py-2 text-sm">
+			<span>No lock registered yet.</span>
+		</div>
+	{/if}
+
+	<ol class="list-decimal space-y-1 pl-5 text-[12.5px] text-muted">
+		<li>Hold the lock's button until it signals pairing mode.</li>
+		<li>Read the Key Card, then Register.</li>
+		<li>Wait about ten seconds; the lock beeps when it accepts.</li>
+	</ol>
+
+	<div class="flex flex-col gap-2">
+		<button
+			type="button"
+			class="btn btn-primary btn-sm self-start"
+			disabled={scanStage === 'reading' || busy}
+			onclick={() => fileInput?.click()}
+		>
+			{#if scanStage === 'reading'}
+				<span class="loading-spinner loading-xs"></span>
+			{/if}
+			{scanStage === 'reading' ? 'Reading the photo…' : 'Scan Key Card'}
+		</button>
+		<!-- capture="environment" is what makes the OS open its camera sheet
+		     instead of a file picker, and it needs no HTTPS permission, which a
+		     captive portal over http:// cannot get. Rear camera only: a mirrored
+		     front-camera image does not decode. -->
+		<input
+			bind:this={fileInput}
+			type="file"
+			accept="image/*"
+			capture="environment"
+			class="hidden"
+			onchange={handlePhoto}
+		/>
+	</div>
+
+	<div class="field">
+		<label class="field-label" for="eqiva-card">Or paste the Key Card code</label>
+		<textarea
+			id="eqiva-card"
+			class="textarea font-mono text-xs"
+			rows="2"
+			placeholder="M001A221844E2K…"
+			bind:value={code}
+			disabled={busy}
+		></textarea>
+	</div>
+
+	{#if preview}
+		<div class="text-xs {preview.ok ? 'text-ok' : 'text-bad'} font-mono break-all">
+			{preview.ok
+				? `lock ${preview.address}${preview.serial ? ` · serial ${preview.serial}` : ''}`
+				: preview.error}
+		</div>
+	{/if}
+
+	{#if status?.registered}
+		<label class="flex cursor-pointer items-start gap-2 text-xs text-muted">
+			<input type="checkbox" class="checkbox mt-0.5" bind:checked={replaceConfirmed} />
+			<span>Register anyway and take another user slot in the lock</span>
+		</label>
+	{/if}
+
+	<button type="button" class="btn btn-primary btn-sm self-start" disabled={!canRegister} onclick={handleRegister}>
+		{#if busy}
+			<span class="loading-spinner loading-xs"></span>
+		{/if}
+		{busy ? 'Registering…' : 'Register'}
+	</button>
+
+	{#if message}
+		<div class="alert {failure ? 'alert-error' : 'alert-success'} py-2 text-sm">
+			<span>{message}</span>
+		</div>
+	{/if}
+
+	{#if status && status.lastJob.stage !== 'none'}
+		<div class="font-mono text-[10px] leading-relaxed text-muted break-all">
+			last job: {status.lastJob.stage}/{status.lastJob.error} &middot; {status.lastJob.timingsMs.total} ms
+			{status.lastJob.bleRssi !== undefined ? `· ${status.lastJob.bleRssi} dBm` : ''}
+		</div>
+	{/if}
 </div>
 
 {#if status?.registered}
-	<div class="card bg-base-100 shadow-md">
-		<div class="card-body gap-3">
-			<h3 class="card-title text-lg">Reading the lock on its own</h3>
-			<p class="text-sm text-base-content/70">
+	<div class="panel panel-pad flex flex-col gap-3.5">
+		<div>
+			<h3 class="panel-title">Reading the lock on its own</h3>
+			<p class="panel-sub">
 				How often the board wakes the lock to read its position. This never moves the
 				bolt; it only costs the lock a session of about 3 seconds of radio.
 			</p>
-			<div class="form-control w-full max-w-xs">
-				<label class="label" for="eqiva-poll">
-					<span class="label-text">Poll every (seconds, 0 = never)</span>
-				</label>
-				<input
-					id="eqiva-poll"
-					type="text"
-					inputmode="numeric"
-					class="input input-bordered input-sm w-full font-mono"
-					bind:value={intervalText}
-					disabled={intervalBusy}
-					onkeydown={(e) => e.key === 'Enter' && applyInterval()}
-				/>
-				<div class="label">
-					<span class="label-text-alt {interval.valid ? '' : 'text-error'}">{interval.note}</span>
-					<span class="label-text-alt">{pollIntervalShown(shownInterval)}</span>
-				</div>
+		</div>
+		<div class="field w-full max-w-xs">
+			<label class="field-label" for="eqiva-poll">Poll every (seconds, 0 = never)</label>
+			<input
+				id="eqiva-poll"
+				type="text"
+				inputmode="numeric"
+				class="input input-sm font-mono"
+				bind:value={intervalText}
+				disabled={intervalBusy}
+				onkeydown={(e) => e.key === 'Enter' && applyInterval()}
+			/>
+			<div class="flex justify-between gap-3 text-[11px]">
+				<span class={interval.valid ? 'text-muted' : 'text-bad'}>{interval.note}</span>
+				<span class="text-muted">{pollIntervalShown(shownInterval)}</span>
 			</div>
-			<div class="flex gap-2">
+		</div>
+		<div class="flex flex-wrap gap-2">
+			<button
+				type="button"
+				class="btn btn-sm btn-primary"
+				disabled={intervalBusy || !interval.valid || shownInterval === interval.seconds}
+				onclick={applyInterval}
+			>
+				Apply
+			</button>
+			{#each [0, 300, 3600] as preset (preset)}
 				<button
 					type="button"
-					class="btn btn-sm btn-primary"
-					disabled={intervalBusy || !interval.valid || shownInterval === interval.seconds}
-					onclick={applyInterval}
+					class="btn btn-sm btn-ghost"
+					disabled={intervalBusy}
+					onclick={() => {
+						intervalText = String(preset);
+						void applyInterval();
+					}}
 				>
-					Apply
+					{preset === 0 ? 'Off' : preset === 300 ? '5 min' : '1 h'}
 				</button>
-				{#each [0, 300, 3600] as preset (preset)}
-					<button
-						type="button"
-						class="btn btn-sm btn-ghost"
-						disabled={intervalBusy}
-						onclick={() => { intervalText = String(preset); void applyInterval(); }}
-					>
-						{preset === 0 ? 'Off' : preset === 300 ? '5 min' : '1 h'}
-					</button>
-				{/each}
-			</div>
-			{#if intervalError}
-				<div class="alert alert-error py-2 text-sm">
-					<span>{intervalError}</span>
-				</div>
-			{:else if intervalSaved}
-				<p class="text-xs text-success">{intervalSaved}</p>
-			{/if}
+			{/each}
 		</div>
+		{#if intervalError}
+			<div class="alert alert-error py-2 text-sm">
+				<span>{intervalError}</span>
+			</div>
+		{:else if intervalSaved}
+			<p class="text-xs text-ok">{intervalSaved}</p>
+		{/if}
 	</div>
 {/if}
 
 {#if status?.registered}
-	<div class="card bg-base-100 shadow-md">
-		<div class="card-body gap-3">
-			<h3 class="card-title text-lg">Persistent Bluetooth link</h3>
-			<p class="text-sm text-base-content/70">
+	<div class="panel panel-pad flex flex-col gap-3.5">
+		<div>
+			<h3 class="panel-title">Persistent Bluetooth link</h3>
+			<p class="panel-sub">
 				Keep the Bluetooth link open between jobs so status reads and commands skip connecting.
 				Off by default; takes effect on the next lock session.
 			</p>
-			<div class="alert alert-warning py-2 text-sm flex flex-col items-start gap-2" role="alert">
-				<span>
-					<strong>Battery drain:</strong> the lock&rsquo;s radio stays connected continuously, which
-					significantly shortens the batteries&rsquo; life.
-				</span>
-				<span>
-					<strong>No phone-app backup:</strong> the lock accepts only one Bluetooth connection at a
-					time. While this board holds the link, the vendor phone app (and any other controller)
-					cannot connect to control the door.
-				</span>
-			</div>
-			<label class="label cursor-pointer justify-start gap-3">
-				<input
-					type="checkbox"
-					class="toggle toggle-warning toggle-sm"
-					checked={persistentLink}
-					disabled={persistentBusy}
-					onchange={handlePersistentChange}
-				/>
-				<span class="label-text">
-					{persistentLink ? 'Persistent link enabled' : 'Persistent link disabled'}
-				</span>
-			</label>
-			{#if persistentError}
-				<div class="alert alert-error py-2 text-sm">
-					<span>{persistentError}</span>
-				</div>
-			{:else if persistentSaved}
-				<p class="text-xs text-success">{persistentSaved}</p>
-			{/if}
 		</div>
+		<div class="alert alert-warning flex-col items-start gap-2 py-2 text-sm" role="alert">
+			<span>
+				<strong>Battery drain:</strong> the lock&rsquo;s radio stays connected continuously, which
+				significantly shortens the batteries&rsquo; life.
+			</span>
+			<span>
+				<strong>No phone-app backup:</strong> the lock accepts only one Bluetooth connection at a
+				time. While this board holds the link, the vendor phone app (and any other controller)
+				cannot connect to control the door.
+			</span>
+		</div>
+		<label class="flex cursor-pointer items-center gap-3">
+			<input
+				type="checkbox"
+				class="switch"
+				checked={persistentLink}
+				disabled={persistentBusy}
+				onchange={handlePersistentChange}
+			/>
+			<span class="text-sm">
+				{persistentLink ? 'Persistent link enabled' : 'Persistent link disabled'}
+			</span>
+		</label>
+		{#if persistentError}
+			<div class="alert alert-error py-2 text-sm">
+				<span>{persistentError}</span>
+			</div>
+		{:else if persistentSaved}
+			<p class="text-xs text-ok">{persistentSaved}</p>
+		{/if}
 	</div>
 {/if}

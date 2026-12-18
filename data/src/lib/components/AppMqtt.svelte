@@ -1,551 +1,367 @@
 <script lang="ts">
-  import { type MqttConfig, CertificateType } from '$lib/types/api';
-  import { saveConfig } from '$lib/services/api';
-  import { diff } from '$lib/utils/objDiff';
-  import CertManager from './CertManager.svelte';
-  import { systemInfo } from '$lib/stores/system.svelte';
+	import { type MqttConfig, CertificateType } from '$lib/types/api';
+	import { saveConfig } from '$lib/services/api';
+	import { diff } from '$lib/utils/objDiff';
+	import CertManager from './CertManager.svelte';
+	import SaveBar from './SaveBar.svelte';
+	import { notifications } from '$lib/stores/notifications.svelte.js';
+	import { systemInfo } from '$lib/stores/system.svelte';
 
-  let { mqtt, error }: { mqtt: MqttConfig; error: string | null } = $props();
+	let {
+		mqtt = null,
+		error = null
+	}: { mqtt?: MqttConfig | null; error?: string | null } = $props();
 
-  // svelte-ignore state_referenced_locally
-  let mqttConfig = $state<MqttConfig>($state.snapshot(mqtt));
-  let activeTab = $state<'broker' | 'topics' | 'ssl'>('broker');
+	// svelte-ignore state_referenced_locally
+	let baseline = $state<MqttConfig>(mqtt ? $state.snapshot(mqtt) : ({} as MqttConfig));
+	// svelte-ignore state_referenced_locally
+	let config = $state<MqttConfig>(mqtt ? $state.snapshot(mqtt) : ({} as MqttConfig));
+	let activeTab = $state<'broker' | 'topics' | 'ssl'>('broker');
 
-  let mqttConnected = $derived<boolean>(systemInfo.mqtt_connected);
-  let mqttErrorCode = $derived<number>(systemInfo.mqtt_error_code);
-  let mqttErrorMessage = $derived<string | undefined>(systemInfo.mqtt_error_message);
+	const dirty = $derived(
+		Boolean(mqtt) &&
+			Object.keys(diff($state.snapshot(baseline), $state.snapshot(config))).length > 0
+	);
 
-  const saveMqttConfig = async (e: Event) => {
-    e.preventDefault();
-    try {
-      if (!mqttConfig || !mqtt) return;
-      const result = await saveConfig('mqtt', diff(mqtt as MqttConfig, mqttConfig));
-      if (result.success) {
-        mqttConfig = result.data;
-        mqtt = result.data;
-      }
-    } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      alert(`Error saving config: ${message}`);
-    }
-  };
+	const mqttConnected = $derived<boolean>(systemInfo.mqtt_connected);
+	const mqttErrorCode = $derived<number>(systemInfo.mqtt_error_code);
+	const mqttErrorMessage = $derived<string | undefined>(systemInfo.mqtt_error_message);
 
-  const resetForm = () => {
-    if (mqtt) mqttConfig = $state.snapshot(mqtt);
-  };
+	async function saveMqttConfig(e: Event) {
+		e.preventDefault();
+		if (!mqtt) return;
+		const payload = diff($state.snapshot(baseline), $state.snapshot(config));
+		if (Object.keys(payload).length === 0) return;
+		try {
+			const result = await saveConfig('mqtt', payload);
+			if (result.success) {
+				baseline = $state.snapshot(result.data);
+				config = $state.snapshot(result.data);
+			}
+		} catch (e) {
+			notifications.addError(e instanceof Error ? e.message : String(e));
+		}
+	}
+
+	function resetForm() {
+		config = $state.snapshot(baseline);
+	}
 </script>
 
-<div class="w-full py-6">
-  <!-- Header -->
-  <div class="mb-6">
-    <h1 class="text-2xl font-bold text-base-content flex items-center gap-2">
-      MQTT Settings
-      <div class="tooltip tooltip-bottom tooltip-info" data-tip="Device will reboot to apply changes!">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="size-5 text-info">
-          <path stroke-linecap="round" stroke-linejoin="round" d="m3.75 13.5 10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75Z" />
-        </svg>
-      </div>
-    </h1>
-    <p class="text-sm text-base-content/60">Configure MQTT broker connection and topic mappings.</p>
-  </div>
+<div class="page">
+	<div class="page-head">
+		<div>
+			<h1 class="page-title">MQTT</h1>
+			<p class="page-sub">Broker connection, topic mappings, and TLS certificates for Home Assistant.</p>
+		</div>
+	</div>
 
-  {#if !mqtt && error}
-    <div class="text-center text-error">
-      <p>Error: {error}</p>
-    </div>
-  {:else if mqtt}
-    <form onsubmit={saveMqttConfig} class="max-w-5xl">
-      <!-- Tabs -->
-      <div class="flex bg-base-300 p-1 rounded-xl gap-1 mb-4">
-        <button
-          type="button"
-          class="flex-1 tab flex-col py-2 rounded-lg transition-colors {activeTab === 'broker' ? 'bg-base-100 text-primary font-medium shadow-sm' : 'text-base-content/60 hover:bg-base-200'}"
-          onclick={() => activeTab = 'broker'}
-        >
-          <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="size-4">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M12 21a9.004 9.004 0 0 0 8.716-6.747M12 21a9.004 9.004 0 0 1-8.716-6.747M12 21c2.485 0 4.5-4.03 4.5-9S14.485 3 12 3m0 18c-2.485 0-4.5-4.03-4.5-9S9.515 3 12 3m0 0a8.997 8.997 0 0 1 7.843 4.582M12 3a8.997 8.997 0 0 0-7.843 4.582m15.686 0A11.953 11.953 0 0 1 12 10.5c-2.998 0-5.74-1.1-7.843-2.918m15.686 0A8.959 8.959 0 0 1 21 12c0 .778-.099 1.533-.284 2.253m0 0A17.919 17.919 0 0 1 12 16.5c-3.162 0-6.133-.815-8.716-2.247m0 0A9.015 9.015 0 0 1 3 12c0-1.605.42-3.113 1.157-4.418" />
-          </svg>
-          <span class="text-[10px] sm:text-xs mt-0.5">Broker</span>
-        </button>
-        <button
-          type="button"
-          class="flex-1 tab flex-col py-2 rounded-lg transition-colors {activeTab === 'topics' ? 'bg-base-100 text-primary font-medium shadow-sm' : 'text-base-content/60 hover:bg-base-200'}"
-          onclick={() => activeTab = 'topics'}
-        >
-          <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="size-4">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M2.25 13.5h3.86a2.25 2.25 0 0 1 2.012 1.244l.256.512a2.25 2.25 0 0 0 2.013 1.244h3.218a2.25 2.25 0 0 0 2.013-1.244l.256-.512a2.25 2.25 0 0 1 2.013-1.244h3.859m-19.5.338V18a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18v-4.162c0-.224-.034-.447-.1-.661L19.24 5.338a2.25 2.25 0 0 0-2.15-1.588H6.911a2.25 2.25 0 0 0-2.15 1.588L2.35 13.177a2.25 2.25 0 0 0-.1.661Z" />
-          </svg>
-          <span class="text-[10px] sm:text-xs mt-0.5">Topics</span>
-        </button>
-        <button
-          type="button"
-          class="flex-1 tab flex-col py-2 rounded-lg transition-colors {activeTab === 'ssl' ? 'bg-base-100 text-primary font-medium shadow-sm' : 'text-base-content/60 hover:bg-base-200'}"
-          onclick={() => activeTab = 'ssl'}
-        >
-          <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M16.5 10.5V6.75a4.5 4.5 0 1 0-9 0v3.75m-.75 11.25h10.5a2.25 2.25 0 0 0 2.25-2.25v-6.75a2.25 2.25 0 0 0-2.25-2.25H6.75a2.25 2.25 0 0 0-2.25 2.25v6.75a2.25 2.25 0 0 0 2.25 2.25Z" />
-          </svg>
-          <span class="text-[10px] sm:text-xs mt-0.5">SSL/TLS</span>
-        </button>
-      </div>
+	{#if !mqtt && error}
+		<div class="alert alert-error"><span>Error: {error}</span></div>
+	{:else if mqtt}
+		<form onsubmit={saveMqttConfig} class="space-y-4">
+			<div class="tabs" role="tablist" aria-label="MQTT sections">
+				<button
+					type="button"
+					role="tab"
+					aria-selected={activeTab === 'broker'}
+					class="tab {activeTab === 'broker' ? 'tab-active' : ''}"
+					onclick={() => (activeTab = 'broker')}
+				>
+					Broker
+				</button>
+				<button
+					type="button"
+					role="tab"
+					aria-selected={activeTab === 'topics'}
+					class="tab {activeTab === 'topics' ? 'tab-active' : ''}"
+					onclick={() => (activeTab = 'topics')}
+				>
+					Topics
+				</button>
+				<button
+					type="button"
+					role="tab"
+					aria-selected={activeTab === 'ssl'}
+					class="tab {activeTab === 'ssl' ? 'tab-active' : ''}"
+					onclick={() => (activeTab = 'ssl')}
+				>
+					SSL/TLS
+				</button>
+			</div>
 
-      <!-- Tab Content -->
-      <div class="card bg-base-200 shadow-xl">
-        <div class="card-body p-4">
-        {#if activeTab === 'broker'}
-          <!-- Broker Configuration -->
-          <div class="space-y-6">
-            <div>
-              <h3 class="font-semibold text-base-content">Broker Configuration</h3>
-              <p class="text-sm text-base-content/60">Configure the MQTT broker connection settings.</p>
-            </div>
+			{#if activeTab === 'broker'}
+				<div class="panel panel-pad space-y-4">
+					<div>
+						<h2 class="panel-title">Broker Configuration</h2>
+						<p class="panel-sub">Configure the MQTT broker connection settings.</p>
+					</div>
 
-            <!-- MQTT Connection Status -->
-            <div class="flex items-center gap-3 py-2 px-3 bg-base-100 rounded-lg">
-              <div class="flex items-center gap-2">
-                <span class="inline-flex h-3 w-3 rounded-full {mqttConnected === true ? 'bg-success' : mqttConnected === false ? (mqttErrorCode > 0 ? 'bg-error' : 'bg-warning') : 'bg-base-300'}"></span>
-                <span class="text-sm font-medium">
-                  {#if mqttConnected === true}
-                    <span class="text-success">Connected</span>
-                  {:else if mqttConnected === false}
-                    {#if mqttErrorCode > 0}
-                      <span class="text-error">Error</span>
-                    {:else}
-                      <span class="text-warning">Disconnected</span>
-                    {/if}
-                  {:else}
-                    <span class="text-base-content/50">Unknown</span>
-                  {/if}
-                </span>
-              </div>
-              {#if mqttConnected === false && mqttErrorCode > 0 && mqttErrorMessage}
-                <span class="text-xs text-error">({mqttErrorMessage})</span>
-              {/if}
-              {#if mqttConnected === false && mqttErrorCode > 0 && !mqttErrorMessage}
-                <span class="text-xs text-error">(Code: {mqttErrorCode})</span>
-              {/if}
-            </div>
+					<div class="flex flex-wrap items-center gap-3 rounded-lg border border-line bg-base-300/50 px-3 py-2.5">
+						<div class="flex items-center gap-2">
+							<span
+								class="inline-flex h-2.5 w-2.5 rounded-full {mqttConnected === true
+									? 'bg-ok'
+									: mqttConnected === false
+										? mqttErrorCode > 0
+											? 'bg-bad'
+											: 'bg-warn'
+										: 'bg-base-300'}"
+							></span>
+							<span class="text-sm font-medium">
+								{#if mqttConnected === true}
+									<span class="text-ok">Connected</span>
+								{:else if mqttConnected === false}
+									{#if mqttErrorCode > 0}
+										<span class="text-bad">Error</span>
+									{:else}
+										<span class="text-warn">Disconnected</span>
+									{/if}
+								{:else}
+									<span class="text-muted">Unknown</span>
+								{/if}
+							</span>
+						</div>
+						{#if mqttConnected === false && mqttErrorCode > 0 && mqttErrorMessage}
+							<span class="text-xs text-bad">({mqttErrorMessage})</span>
+						{/if}
+						{#if mqttConnected === false && mqttErrorCode > 0 && !mqttErrorMessage}
+							<span class="text-xs text-bad">(Code: {mqttErrorCode})</span>
+						{/if}
+					</div>
 
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div class="form-control">
-                <!-- svelte-ignore a11y_label_has_associated_control -->
-                <label class="label">
-                  <span class="label-text text-sm">Broker Address</span>
-                </label>
-                <input
-                  type="text"
-                  bind:value={mqttConfig.mqttBroker}
-                  placeholder="192.168.1.100"
-                  class="input input-sm input-bordered w-full"
-                  required
-                />
-              </div>
-              <div class="form-control">
-                <!-- svelte-ignore a11y_label_has_associated_control -->
-                <label class="label">
-                  <span class="label-text text-sm">Port</span>
-                </label>
-                <input
-                  type="number"
-                  bind:value={mqttConfig.mqttPort}
-                  placeholder="1883"
-                  class="input input-sm input-bordered w-full"
-                  required
-                  min="0"
-                  max="65535"
-                />
-              </div>
-              <div class="form-control md:col-span-2">
-                <!-- svelte-ignore a11y_label_has_associated_control -->
-                <label class="label">
-                  <span class="label-text text-sm">Client ID</span>
-                </label>
-                <input
-                  type="text"
-                  bind:value={mqttConfig.mqttClientId}
-                  placeholder="homekey-esp32-lock"
-                  class="input input-sm input-bordered w-full"
-                  required
-                />
-              </div>
-              <div class="form-control">
-                <!-- svelte-ignore a11y_label_has_associated_control -->
-                <label class="label">
-                  <span class="label-text text-sm">Username</span>
-                </label>
-                <input
-                  type="text"
-                  bind:value={mqttConfig.mqttUsername}
-                  placeholder="homeassistant"
-                  class="input input-sm input-bordered w-full"
-                />
-              </div>
-              <div class="form-control">
-                <!-- svelte-ignore a11y_label_has_associated_control -->
-                <label class="label">
-                  <span class="label-text text-sm">Password</span>
-                </label>
-                <input
-                  type="password"
-                  bind:value={mqttConfig.mqttPassword}
-                  placeholder="••••••••"
-                  class="input input-sm input-bordered w-full"
-                />
-              </div>
-              <div class="form-control md:col-span-2">
-                <!-- svelte-ignore a11y_label_has_associated_control -->
-                <label class="label">
-                  <span class="label-text text-sm">LWT Topic</span>
-                </label>
-                <input
-                  type="text"
-                  bind:value={mqttConfig.lwtTopic}
-                  placeholder="homekey/lock/status"
-                  class="input input-sm input-bordered w-full"
-                  required
-                />
-              </div>
-            </div>
+					<div class="grid gap-4 md:grid-cols-2">
+						<div class="field">
+							<label class="field-label" for="mqtt-broker">Broker Address</label>
+							<input
+								id="mqtt-broker"
+								type="text"
+								bind:value={config.mqttBroker}
+								placeholder="192.168.1.100"
+								class="input"
+								required
+							/>
+						</div>
+						<div class="field">
+							<label class="field-label" for="mqtt-port">Port</label>
+							<input
+								id="mqtt-port"
+								type="number"
+								bind:value={config.mqttPort}
+								placeholder="1883"
+								class="input"
+								required
+								min="0"
+								max="65535"
+							/>
+						</div>
+						<div class="field md:col-span-2">
+							<label class="field-label" for="mqtt-client-id">Client ID</label>
+							<input
+								id="mqtt-client-id"
+								type="text"
+								bind:value={config.mqttClientId}
+								placeholder="homekey-esp32-lock"
+								class="input"
+								required
+							/>
+						</div>
+						<div class="field">
+							<label class="field-label" for="mqtt-user">Username</label>
+							<input
+								id="mqtt-user"
+								type="text"
+								bind:value={config.mqttUsername}
+								placeholder="homeassistant"
+								class="input"
+							/>
+						</div>
+						<div class="field">
+							<label class="field-label" for="mqtt-pass">Password</label>
+							<input
+								id="mqtt-pass"
+								type="password"
+								bind:value={config.mqttPassword}
+								placeholder="••••••••"
+								class="input"
+							/>
+						</div>
+						<div class="field md:col-span-2">
+							<label class="field-label" for="mqtt-lwt">LWT Topic</label>
+							<input
+								id="mqtt-lwt"
+								type="text"
+								bind:value={config.lwtTopic}
+								placeholder="homekey/lock/status"
+								class="input"
+								required
+							/>
+						</div>
+					</div>
 
-            <!-- Home Assistant Discovery Toggle -->
-            <div class="flex items-center justify-between py-2 px-3 bg-base-100 rounded-lg">
-              <div>
-                <p class="font-medium text-sm text-base-content">Home Assistant MQTT Discovery</p>
-                <p class="text-xs text-base-content/70">Enable automatic device discovery in Home Assistant</p>
-              </div>
-              <input
-                type="checkbox"
-                bind:checked={mqttConfig.hassMqttDiscoveryEnabled}
-                class="toggle toggle-primary toggle-md"
-              />
-            </div>
-          </div>
-        {/if}
+					<label class="switch-row">
+						<div>
+							<p class="switch-row-title">Home Assistant MQTT Discovery</p>
+							<p class="switch-row-sub">Enable automatic device discovery in Home Assistant</p>
+						</div>
+						<input type="checkbox" class="switch" bind:checked={config.hassMqttDiscoveryEnabled} />
+					</label>
+				</div>
+			{/if}
 
-        {#if activeTab === 'topics'}
-          <!-- Topic Configuration -->
-          <div class="space-y-6">
-            <div>
-              <h3 class="font-semibold text-base-content">Topic Configuration</h3>
-              <p class="text-sm text-base-content/60">Configure MQTT topics for different events.</p>
-            </div>
+			{#if activeTab === 'topics'}
+				<div class="space-y-4">
+					<div class="panel panel-pad space-y-4">
+						<div>
+							<h2 class="panel-title">Topic Configuration</h2>
+							<p class="panel-sub">Configure MQTT topics for different events.</p>
+						</div>
 
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div class="form-control">
-                <!-- svelte-ignore a11y_label_has_associated_control -->
-                <label class="label">
-                  <span class="label-text text-sm">HomeKey Topic</span>
-                </label>
-                <input
-                  type="text"
-                  bind:value={mqttConfig.hkTopic}
-                  placeholder="homekey/lock/homekey"
-                  class="input input-sm input-bordered w-full"
-                  required
-                />
-              </div>
-              <div class="form-control">
-                <!-- svelte-ignore a11y_label_has_associated_control -->
-                <label class="label">
-                  <span class="label-text text-sm">Lock State Topic</span>
-                </label>
-                <input
-                  type="text"
-                  bind:value={mqttConfig.lockStateTopic}
-                  placeholder="homekey/lock/state"
-                  class="input input-sm input-bordered w-full"
-                  required
-                />
-              </div>
-              <div class="form-control">
-                <!-- svelte-ignore a11y_label_has_associated_control -->
-                <label class="label">
-                  <span class="label-text text-sm">Lock State Command</span>
-                </label>
-                <input
-                  type="text"
-                  bind:value={mqttConfig.lockStateCmd}
-                  placeholder="homekey/lock/set"
-                  class="input input-sm input-bordered w-full"
-                  required
-                />
-              </div>
-              <div class="form-control">
-                <!-- svelte-ignore a11y_label_has_associated_control -->
-                <label class="label">
-                  <span class="label-text text-sm">Lock Current State Command</span>
-                </label>
-                <input
-                  type="text"
-                  bind:value={mqttConfig.lockCStateCmd}
-                  placeholder="homekey/lock/current"
-                  class="input input-sm input-bordered w-full"
-                  required
-                />
-              </div>
-              <div class="form-control">
-                <!-- svelte-ignore a11y_label_has_associated_control -->
-                <label class="label">
-                  <span class="label-text text-sm">Lock Target State Command</span>
-                </label>
-                <input
-                  type="text"
-                  bind:value={mqttConfig.lockTStateCmd}
-                  placeholder="homekey/lock/target"
-                  class="input input-sm input-bordered w-full"
-                  required
-                />
-              </div>
-              <div class="form-control">
-                <!-- svelte-ignore a11y_label_has_associated_control -->
-                <label class="label">
-                  <span class="label-text text-sm">Battery Level Topic</span>
-                </label>
-                <input
-                  type="text"
-                  bind:value={mqttConfig.btrLvlCmdTopic}
-                  placeholder="homekey/lock/battery"
-                  class="input input-sm input-bordered w-full"
-                  required
-                />
-              </div>
-              <div class="form-control md:col-span-2">
-                <!-- svelte-ignore a11y_label_has_associated_control -->
-                <label class="label">
-                  <span class="label-text text-sm">Alt Action Topic</span>
-                </label>
-                <input
-                  type="text"
-                  bind:value={mqttConfig.hkAltActionTopic}
-                  placeholder="homekey/lock/alt_action"
-                  class="input input-sm input-bordered w-full"
-                  required
-                />
-              </div>
-            </div>
+						<div class="grid gap-4 md:grid-cols-2">
+							<div class="field">
+								<label class="field-label" for="mqtt-hk-topic">HomeKey Topic</label>
+								<input id="mqtt-hk-topic" type="text" bind:value={config.hkTopic} placeholder="homekey/lock/homekey" class="input font-mono" required />
+							</div>
+							<div class="field">
+								<label class="field-label" for="mqtt-state-topic">Lock State Topic</label>
+								<input id="mqtt-state-topic" type="text" bind:value={config.lockStateTopic} placeholder="homekey/lock/state" class="input font-mono" required />
+							</div>
+							<div class="field">
+								<label class="field-label" for="mqtt-state-cmd">Lock State Command</label>
+								<input id="mqtt-state-cmd" type="text" bind:value={config.lockStateCmd} placeholder="homekey/lock/set" class="input font-mono" required />
+							</div>
+							<div class="field">
+								<label class="field-label" for="mqtt-cstate-cmd">Lock Current State Command</label>
+								<input id="mqtt-cstate-cmd" type="text" bind:value={config.lockCStateCmd} placeholder="homekey/lock/current" class="input font-mono" required />
+							</div>
+							<div class="field">
+								<label class="field-label" for="mqtt-tstate-cmd">Lock Target State Command</label>
+								<input id="mqtt-tstate-cmd" type="text" bind:value={config.lockTStateCmd} placeholder="homekey/lock/target" class="input font-mono" required />
+							</div>
+							<div class="field">
+								<label class="field-label" for="mqtt-battery-topic">Battery Level Topic</label>
+								<input id="mqtt-battery-topic" type="text" bind:value={config.btrLvlCmdTopic} placeholder="homekey/lock/battery" class="input font-mono" required />
+							</div>
+							<div class="field md:col-span-2">
+								<label class="field-label" for="mqtt-alt-topic">Alt Action Topic</label>
+								<input id="mqtt-alt-topic" type="text" bind:value={config.hkAltActionTopic} placeholder="homekey/lock/alt_action" class="input font-mono" required />
+							</div>
+						</div>
 
-            <!-- Ignore NFC Tags Toggle -->
-            <div class="flex items-center justify-between py-2 px-3 bg-base-100 rounded-lg">
-              <div>
-                <p class="font-medium text-sm text-base-content">Ignore NFC Tags</p>
-                <p class="text-xs text-base-content/70">Do not publish NFC tag events to MQTT</p>
-              </div>
-              <input
-                type="checkbox"
-                bind:checked={mqttConfig.nfcTagNoPublish}
-                class="toggle toggle-primary toggle-md"
-              />
-            </div>
+						<label class="switch-row">
+							<div>
+								<p class="switch-row-title">Ignore NFC Tags</p>
+								<p class="switch-row-sub">Do not publish NFC tag events to MQTT</p>
+							</div>
+							<input type="checkbox" class="switch" bind:checked={config.nfcTagNoPublish} />
+						</label>
 
-            <!-- Custom Lock States Toggle -->
-            <div class="flex items-center justify-between py-2 mb-0 px-3 bg-base-100 rounded-lg">
-              <div>
-                <p class="font-medium text-sm text-base-content">Custom Lock States</p>
-                <p class="text-xs text-base-content/70">Enable custom lock state mappings</p>
-              </div>
-              <input
-                type="checkbox"
-                bind:checked={mqttConfig.lockEnableCustomState}
-                class="toggle toggle-primary toggle-md"
-              />
-            </div>
+						<label class="switch-row">
+							<div>
+								<p class="switch-row-title">Custom Lock States</p>
+								<p class="switch-row-sub">Enable custom lock state mappings</p>
+							</div>
+							<input type="checkbox" class="switch" bind:checked={config.lockEnableCustomState} />
+						</label>
+					</div>
 
-            {#if mqttConfig.lockEnableCustomState}
-              <div class="space-y-4 border-t border-base-200 p-4">
-                <!-- Custom State Topic + Actions Group -->
-                <div class="bg-base-100 rounded-lg p-3 border border-base-200">
-                  <div class="form-control mb-3">
-                    <!-- svelte-ignore a11y_label_has_associated_control -->
-                    <label class="label">
-                      <span class="label-text text-sm font-medium">Payload Topic (Pub)</span>
-                    </label>
-                    <input
-                      type="text"
-                      bind:value={mqttConfig.lockCustomStateTopic}
-                      placeholder="homekey/lock/custom_state"
-                      class="input input-sm input-bordered w-full"
-                    />
-                  </div>
-                  <fieldset class="border border-base-content/20 rounded-lg p-3">
-                    <legend class="text-sm font-medium text-base-content/80 px-2">Custom Lock Actions</legend>
-                    <div class="grid grid-cols-2 gap-3 pt-1">
-                      <div class="form-control">
-                        <!-- svelte-ignore a11y_label_has_associated_control -->
-                        <label class="label py-1">
-                          <span class="label-text text-sm">Unlock</span>
-                        </label>
-                        <input
-                          type="number"
-                          bind:value={mqttConfig.customLockActions['UNLOCK']}
-                          class="input input-sm input-bordered w-full"
-                        />
-                      </div>
-                      <div class="form-control">
-                        <!-- svelte-ignore a11y_label_has_associated_control -->
-                        <label class="label py-1">
-                          <span class="label-text text-sm">Lock</span>
-                        </label>
-                        <input
-                          type="number"
-                          bind:value={mqttConfig.customLockActions['LOCK']}
-                          class="input input-sm input-bordered w-full"
-                        />
-                      </div>
-                    </div>
-                  </fieldset>
-                </div>
+					{#if config.lockEnableCustomState}
+						<div class="grid gap-4 lg:grid-cols-2">
+							<div class="panel panel-pad space-y-3">
+								<div class="field">
+									<label class="field-label" for="mqtt-custom-pub">Payload Topic (Pub)</label>
+									<input id="mqtt-custom-pub" type="text" bind:value={config.lockCustomStateTopic} placeholder="homekey/lock/custom_state" class="input font-mono" />
+								</div>
+								<fieldset class="subpanel">
+									<legend class="px-1 text-xs font-semibold text-muted">Custom Lock Actions</legend>
+									<div class="mt-2 grid grid-cols-2 gap-3">
+										<div class="field">
+											<label class="field-label" for="mqtt-unlock-value">Unlock</label>
+											<input id="mqtt-unlock-value" type="number" bind:value={config.customLockActions['UNLOCK']} class="input" />
+										</div>
+										<div class="field">
+											<label class="field-label" for="mqtt-lock-value">Lock</label>
+											<input id="mqtt-lock-value" type="number" bind:value={config.customLockActions['LOCK']} class="input" />
+										</div>
+									</div>
+								</fieldset>
+							</div>
 
-                <!-- Custom State Cmd Topic + States Group -->
-                <div class="bg-base-100 rounded-lg p-3 border border-base-200">
-                  <div class="form-control mb-3">
-                    <!-- svelte-ignore a11y_label_has_associated_control -->
-                    <label class="label">
-                      <span class="label-text text-sm font-medium">Command Topic (Sub)</span>
-                    </label>
-                    <input
-                      type="text"
-                      bind:value={mqttConfig.lockCustomStateCmd}
-                      placeholder="homekey/lock/custom_cmd"
-                      class="input input-sm input-bordered w-full"
-                    />
-                  </div>
-                  <fieldset class="border border-base-content/20 rounded-lg p-3">
-                    <legend class="text-sm font-medium text-base-content/80 px-2">Custom Lock States</legend>
-                    <div class="grid grid-cols-3 gap-3 pt-1">
-                      <div class="form-control">
-                        <!-- svelte-ignore a11y_label_has_associated_control -->
-                        <label class="label py-1">
-                          <span class="label-text text-sm">Unlocking</span>
-                        </label>
-                        <input
-                          type="number"
-                          bind:value={mqttConfig.customLockStates['C_UNLOCKING']}
-                          class="input input-sm input-bordered w-full"
-                        />
-                      </div>
-                      <div class="form-control">
-                        <!-- svelte-ignore a11y_label_has_associated_control -->
-                        <label class="label py-1">
-                          <span class="label-text text-sm">Locking</span>
-                        </label>
-                        <input
-                          type="number"
-                          bind:value={mqttConfig.customLockStates['C_LOCKING']}
-                          class="input input-sm input-bordered w-full"
-                        />
-                      </div>
-                      <div class="form-control">
-                        <!-- svelte-ignore a11y_label_has_associated_control -->
-                        <label class="label py-1">
-                          <span class="label-text text-sm">Unlocked</span>
-                        </label>
-                        <input
-                          type="number"
-                          bind:value={mqttConfig.customLockStates['C_UNLOCKED']}
-                          class="input input-sm input-bordered w-full"
-                        />
-                      </div>
-                      <div class="form-control">
-                        <!-- svelte-ignore a11y_label_has_associated_control -->
-                        <label class="label py-1">
-                          <span class="label-text text-sm">Locked</span>
-                        </label>
-                        <input
-                          type="number"
-                          bind:value={mqttConfig.customLockStates['C_LOCKED']}
-                          class="input input-sm input-bordered w-full"
-                        />
-                      </div>
-                      <div class="form-control">
-                        <!-- svelte-ignore a11y_label_has_associated_control -->
-                        <label class="label py-1">
-                          <span class="label-text text-sm">Jammed</span>
-                        </label>
-                        <input
-                          type="number"
-                          bind:value={mqttConfig.customLockStates['C_JAMMED']}
-                          class="input input-sm input-bordered w-full"
-                        />
-                      </div>
-                      <div class="form-control">
-                        <!-- svelte-ignore a11y_label_has_associated_control -->
-                        <label class="label py-1">
-                          <span class="label-text text-sm">Unknown</span>
-                        </label>
-                        <input
-                          type="number"
-                          bind:value={mqttConfig.customLockStates['C_UNKNOWN']}
-                          class="input input-sm input-bordered w-full"
-                        />
-                      </div>
-                    </div>
-                  </fieldset>
-                </div>
-              </div>
-            {/if}
-          </div>
-        {/if}
+							<div class="panel panel-pad space-y-3">
+								<div class="field">
+									<label class="field-label" for="mqtt-custom-sub">Command Topic (Sub)</label>
+									<input id="mqtt-custom-sub" type="text" bind:value={config.lockCustomStateCmd} placeholder="homekey/lock/custom_cmd" class="input font-mono" />
+								</div>
+								<fieldset class="subpanel">
+									<legend class="px-1 text-xs font-semibold text-muted">Custom Lock States</legend>
+									<div class="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-3">
+										<div class="field">
+											<label class="field-label" for="mqtt-c-unlocking">Unlocking</label>
+											<input id="mqtt-c-unlocking" type="number" bind:value={config.customLockStates['C_UNLOCKING']} class="input" />
+										</div>
+										<div class="field">
+											<label class="field-label" for="mqtt-c-locking">Locking</label>
+											<input id="mqtt-c-locking" type="number" bind:value={config.customLockStates['C_LOCKING']} class="input" />
+										</div>
+										<div class="field">
+											<label class="field-label" for="mqtt-c-unlocked">Unlocked</label>
+											<input id="mqtt-c-unlocked" type="number" bind:value={config.customLockStates['C_UNLOCKED']} class="input" />
+										</div>
+										<div class="field">
+											<label class="field-label" for="mqtt-c-locked">Locked</label>
+											<input id="mqtt-c-locked" type="number" bind:value={config.customLockStates['C_LOCKED']} class="input" />
+										</div>
+										<div class="field">
+											<label class="field-label" for="mqtt-c-jammed">Jammed</label>
+											<input id="mqtt-c-jammed" type="number" bind:value={config.customLockStates['C_JAMMED']} class="input" />
+										</div>
+										<div class="field">
+											<label class="field-label" for="mqtt-c-unknown">Unknown</label>
+											<input id="mqtt-c-unknown" type="number" bind:value={config.customLockStates['C_UNKNOWN']} class="input" />
+										</div>
+									</div>
+								</fieldset>
+							</div>
+						</div>
+					{/if}
+				</div>
+			{/if}
 
-        {#if activeTab === 'ssl'}
-          <!-- SSL/TLS Configuration -->
-          <div class="space-y-6">
-            <div>
-              <h3 class="font-semibold text-base-content">SSL/TLS Configuration</h3>
-              <p class="text-sm text-base-content/60">Secure your MQTT connection with TLS certificates.</p>
-            </div>
+			{#if activeTab === 'ssl'}
+				<div class="panel panel-pad space-y-4">
+					<div>
+						<h2 class="panel-title">SSL/TLS Configuration</h2>
+						<p class="panel-sub">Secure your MQTT connection with TLS certificates.</p>
+					</div>
 
-            <!-- Enable SSL/TLS Toggle -->
-            <div class="flex items-center justify-between py-2 px-3 bg-base-100 rounded-lg">
-              <div>
-                <p class="font-medium text-sm text-base-content">Enable SSL/TLS</p>
-                <p class="text-xs text-base-content/70">Use encrypted connection to the broker</p>
-              </div>
-              <input
-                type="checkbox"
-                bind:checked={mqttConfig.useSSL}
-                class="toggle toggle-primary toggle-md"
-              />
-            </div>
+					<label class="switch-row">
+						<div>
+							<p class="switch-row-title">Enable SSL/TLS</p>
+							<p class="switch-row-sub">Use encrypted connection to the broker</p>
+						</div>
+						<input type="checkbox" class="switch" bind:checked={config.useSSL} />
+					</label>
 
-            {#if mqttConfig.useSSL}
-              <!-- Skip Certificate Validation -->
-              <div class="bg-error/10 border border-error/20 rounded-lg p-4 flex items-center justify-between">
-                <div class="flex items-center gap-3">
-                  <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="size-5 text-error">
-                    <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126ZM12 15.75h.007v.008H12v-.008Z" />
-                  </svg>
-                  <div>
-                    <p class="font-medium text-sm">Skip CN validation</p>
-                    <p class="text-xs text-error">Leave it disabled if you don't know</p>
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  bind:checked={mqttConfig.allowInsecure}
-                  class="toggle toggle-error toggle-md"
-                />
-              </div>
+					{#if config.useSSL}
+						<label class="alert alert-error flex cursor-pointer items-center justify-between gap-3">
+							<div>
+								<p class="font-semibold text-sm">Skip CN validation</p>
+								<p class="text-xs text-bad">Leave it disabled if you don't know</p>
+							</div>
+							<input type="checkbox" class="switch" bind:checked={config.allowInsecure} />
+						</label>
 
-              <!-- Certificate Upload Section -->
-              <div class="space-y-4 pt-4">
-                <CertManager
-                  certType={CertificateType.MQTT_CLIENT}
-                  keyType={CertificateType.MQTT_PRIVATE_KEY}
-                  caType={CertificateType.MQTT_CA}
-                  mode="mqtt"
-                />
-              </div>
-            {/if}
-          </div>
-        {/if}
-        </div>
-      </div>
+						<CertManager
+							certType={CertificateType.MQTT_CLIENT}
+							keyType={CertificateType.MQTT_PRIVATE_KEY}
+							caType={CertificateType.MQTT_CA}
+							mode="mqtt"
+						/>
+					{/if}
+				</div>
+			{/if}
 
-      <!-- Action Buttons -->
-      <div class="flex gap-3 mt-6">
-        <button type="submit" class="btn btn-primary">Save & Apply changes</button>
-        <button type="button" class="btn btn-ghost" onclick={resetForm}>Reset</button>
-      </div>
-    </form>
-  {/if}
+			<SaveBar {dirty} onReset={resetForm} note="Saving restarts the device to apply MQTT settings." />
+		</form>
+	{/if}
 </div>
