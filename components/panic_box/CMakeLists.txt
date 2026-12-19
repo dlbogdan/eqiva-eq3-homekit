@@ -1,6 +1,6 @@
 idf_component_register(SRCS "src/PanicBox.c"
                     INCLUDE_DIRS "include"
-                    PRIV_REQUIRES esp_system)
+                    PRIV_REQUIRES esp_system heap freertos)
 
 # The box captures at esp_system_abort - the single exit IDF's weak
 # vApplicationStackOverflowHook (port.c), its own __assert_func

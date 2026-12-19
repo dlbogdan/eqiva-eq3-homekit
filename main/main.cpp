@@ -1036,6 +1036,18 @@ void setup() {
                  "*** PANIC BOX: unexpected reset; previous boot's last mirrored job phase was %s ***",
                  panicbox_phase_name(box.lastPhaseAtBoot));
       }
+      if (box.alloc.count > 0) {
+        ESP_LOGE("Boot",
+                 "*** PANIC BOX ALLOC: boot #%lu count=%lu size=%lu caps=0x%lx func=%s "
+                 "task='%s' freeDefault=%lu largestDefault=%lu freeInternal=%lu "
+                 "largestInternal=%lu ***",
+                 (unsigned long)box.alloc.bootCount, (unsigned long)box.alloc.count,
+                 (unsigned long)box.alloc.size, (unsigned long)box.alloc.caps,
+                 box.alloc.func, box.alloc.task, (unsigned long)box.alloc.freeDefault,
+                 (unsigned long)box.alloc.largestDefault,
+                 (unsigned long)box.alloc.freeInternal,
+                 (unsigned long)box.alloc.largestInternal);
+      }
     }
   }
 

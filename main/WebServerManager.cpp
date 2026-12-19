@@ -53,8 +53,10 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
@@ -65,6 +67,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <unistd.h>
 #include "JsonGuard.hpp"
 
 // ============================================================================
@@ -86,6 +89,259 @@ static inline bool str_ends_with(const char *str, const char *suffix) {
   size_t lenstr = strlen(str), lensuf = strlen(suffix);
   return lenstr >= lensuf && memcmp(str + lenstr - lensuf, suffix, lensuf) == 0;
 }
+
+// Send a cJSON tree without copying its printed bytes into a std::string.
+// cJSON's printer owns one heap buffer; the old path allocated a second copy
+// through std::string, and that copy was the throw that reached the C++
+// exception abort stub on the classic board when the default heap was tight.
+static esp_err_t sendJsonGuard(httpd_req_t *req, JsonGuard guard) {
+  httpd_resp_set_type(req, "application/json");
+  if (!guard) return httpd_resp_send(req, "", 0);
+  char *raw = cJSON_PrintUnformatted(guard.get());
+  // The printed buffer is independent of the cJSON tree; release the tree
+  // before handing the bytes to lwIP. On the classic board the tree is several
+  // KB and keeping it alive during httpd_resp_send starved WiFi TX buffers.
+  guard.reset();
+  if (!raw) return httpd_resp_send(req, "", 0);
+  const esp_err_t err = httpd_resp_send(req, raw, HTTPD_RESP_USE_STRLEN);
+  cJSON_free(raw);
+  return err;
+}
+
+static bool json_append_raw(char *buf, size_t cap, size_t &used, const char *s) {
+  const size_t n = strlen(s);
+  if (used + n >= cap) return false;
+  memcpy(buf + used, s, n);
+  used += n;
+  buf[used] = '\0';
+  return true;
+}
+
+static bool json_append_fmt(char *buf, size_t cap, size_t &used, const char *fmt, ...) {
+  if (used >= cap) return false;
+  va_list ap;
+  va_start(ap, fmt);
+  const int n = vsnprintf(buf + used, cap - used, fmt, ap);
+  va_end(ap);
+  if (n < 0 || static_cast<size_t>(n) >= cap - used) return false;
+  used += static_cast<size_t>(n);
+  return true;
+}
+
+static bool json_append_string(char *buf, size_t cap, size_t &used, const char *s) {
+  if (!json_append_raw(buf, cap, used, "\"")) return false;
+  if (s != nullptr) {
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(s); *p != 0; ++p) {
+      if (*p == '"' || *p == '\\') {
+        char esc[2] = {'\\', static_cast<char>(*p)};
+        char tmp[3] = {esc[0], esc[1], '\0'};
+        if (!json_append_raw(buf, cap, used, tmp)) return false;
+      } else if (*p == '\n') {
+        if (!json_append_raw(buf, cap, used, "\\n")) return false;
+      } else if (*p == '\r') {
+        if (!json_append_raw(buf, cap, used, "\\r")) return false;
+      } else if (*p == '\t') {
+        if (!json_append_raw(buf, cap, used, "\\t")) return false;
+      } else if (*p < 0x20) {
+        if (!json_append_fmt(buf, cap, used, "\\u%04x", static_cast<unsigned>(*p))) return false;
+      } else {
+        if (used + 1 >= cap) return false;
+        buf[used++] = static_cast<char>(*p);
+        buf[used] = '\0';
+      }
+    }
+  }
+  return json_append_raw(buf, cap, used, "\"");
+}
+
+// Small fixed-buffer JSON writer: streams directly to httpd chunks so a large
+// response costs no cJSON tree and no std::string on the heap. Used by the
+// full /eqiva/status endpoint on the classic board where the default heap is
+// measured in single-digit kilobytes.
+class ChunkJsonWriter {
+ public:
+  explicit ChunkJsonWriter(httpd_req_t *req) : req_(req) {}
+
+  [[nodiscard]] bool ok() const { return ok_; }
+
+  void beginRoot() {
+    rawChar('{');
+    depth_ = 0;
+    first_[0] = true;
+  }
+
+  void beginObject(const char *key_name) {
+    key(key_name);
+    rawChar('{');
+    pushScope();
+  }
+
+  void endObject() {
+    rawChar('}');
+    popScope();
+  }
+
+  void beginArray(const char *key_name) {
+    key(key_name);
+    rawChar('[');
+    pushScope();
+  }
+
+  void endArray() {
+    rawChar(']');
+    popScope();
+  }
+
+  void elementObject() {
+    elementPrefix();
+    rawChar('{');
+    pushScope();
+  }
+
+  void fieldBool(const char *key_name, bool value) {
+    key(key_name);
+    valueBool(value);
+  }
+
+  void fieldString(const char *key_name, const char *value) {
+    key(key_name);
+    valueString(value);
+  }
+
+  void fieldUInt(const char *key_name, unsigned long value) {
+    key(key_name);
+    valueUInt(value);
+  }
+
+  void fieldInt(const char *key_name, long value) {
+    key(key_name);
+    valueInt(value);
+  }
+
+  void elementString(const char *value) {
+    elementPrefix();
+    valueString(value);
+  }
+
+  void elementUInt(unsigned long value) {
+    elementPrefix();
+    valueUInt(value);
+  }
+
+  esp_err_t finish() {
+    flush();
+    if (!ok_) return err_;
+    err_ = httpd_resp_send_chunk(req_, nullptr, 0);
+    if (err_ != ESP_OK) ok_ = false;
+    return err_;
+  }
+
+ private:
+  static constexpr size_t kCap = 512;
+  static constexpr int kMaxDepth = 8;
+
+  void pushScope() {
+    if (depth_ + 1 >= kMaxDepth) {
+      ok_ = false;
+      return;
+    }
+    ++depth_;
+    first_[depth_] = true;
+  }
+
+  void popScope() {
+    if (depth_ > 0) --depth_;
+  }
+
+  void elementPrefix() {
+    if (!ok_) return;
+    if (!first_[depth_]) rawChar(',');
+    first_[depth_] = false;
+  }
+
+  void key(const char *key_name) {
+    elementPrefix();
+    rawChar('"');
+    raw(key_name);
+    raw("\":");
+  }
+
+  void valueBool(bool value) { raw(value ? "true" : "false"); }
+
+  void valueUInt(unsigned long value) {
+    char tmp[24];
+    const int n = snprintf(tmp, sizeof tmp, "%lu", value);
+    if (n > 0) append(tmp, static_cast<size_t>(n));
+  }
+
+  void valueInt(long value) {
+    char tmp[24];
+    const int n = snprintf(tmp, sizeof tmp, "%ld", value);
+    if (n > 0) append(tmp, static_cast<size_t>(n));
+  }
+
+  void valueString(const char *s) {
+    rawChar('"');
+    if (s != nullptr) {
+      for (const unsigned char *p = reinterpret_cast<const unsigned char *>(s); ok_ && *p != 0; ++p) {
+        if (*p == '"' || *p == '\\') {
+          rawChar('\\');
+          rawChar(static_cast<char>(*p));
+        } else if (*p == '\n') {
+          raw("\\n");
+        } else if (*p == '\r') {
+          raw("\\r");
+        } else if (*p == '\t') {
+          raw("\\t");
+        } else if (*p < 0x20) {
+          char tmp[8];
+          const int n = snprintf(tmp, sizeof tmp, "\\u%04x", static_cast<unsigned>(*p));
+          if (n > 0) append(tmp, static_cast<size_t>(n));
+        } else {
+          rawChar(static_cast<char>(*p));
+        }
+      }
+    }
+    rawChar('"');
+  }
+
+  void raw(const char *s) {
+    if (s != nullptr && ok_) append(s, strlen(s));
+  }
+
+  void rawChar(char c) {
+    if (ok_) append(&c, 1);
+  }
+
+  void append(const char *s, size_t n) {
+    if (!ok_ || n == 0) return;
+    if (used_ + n > kCap) flush();
+    if (!ok_) return;
+    if (n > kCap) {
+      err_ = httpd_resp_send_chunk(req_, s, static_cast<int>(n));
+      if (err_ != ESP_OK) ok_ = false;
+      return;
+    }
+    memcpy(buf_ + used_, s, n);
+    used_ += n;
+    if (used_ == kCap) flush();
+  }
+
+  void flush() {
+    if (!ok_ || used_ == 0) return;
+    err_ = httpd_resp_send_chunk(req_, buf_, static_cast<int>(used_));
+    used_ = 0;
+    if (err_ != ESP_OK) ok_ = false;
+  }
+
+  httpd_req_t *req_;
+  char buf_[kCap];
+  size_t used_ = 0;
+  int depth_ = 0;
+  bool first_[kMaxDepth] = {};
+  bool ok_ = true;
+  esp_err_t err_ = ESP_OK;
+};
 
 inline std::optional<std::string> check_pin_reassignment(uint8_t incoming_pin,
                                                          uint8_t current_pin,
@@ -178,6 +434,22 @@ namespace {
 // of holding m_otaInProgress forever.
 constexpr httpbody::ReadPolicy kOtaReadPolicy{.maxConsecutiveTimeouts = 3,
                                               .deadlineMs = 15000};
+
+// OTA peak memory. The task's 8,192-byte stack high-water marks measured 4,020 B
+// used on the classic board and 4,160 B on TinyS3, so 5,632 B leaves ~1.5 KB of
+// headroom. The 4,096 B receive buffer is reduced to 512 B; flash sector erase,
+// not chunk size, dominates upload time. The upload task asks for ~4.6 KB less
+// than before. On the classic board that is still tight while MQTT is connected,
+// so the upload pauses the MQTT task when the 8-bit internal heap is low and
+// resumes it when the upload finishes without rebooting.
+static void noFreeGlobalCtx(void *) {}
+
+constexpr uint32_t kOtaTaskStackBytes = 5376;
+constexpr size_t kOtaBufferSize = 256;
+// Pause MQTT on the classic board whenever the 8-bit internal heap is below this.
+// Its idle free value there is ~18 KB, so any upload on that target pauses the
+// MQTT task; the S3 board (100+ KB) keeps MQTT connected through the upload.
+constexpr size_t kOtaPauseBelowFree8 = 32 * 1024;
 
 struct HttpBodyReadOutcome {
   httpbody::ReadError error = httpbody::ReadError::None;
@@ -294,13 +566,11 @@ bool WebServerManager::shouldEnableHttps() const {
 
 esp_err_t WebServerManager::sendJsonError(httpd_req_t *req, const std::string &msg,
                                       const char *status) {
-  httpd_resp_set_type(req, "application/json");
   httpd_resp_set_status(req, status);
-  std::string response = JsonBuilder::object()
-      .addBool("success", false)
-      .addString("error", msg.c_str())
-      .toStringUnformatted();
-  httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+  JsonBuilder response = JsonBuilder::object();
+  response.addBool("success", false);
+  response.addString("error", msg.c_str());
+  (void)sendJsonGuard(req, response.extractGuard());
   return ESP_OK;
 }
 
@@ -370,8 +640,15 @@ void WebServerManager::begin() {
   // Not proven to be the fault: a 10-way burst of simultaneous requests against an idle
   // board completed with every byte and no purge and no send error (docs/eqiva/BENCH.md,
   // 2026-12-06). This is the experiment, not the verdict.
+  ssl_config.httpd.global_user_ctx = this;
+  ssl_config.httpd.global_user_ctx_free_fn = noFreeGlobalCtx;
+  ssl_config.httpd.close_fn = httpdCloseCallback;
   ssl_config.httpd.max_open_sockets = 8;
-  ssl_config.httpd.stack_size = 8192;
+  // Plain HTTP measured at 4,584 B used (3,608 B of an 8,192 B stack still free
+  // in /eqiva/status), so 6,144 B leaves 1,560 B margin and frees 2 KB of the
+  // classic board's default heap for the OTA upload task and WiFi TX buffers.
+  // Keep the full 8,192 B when HTTPS/mbedTLS is active.
+  ssl_config.httpd.stack_size = isHttpsActive ? 8192 : 6144;
   ssl_config.httpd.uri_match_fn = httpd_uri_match_wildcard;
   ssl_config.httpd.lru_purge_enable = true;
   ssl_config.httpd.backlog_conn = 4;
@@ -689,6 +966,9 @@ void WebServerManager::setupRoutes() {
       // The cheap half of watching this board, for a poll that runs every few seconds.
       // See the handler for why this exists separately from /eqiva/status.
       {"/debug/watch", HTTP_GET, handleWatch, this},
+      // Raw text panic box read: no cJSON/std::string, so it is safe to fetch even
+      // when the default heap is what killed the previous boot.
+      {"/debug/panicbox", HTTP_GET, handlePanicBox, this},
       // Read-only GPIO allocator query, for checking pin ownership without serial.
       {"/debug/gpio", HTTP_GET, handleDebugGpio, this},
 
@@ -818,6 +1098,20 @@ void WebServerManager::setupCaptivePortalRoutes() {
 // ============================================================================
 // Utility Methods
 // ============================================================================
+
+// Every httpd session teardown removes any WebSocket entry for that fd before
+// the descriptor can be reused by a plain HTTP connection. Without this a
+// cleanly-closed WebSocket left a stale fd in m_wsClients; ws_send_task could
+// then write raw WebSocket frames onto the next HTTP connection that received
+// the reused fd (observed corrupting an OTA POST with HTTP/0.9).
+void WebServerManager::httpdCloseCallback(httpd_handle_t hd, int sockfd) {
+  WebServerManager *instance =
+      static_cast<WebServerManager *>(httpd_get_global_user_ctx(hd));
+  if (instance) {
+    instance->removeWebSocketClient(sockfd);
+  }
+  close(sockfd);
+}
 
 WebServerManager *WebServerManager::getInstance(httpd_req_t *req) {
   WebServerManager *instance = static_cast<WebServerManager *>(req->user_ctx);
@@ -1045,13 +1339,10 @@ esp_err_t WebServerManager::handleGetConfig(httpd_req_t *req) {
     return sendJsonError(req, "Invalid 'type' parameter");
   }
 
-  httpd_resp_set_type(req, "application/json");
-  std::string response = JsonBuilder::object()
-      .addBool("success", true)
-      .addItem("data", std::move(dataGuard))
-      .toStringUnformatted();
-  
-  httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+  JsonBuilder response = JsonBuilder::object();
+  response.addBool("success", true);
+  response.addItem("data", std::move(dataGuard));
+  (void)sendJsonGuard(req, response.extractGuard());
   return ESP_OK;
 }
 
@@ -1085,9 +1376,7 @@ esp_err_t WebServerManager::handleGetNfcPresets(httpd_req_t *req) {
   response.addItem("data", std::move(presets).release());
   response.addBool("success", true);
 
-  std::string resp = response.toStringUnformatted();
-  httpd_resp_set_type(req, "application/json");
-  httpd_resp_send(req, resp.c_str(), HTTPD_RESP_USE_STRLEN);
+  (void)sendJsonGuard(req, response.extractGuard());
   return ESP_OK;
 }
 
@@ -1154,13 +1443,10 @@ esp_err_t WebServerManager::handleGetEthConfig(httpd_req_t *req) {
   eth_config.addBool("ethEnabled", instance->m_configManager.snapshot<espConfig::misc_config_t>().ethernetEnabled);
   eth_config.addNumber("numSpiBuses", SPI_HOST_MAX - 1);
 
-  httpd_resp_set_type(req, "application/json");
   JsonBuilder response = JsonBuilder::object();
   response.addBool("success", true);
   response.addItem("data", std::move(eth_config).release());
-  
-  std::string resp = response.toStringUnformatted();
-  httpd_resp_send(req, resp.c_str(), HTTPD_RESP_USE_STRLEN);
+  (void)sendJsonGuard(req, response.extractGuard());
   return ESP_OK;
 }
 
@@ -1300,16 +1586,13 @@ esp_err_t WebServerManager::handleSaveConfig(httpd_req_t *req) {
         data_str, result, publishChanges);
   }
 
-  httpd_resp_set_type(req, "application/json");
   if (success) {
     JsonBuilder res = JsonBuilder::object();
     res.addBool("success", true);
     res.addString("message", rebootNeeded ? rebootMsg.c_str() : "Saved and applied!");
     JsonGuard dataPtr(cJSON_Parse(result.c_str()));
     res.addItem("data", std::move(dataPtr));
-    
-    std::string response = res.toStringUnformatted();
-    httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+    (void)sendJsonGuard(req, res.extractGuard());
     if (rebootNeeded) {
       vTaskDelay(pdMS_TO_TICKS(1000));
       esp_restart();
@@ -1319,8 +1602,7 @@ esp_err_t WebServerManager::handleSaveConfig(httpd_req_t *req) {
     res.addBool("success", false);
     res.addString("error", errorMsg.empty() ? "Unable to save config!" : errorMsg.c_str());
     httpd_resp_set_status(req, HTTPD_500);
-    std::string response = res.toStringUnformatted();
-    httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+    (void)sendJsonGuard(req, res.extractGuard());
   }
   return ESP_OK;
 }
@@ -1543,13 +1825,11 @@ esp_err_t WebServerManager::handleClearConfig(httpd_req_t *req) {
   char query[256], type_param[64];
   if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
       httpd_query_key_value(query, "type", type_param, sizeof(type_param)) != ESP_OK) {
-    httpd_resp_set_type(req, "application/json");
     httpd_resp_set_status(req, "400 Bad Request");
-    std::string response = JsonBuilder::object()
-        .addBool("success", false)
-        .addString("error", "Missing 'type' parameter")
-        .toStringUnformatted();
-    httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+    JsonBuilder response = JsonBuilder::object();
+    response.addBool("success", false);
+    response.addString("error", "Missing 'type' parameter");
+    (void)sendJsonGuard(req, response.extractGuard());
     return ESP_FAIL;
   }
 
@@ -1594,12 +1874,10 @@ esp_err_t WebServerManager::handleHKReset(httpd_req_t *req) {
     httpd_resp_send_500(req);
     return ESP_FAIL;
   }
-  httpd_resp_set_type(req, "application/json");
-  std::string response = JsonBuilder::object()
-      .addBool("success", true)
-      .addString("message", "Erasing HomeKit pairings, device will reboot")
-      .toStringUnformatted();
-  httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+  JsonBuilder response = JsonBuilder::object();
+  response.addBool("success", true);
+  response.addString("message", "Erasing HomeKit pairings, device will reboot");
+  (void)sendJsonGuard(req, response.extractGuard());
   if (!instance->m_readerDataManager.deleteAllReaderData()) {
     ESP_LOGE(TAG, "Failed to erase HomeKey reader data during HK reset");
   }
@@ -1633,12 +1911,10 @@ esp_err_t WebServerManager::handleWifiReset(httpd_req_t *req) {
     return sendJsonError(req, "Could not erase saved Wi-Fi credentials", "500 Internal Server Error");
   }
   ESP_LOGI(TAG, "Wi-Fi credentials cleared; rebooting");
-  httpd_resp_set_type(req, "application/json");
-  std::string response = JsonBuilder::object()
-      .addBool("success", true)
-      .addString("message", "Wi-Fi credentials cleared. Restarting.")
-      .toStringUnformatted();
-  httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+  JsonBuilder response = JsonBuilder::object();
+  response.addBool("success", true);
+  response.addString("message", "Wi-Fi credentials cleared. Restarting.");
+  (void)sendJsonGuard(req, response.extractGuard());
   vTaskDelay(pdMS_TO_TICKS(1000));
   esp_restart();
   return ESP_OK;
@@ -1649,12 +1925,10 @@ esp_err_t WebServerManager::handleStartConfigAP(httpd_req_t *req) {
   if(!instance->basicAuth(req)){
     return sendAuthFailure(req);
   }
-  httpd_resp_set_type(req, "application/json");
-  std::string response = JsonBuilder::object()
-      .addBool("success", true)
-      .addString("message", "Starting AP mode...")
-      .toStringUnformatted();
-  httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+  JsonBuilder response = JsonBuilder::object();
+  response.addBool("success", true);
+  response.addString("message", "Starting AP mode...");
+  (void)sendJsonGuard(req, response.extractGuard());
   vTaskDelay(pdMS_TO_TICKS(1000));
   // 4 KiB is what this task has, and it has already overflowed once: BENCH
   // records `A stack overflow in task hs_cmd` on 2026-12-02 when the access-point
@@ -1709,8 +1983,12 @@ static bool isConnectivityProbe(const char *uri) {
  * the home network.
  */
 static bool requestCameOverSetupAp(httpd_req_t *req) {
-  const std::string ap = WiFi.softAPIP().toString().c_str();
-  if (ap == "0.0.0.0") {
+  const IPAddress ap_ip = WiFi.softAPIP();
+  char ap[16];
+  snprintf(ap, sizeof ap, "%u.%u.%u.%u", static_cast<unsigned>(ap_ip[0]),
+           static_cast<unsigned>(ap_ip[1]), static_cast<unsigned>(ap_ip[2]),
+           static_cast<unsigned>(ap_ip[3]));
+  if (strcmp(ap, "0.0.0.0") == 0) {
     return false;   // no access point up, so no request can have come over one
   }
 
@@ -1723,8 +2001,9 @@ static bool requestCameOverSetupAp(httpd_req_t *req) {
     return false;
   }
 
-  const std::string h(host);
-  return h == ap || (h.size() > ap.size() && h.compare(0, ap.size(), ap) == 0 && h[ap.size()] == ':');
+  const size_t ap_len = strlen(ap);
+  return strcmp(host, ap) == 0 ||
+         (strncmp(host, ap, ap_len) == 0 && host[ap_len] == ':');
 }
 
 esp_err_t WebServerManager::handleFinishWifiSetup(httpd_req_t *req) {
@@ -1763,13 +2042,11 @@ esp_err_t WebServerManager::handleFinishWifiSetup(httpd_req_t *req) {
   // served by the board on that address. The one refusal above is the case with no
   // address to hand over - ending the access point there would leave the person with
   // neither.
-  httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-  const auto response = JsonBuilder::object()
-                            .addBool("success", true)
-                            .addString("boardUrl", ("http://" + lan + "/").c_str())
-                            .toStringUnformatted();
-  const esp_err_t sent = httpd_resp_send(req, response.c_str(), response.length());
+  JsonBuilder response = JsonBuilder::object();
+  response.addBool("success", true);
+  response.addString("boardUrl", ("http://" + lan + "/").c_str());
+  const esp_err_t sent = sendJsonGuard(req, response.extractGuard());
   if (sent == ESP_OK) {
     end_setup_ap("the browser reached the Wi-Fi setup landing page");
   }
@@ -1941,9 +2218,7 @@ esp_err_t WebServerManager::handleCoredumpInfo(httpd_req_t *req) {
   }
 
   response.addBool("success", true);
-  httpd_resp_set_type(req, "application/json");
-  const std::string rendered = response.toStringUnformatted();
-  return httpd_resp_send(req, rendered.c_str(), rendered.length());
+  return sendJsonGuard(req, response.extractGuard());
 }
 
 esp_err_t WebServerManager::handleCoredump(httpd_req_t *req) {
@@ -2017,12 +2292,10 @@ esp_err_t WebServerManager::handleCoredumpErase(httpd_req_t *req) {
   response.addBool("erased", err == ESP_OK);
   response.addString("result", esp_err_to_name(err));
   response.addBool("success", err == ESP_OK);
-  httpd_resp_set_type(req, "application/json");
   if (err != ESP_OK) {
     httpd_resp_set_status(req, "500 Internal Server Error");
   }
-  const std::string rendered = response.toStringUnformatted();
-  return httpd_resp_send(req, rendered.c_str(), rendered.length());
+  return sendJsonGuard(req, response.extractGuard());
 }
 #endif
 
@@ -2054,9 +2327,61 @@ esp_err_t WebServerManager::handleDebugGpio(httpd_req_t *req) {
   response.addBool("strapping", status.strapping);
   response.addString("owner", owner ? *owner : "");
   response.addBool("success", true);
-  httpd_resp_set_type(req, "application/json");
-  const std::string rendered = response.toStringUnformatted();
-  return httpd_resp_send(req, rendered.c_str(), rendered.length());
+  return sendJsonGuard(req, response.extractGuard());
+}
+
+static void formatPanicPcs(char *out, size_t cap, const uint32_t *pcs, uint32_t len) {
+  if (!out || cap == 0) return;
+  out[0] = '\0';
+  size_t used = 0;
+  const uint32_t n = len < PANICBOX_BACKTRACE_LEN ? len : PANICBOX_BACKTRACE_LEN;
+  for (uint32_t i = 0; i < n; ++i) {
+    char pc[12];
+    const int w = snprintf(pc, sizeof pc, "%s0x%08lx", i ? " " : "", (unsigned long)pcs[i]);
+    if (w <= 0 || used + (size_t)w + 1 > cap) break;
+    memcpy(out + used, pc, (size_t)w);
+    used += (size_t)w;
+    out[used] = '\0';
+  }
+}
+
+esp_err_t WebServerManager::handlePanicBox(httpd_req_t *req) {
+  WebServerManager *instance = getInstance(req);
+  if (!instance || !instance->basicAuth(req)) {
+    return sendAuthFailure(req);
+  }
+  panicbox_snapshot_t box{};
+  panicbox_snapshot(&box);
+  char bt[112], abt[112];
+  formatPanicPcs(bt, sizeof bt, box.record.backtrace, box.record.backtraceLen);
+  formatPanicPcs(abt, sizeof abt, box.alloc.backtrace, box.alloc.backtraceLen);
+  char buf[704];
+  const int n = snprintf(
+      buf, sizeof buf,
+      "bootCount=%lu present=%lu resetReason=%lu lastPhase=%s\n"
+      "panic serial=%lu cause=%s task=%s phase=%s diedOnBoot=%lu tick=%lu\n"
+      "assertion=%s\n"
+      "backtrace=%s\n"
+      "allocFail count=%lu boot=%lu size=%lu caps=0x%lx func=%s task=%s "
+      "freeDefault=%lu largestDefault=%lu lowDefault=%lu freeInternal=%lu "
+      "largestInternal=%lu\n"
+      "allocBacktrace=%s\n",
+      (unsigned long)box.bootCount, (unsigned long)box.present,
+      (unsigned long)box.resetReason, panicbox_phase_name(box.lastPhaseAtBoot),
+      (unsigned long)box.record.serial, panicbox_cause_name(box.record.cause),
+      box.record.task, panicbox_phase_name(box.record.phase),
+      (unsigned long)box.record.diedOnBoot, (unsigned long)box.record.tick,
+      box.record.assertion, bt, (unsigned long)box.alloc.count,
+      (unsigned long)box.alloc.bootCount, (unsigned long)box.alloc.size,
+      (unsigned long)box.alloc.caps, box.alloc.func, box.alloc.task,
+      (unsigned long)box.alloc.freeDefault, (unsigned long)box.alloc.largestDefault,
+      (unsigned long)box.alloc.lowDefault, (unsigned long)box.alloc.freeInternal,
+      (unsigned long)box.alloc.largestInternal, abt);
+  int len = n;
+  if (len < 0) len = 0;
+  if ((size_t)len >= sizeof buf) len = (int)sizeof(buf) - 1;
+  httpd_resp_set_type(req, "text/plain");
+  return httpd_resp_send(req, buf, len);
 }
 
 esp_err_t WebServerManager::handleWatch(httpd_req_t *req) {
@@ -2068,68 +2393,75 @@ esp_err_t WebServerManager::handleWatch(httpd_req_t *req) {
     return sendJsonError(req, "EQIVA controller is not running", "503 Service Unavailable");
   }
 
-  // A status read asked of this board several times a minute is not free, and the
-  // expensive part of /eqiva/status is not the numbers - it is the per-task stack
-  // table, which enumerates every task on the board (uxTaskGetSystemState, in
-  // main/MemReport.cpp) and renders a row for each of them. So anything watching this
-  // board asks here for the reset decision, the lock state, the memory watermarks and
-  // the counters, and takes the full task table from /eqiva/status once a minute and
-  // after an event. Everything below comes out of the controller's own snapshot, so
-  // answering costs no measurement work beyond building the JSON.
+  // Built directly into a fixed stack buffer: this endpoint is polled every
+  // five seconds on a board whose default heap can be a few hundred bytes, and
+  // a cJSON tree plus std::string copy here was a recurring allocation spike.
   const EqivaController::Snapshot snap = instance->m_eqivaController->snapshot();
-
-  JsonBuilder response = JsonBuilder::object();
-  response.addNumber("bootId", instance->m_eqivaController->bootId());
-  const esp_reset_reason_t why = esp_reset_reason();
-  response.addString("resetReason", resetReasonName(why));
-  response.addBool("resetUnexpected", resetReasonUnexpected(why));
-  response.addBool("calibrationNeeded", snap.calibrationNeeded);
-  response.addString("calibrationReason", snap.calibrationReason.c_str());
-  response.addNumber("calibrationUnknownReads", snap.calibrationUnknownReads);
-  response.addNumber("verifiedState", snap.verifiedState);
-  response.addBool("linkUp", snap.linkUp);
-  response.addBool("bleHostUp", snap.bleHostUp);
-  response.addNumber("jobQueueBacklog", snap.jobQueueBacklog);
-  response.addNumber("lastJobAgeMs", snap.lastJobAgeMs);
-  response.withObject("counters", [&](JsonBuilder &counters) {
-    counters.addNumber("jobsRun", snap.jobsRun);
-    counters.addNumber("jobsFailed", snap.jobsFailed);
-    counters.addNumber("jobsDropped", snap.jobsDropped);
-    counters.addNumber("commandsSent", snap.commandsSent);
-    counters.addNumber("writesSkipped", snap.writesSkipped);
-  });
-  response.withObject("memory", [&](JsonBuilder &memory) {
-    memory.addNumber("internalFree", snap.heapInternalFree);
-    memory.addNumber("internalLargestBlock", snap.heapInternalLargest);
-    memory.addNumber("internalLowWater", snap.heapInternalLowWater);
-    memory.addNumber("workerStackFreeBytes", snap.workerStackFreeBytes);
-  });
-  // The RTC panic box: what the previous death left behind - task, job phase, assert
-  // location - and the phase the previous boot mirrored last. See main/PanicBoxHooks.cpp.
   panicbox_snapshot_t panicBox{};
   panicbox_snapshot(&panicBox);
-  response.withObject("panicBox", [&](JsonBuilder &box) {
-    box.addBool("present", panicBox.present != 0);
-    box.addNumber("bootCount", panicBox.bootCount);
-    box.addNumber("resetReason", panicBox.resetReason);
-    box.addString("lastPhaseAtBoot", panicbox_phase_name(panicBox.lastPhaseAtBoot));
-    box.addNumber("serial", panicBox.record.serial);
-    box.addString("cause", panicbox_cause_name(panicBox.record.cause));
-    box.addString("task", panicBox.record.task);
-    box.addString("phase", panicbox_phase_name(panicBox.record.phase));
-    box.addString("assertion", panicBox.record.assertion);
-    box.addNumber("tick", panicBox.record.tick);
-    box.addNumber("diedOnBoot", panicBox.record.diedOnBoot);
-  });
-  // The pair that decides whether ws_send_task's failed-send path was in play when the
-  // board reset: was a socket attached, and had one of them vanished.
-  response.addNumber("wsClients", instance->m_wsClientsCount.load(std::memory_order_relaxed));
-  response.addNumber("wsClientsRemoved", instance->m_wsClientsRemoved.load(std::memory_order_relaxed));
+  const esp_reset_reason_t why = esp_reset_reason();
 
-  response.addBool("success", true);
+  char buf[1536];
+  size_t used = 0;
+  bool ok = true;
+  ok = ok && json_append_fmt(buf, sizeof buf, used, "{\"bootId\":%lu,\"resetReason\":",
+                             (unsigned long)instance->m_eqivaController->bootId());
+  ok = ok && json_append_string(buf, sizeof buf, used, resetReasonName(why));
+  ok = ok && json_append_fmt(buf, sizeof buf, used,
+                             ",\"resetUnexpected\":%s,\"calibrationNeeded\":%s,\"calibrationReason\":",
+                             resetReasonUnexpected(why) ? "true" : "false",
+                             snap.calibrationNeeded ? "true" : "false");
+  ok = ok && json_append_string(buf, sizeof buf, used, snap.calibrationReason.c_str());
+  ok = ok && json_append_fmt(
+                 buf, sizeof buf, used,
+                 ",\"calibrationUnknownReads\":%lu,\"verifiedState\":%ld,\"linkUp\":%s,"
+                 "\"bleHostUp\":%s,\"jobQueueBacklog\":%lu,\"lastJobAgeMs\":%lu,"
+                 "\"counters\":{\"jobsRun\":%lu,\"jobsFailed\":%lu,\"jobsDropped\":%lu,"
+                 "\"commandsSent\":%lu,\"writesSkipped\":%lu},"
+                 "\"memory\":{\"internalFree\":%lu,\"internalLargestBlock\":%lu,"
+                 "\"internalLowWater\":%lu,\"workerStackFreeBytes\":%lu},"
+                 "\"panicBox\":{\"present\":%s,\"bootCount\":%lu,\"resetReason\":%lu,"
+                 "\"lastPhaseAtBoot\":",
+                 (unsigned long)snap.calibrationUnknownReads,
+                 (long)snap.verifiedState, snap.linkUp ? "true" : "false",
+                 snap.bleHostUp ? "true" : "false", (unsigned long)snap.jobQueueBacklog,
+                 (unsigned long)snap.lastJobAgeMs, (unsigned long)snap.jobsRun,
+                 (unsigned long)snap.jobsFailed, (unsigned long)snap.jobsDropped,
+                 (unsigned long)snap.commandsSent, (unsigned long)snap.writesSkipped,
+                 (unsigned long)snap.heapInternalFree,
+                 (unsigned long)snap.heapInternalLargest,
+                 (unsigned long)snap.heapInternalLowWater,
+                 (unsigned long)snap.workerStackFreeBytes,
+                 panicBox.present ? "true" : "false", (unsigned long)panicBox.bootCount,
+                 (unsigned long)panicBox.resetReason);
+  ok = ok && json_append_string(buf, sizeof buf, used,
+                                panicbox_phase_name(panicBox.lastPhaseAtBoot));
+  ok = ok && json_append_fmt(buf, sizeof buf, used, ",\"serial\":%lu,\"cause\":",
+                             (unsigned long)panicBox.record.serial);
+  ok = ok && json_append_string(buf, sizeof buf, used,
+                                panicbox_cause_name(panicBox.record.cause));
+  ok = ok && json_append_raw(buf, sizeof buf, used, ",\"task\":");
+  ok = ok && json_append_string(buf, sizeof buf, used, panicBox.record.task);
+  ok = ok && json_append_raw(buf, sizeof buf, used, ",\"phase\":");
+  ok = ok && json_append_string(buf, sizeof buf, used,
+                                panicbox_phase_name(panicBox.record.phase));
+  ok = ok && json_append_raw(buf, sizeof buf, used, ",\"assertion\":");
+  ok = ok && json_append_string(buf, sizeof buf, used, panicBox.record.assertion);
+  ok = ok && json_append_fmt(
+                 buf, sizeof buf, used,
+                 ",\"tick\":%lu,\"diedOnBoot\":%lu},\"wsClients\":%lu,"
+                 "\"wsClientsRemoved\":%lu,\"success\":true}",
+                 (unsigned long)panicBox.record.tick,
+                 (unsigned long)panicBox.record.diedOnBoot,
+                 (unsigned long)instance->m_wsClientsCount.load(std::memory_order_relaxed),
+                 (unsigned long)instance->m_wsClientsRemoved.load(std::memory_order_relaxed));
+  if (!ok) {
+    httpd_resp_set_status(req, "500 Internal Server Error");
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_sendstr(req, "watch response overflow");
+  }
   httpd_resp_set_type(req, "application/json");
-  const std::string rendered = response.toStringUnformatted();
-  return httpd_resp_send(req, rendered.c_str(), rendered.length());
+  return httpd_resp_send(req, buf, static_cast<int>(used));
 }
 
 esp_err_t WebServerManager::handleCaptivePortal(httpd_req_t *req) {
@@ -2207,12 +2539,10 @@ esp_err_t WebServerManager::handleGetCaptivePortalConfig(httpd_req_t *req) {
   config.addBool("overrideStrappingRestriction", miscConfig.overrideStrappingRestriction);
   config.addBool("nfcFastPollingEnabled", miscConfig.nfcFastPollingEnabled);
 
-  httpd_resp_set_type(req, "application/json");
-  std::string response = JsonBuilder::object()
-      .addBool("success", true)
-      .addItem("data", std::move(config).release())
-      .toStringUnformatted();
-  httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+  JsonBuilder response = JsonBuilder::object();
+  response.addBool("success", true);
+  response.addItem("data", std::move(config).release());
+  (void)sendJsonGuard(req, response.extractGuard());
   return ESP_OK;
 }
 
@@ -2287,12 +2617,10 @@ void WebServerManager::captivePortalEthSaveTask(void *pvParameters) {
   if (!params->instance->m_configManager.updateAndSaveFromJson<espConfig::misc_config_t>(
           params->cleaned_body_str, savedJson)) {
     httpd_resp_set_status(params->req, HTTPD_500);
-    httpd_resp_set_type(params->req, "application/json");
-    std::string response = JsonBuilder::object()
-        .addBool("success", false)
-        .addString("error", "Failed to save configuration")
-        .toStringUnformatted();
-    httpd_resp_send(params->req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+    JsonBuilder response = JsonBuilder::object();
+    response.addBool("success", false);
+    response.addString("error", "Failed to save configuration");
+    (void)sendJsonGuard(params->req, response.extractGuard());
     httpd_req_async_handler_complete(params->req);
     params->instance->m_saveInFlight.fetch_sub(1, std::memory_order_relaxed);
     delete params;
@@ -2352,8 +2680,7 @@ void WebServerManager::captivePortalEthSaveTask(void *pvParameters) {
     res.addString("message", message.c_str());
   }
 
-  std::string response = res.toStringUnformatted();
-  httpd_resp_send(params->req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+  (void)sendJsonGuard(params->req, res.extractGuard());
   httpd_req_async_handler_complete(params->req);
   // Release the guard last: the save is not over until its reply is out, and this
   // task holds the only pointer to the manager from here on.
@@ -2380,13 +2707,10 @@ void WebServerManager::captivePortalSaveTask(void *pvParameters) {
     if (!params->instance->m_configManager.updateAndSaveFromJson<espConfig::misc_config_t>(
             params->cleaned_body_str, savedJson)) {
       httpd_resp_set_status(params->req, HTTPD_500);
-      httpd_resp_set_type(params->req, "application/json");
-      std::string response =
-          JsonBuilder::object()
-              .addBool("success", false)
-              .addString("error", "Failed to save configuration")
-              .toStringUnformatted();
-      httpd_resp_send(params->req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+      JsonBuilder response = JsonBuilder::object();
+      response.addBool("success", false);
+      response.addString("error", "Failed to save configuration");
+      (void)sendJsonGuard(params->req, response.extractGuard());
       httpd_req_async_handler_complete(params->req);
       delete params;
     } else {
@@ -2437,25 +2761,18 @@ void WebServerManager::captivePortalSaveTask(void *pvParameters) {
         data.addBool("registered", lockRegistered);
       });
 
-      std::string response = res.toStringUnformatted();
-      httpd_resp_send(params->req, response.c_str(), HTTPD_RESP_USE_STRLEN);
-
+      (void)sendJsonGuard(params->req, res.extractGuard());
       httpd_req_async_handler_complete(params->req);
       delete params;
     }
   } else {
     httpd_resp_set_status(params->req, "400 Bad Request");
-    httpd_resp_set_type(params->req, "application/json");
-    std::string response =
-        JsonBuilder::object()
-            .addBool("success", false)
-            .addString("error", "Failed to connect to WiFi network. Please "
-                                "check your credentials and try again.")
-            .toStringUnformatted();
-    httpd_resp_send(params->req, response.c_str(), HTTPD_RESP_USE_STRLEN);
-
+    JsonBuilder response = JsonBuilder::object();
+    response.addBool("success", false);
+    response.addString("error", "Failed to connect to WiFi network. Please "
+                                "check your credentials and try again.");
+    (void)sendJsonGuard(params->req, response.extractGuard());
     httpd_req_async_handler_complete(params->req);
-
     delete params;
   }
   // 8,192 bytes on a stack that does a Wi-Fi connect, an NVS write and a JSON
@@ -2484,12 +2801,10 @@ esp_err_t WebServerManager::handleSaveCaptivePortalConfig(httpd_req_t *req) {
   JsonGuard obj(cJSON_Parse(content.data()));
   if (!obj) {
     httpd_resp_set_status(req, "400 Bad Request");
-    httpd_resp_set_type(req, "application/json");
-    std::string response = JsonBuilder::object()
-        .addBool("success", false)
-        .addString("error", "Invalid JSON")
-        .toStringUnformatted();
-    httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+    JsonBuilder response = JsonBuilder::object();
+    response.addBool("success", false);
+    response.addString("error", "Invalid JSON");
+    (void)sendJsonGuard(req, response.extractGuard());
     return ESP_FAIL;
   }
 
@@ -2517,24 +2832,20 @@ esp_err_t WebServerManager::handleSaveCaptivePortalConfig(httpd_req_t *req) {
 
   if (!ethernetEnabled && !wifiProvided) {
     httpd_resp_set_status(req, "400 Bad Request");
-    httpd_resp_set_type(req, "application/json");
-    std::string response = JsonBuilder::object()
-        .addBool("success", false)
-        .addString("error", "WiFi SSID and password are required (or enable Ethernet)")
-        .toStringUnformatted();
-    httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+    JsonBuilder response = JsonBuilder::object();
+    response.addBool("success", false);
+    response.addString("error", "WiFi SSID and password are required (or enable Ethernet)");
+    (void)sendJsonGuard(req, response.extractGuard());
     return ESP_FAIL;
   }
 
   if (wifiProvided) {
     if (ssid.length() > 32 || password.length() < 8 || password.length() > 64) {
       httpd_resp_set_status(req, "400 Bad Request");
-      httpd_resp_set_type(req, "application/json");
-      std::string response = JsonBuilder::object()
-          .addBool("success", false)
-          .addString("error", "Invalid WiFi credentials length")
-          .toStringUnformatted();
-      httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+      JsonBuilder response = JsonBuilder::object();
+      response.addBool("success", false);
+      response.addString("error", "Invalid WiFi credentials length");
+      (void)sendJsonGuard(req, response.extractGuard());
       return ESP_FAIL;
     }
   }
@@ -2646,12 +2957,10 @@ esp_err_t WebServerManager::handleSaveCaptivePortalConfig(httpd_req_t *req) {
                           "Ethernet save task");
   }
 
-  httpd_resp_set_type(req, "application/json");
-  std::string response = JsonBuilder::object()
-      .addBool("success", true)
-      .addString("message", "Configuration saved successfully")
-      .toStringUnformatted();
-  httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+  JsonBuilder response = JsonBuilder::object();
+  response.addBool("success", true);
+  response.addString("message", "Configuration saved successfully");
+  (void)sendJsonGuard(req, response.extractGuard());
   return ESP_OK;
 }
 
@@ -2673,12 +2982,10 @@ esp_err_t WebServerManager::handleWifiScan(httpd_req_t *req) {
     if (mode_err != ESP_OK) {
       ESP_LOGE(TAG, "Failed to set APSTA mode: %s", esp_err_to_name(mode_err));
       httpd_resp_set_status(req, "500 Internal Server Error");
-      httpd_resp_set_type(req, "application/json");
-      std::string response = JsonBuilder::object()
-          .addBool("success", false)
-          .addString("error", "Failed to enable scan mode")
-          .toStringUnformatted();
-      httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+      JsonBuilder response = JsonBuilder::object();
+      response.addBool("success", false);
+      response.addString("error", "Failed to enable scan mode");
+      (void)sendJsonGuard(req, response.extractGuard());
       return ESP_OK;
     }
     need_restore_mode = true;
@@ -2697,12 +3004,10 @@ esp_err_t WebServerManager::handleWifiScan(httpd_req_t *req) {
       esp_wifi_set_mode(current_mode);
     }
     httpd_resp_set_status(req, "500 Internal Server Error");
-    httpd_resp_set_type(req, "application/json");
-    std::string response = JsonBuilder::object()
-        .addBool("success", false)
-        .addString("error", "WiFi scan failed to start")
-        .toStringUnformatted();
-    httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+    JsonBuilder response = JsonBuilder::object();
+    response.addBool("success", false);
+    response.addString("error", "WiFi scan failed to start");
+    (void)sendJsonGuard(req, response.extractGuard());
     return ESP_OK;
   }
 
@@ -2750,9 +3055,7 @@ esp_err_t WebServerManager::handleWifiScan(httpd_req_t *req) {
   });
   res.addString("message", "WiFi scan complete");
 
-  httpd_resp_set_type(req, "application/json");
-  std::string response = res.toStringUnformatted();
-  httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+  (void)sendJsonGuard(req, res.extractGuard());
   return ESP_OK;
 }
 
@@ -2893,14 +3196,19 @@ void WebServerManager::setWSBackLogSize(const uint16_t size){
 
 void WebServerManager::broadcastWs(const uint8_t *payload, size_t len,
                                    httpd_ws_type_t type) {
-  std::vector<int> fds;
+  // The HTTP server has 8 sockets; a small stack array avoids the vector
+  // allocation that used to precede every broadcast even with one client.
+  int fds[16];
+  size_t fdCount = 0;
   {
-    std::scoped_lock lock(m_wsClientsMutex); 
-    fds.reserve(m_wsClients.size());
-    for (const auto &c : m_wsClients)
-      fds.push_back(c->fd);
+    std::scoped_lock lock(m_wsClientsMutex);
+    for (const auto &c : m_wsClients) {
+      if (fdCount < sizeof(fds) / sizeof(fds[0])) {
+        fds[fdCount++] = c->fd;
+      }
+    }
   }
-  if (fds.empty()) {
+  if (fdCount == 0) {
     if (wsBacklogSize == 0 || len > kMaxBacklogBytes) {
       return;
     }
@@ -2916,8 +3224,44 @@ void WebServerManager::broadcastWs(const uint8_t *payload, size_t len,
     return;
   }
   auto shared = std::make_shared<std::string>(reinterpret_cast<const char *>(payload), len);
-  for (int fd : fds){
-    queue_ws_frame(fd, shared, type);
+  for (size_t i = 0; i < fdCount; ++i) {
+    queue_ws_frame(fds[i], shared, type);
+  }
+}
+
+// Broadcast an already-built payload by moving ownership into the shared string
+// instead of copying its bytes first. Used by the periodic metrics and OTA status
+// producers, which would otherwise hold two full copies during the broadcast.
+void WebServerManager::broadcastWs(std::string&& payload, httpd_ws_type_t type) {
+  int fds[16];
+  size_t fdCount = 0;
+  {
+    std::scoped_lock lock(m_wsClientsMutex);
+    for (const auto &c : m_wsClients) {
+      if (fdCount < sizeof(fds) / sizeof(fds[0])) {
+        fds[fdCount++] = c->fd;
+      }
+    }
+  }
+  if (fdCount == 0) {
+    const size_t len = payload.size();
+    if (wsBacklogSize == 0 || len > kMaxBacklogBytes) {
+      return;
+    }
+    std::scoped_lock lock(m_wsBroadcastMutex);
+    while (!m_wsBroadcastBuffer.empty() &&
+           (m_wsBroadcastBuffer.size() >= wsBacklogSize ||
+            m_wsBroadcastBytes + len > kMaxBacklogBytes)) {
+      m_wsBroadcastBytes -= m_wsBroadcastBuffer.front().size();
+      m_wsBroadcastBuffer.pop_front();
+    }
+    m_wsBroadcastBytes += len;
+    m_wsBroadcastBuffer.emplace_back(std::move(payload));
+    return;
+  }
+  auto shared = std::make_shared<std::string>(std::move(payload));
+  for (size_t i = 0; i < fdCount; ++i) {
+    queue_ws_frame(fds[i], shared, type);
   }
 }
 
@@ -2968,6 +3312,13 @@ void WebServerManager::ws_send_task(void *arg) {
           target_fd = frame->fd;
       }
 
+      if (target_fd != -1 &&
+          (!instance->m_server ||
+           httpd_ws_get_fd_info(instance->m_server, target_fd) !=
+               HTTPD_WS_CLIENT_WEBSOCKET)) {
+        instance->removeWebSocketClient(frame->fd);
+        target_fd = -1;
+      }
       if (target_fd != -1) {
         httpd_ws_frame_t ws_pkt = {};
         ws_pkt.final = true;
@@ -3106,6 +3457,15 @@ std::string WebServerManager::getDeviceInfo() {
 
 void WebServerManager::statusTimerCallback(void *arg) {
   WebServerManager *instance = static_cast<WebServerManager *>(arg);
+  if (!instance->hasWsAudience()) {
+    return;
+  }
+  // An upload needs the last few KB of default heap. Skip the periodic metrics
+  // JSON build while it runs rather than risk a std::bad_alloc in the timer task
+  // (OTA progress frames still arrive through broadcastOTAStatus).
+  if (instance->m_otaInProgress.load(std::memory_order_relaxed)) {
+    return;
+  }
   const uint64_t dropped = instance->getWsFrameDropCount();
   if (dropped > instance->m_lastReportedWsFrameDropped) {
     ESP_LOGW(TAG, "Dropped %llu WebSocket frames (send queue full)",
@@ -3113,8 +3473,7 @@ void WebServerManager::statusTimerCallback(void *arg) {
     instance->m_lastReportedWsFrameDropped = dropped;
   }
   auto metrics = instance->getDeviceMetrics();
-  instance->broadcastWs((const uint8_t *)(metrics.c_str()), metrics.size(),
-                        HTTPD_WS_TYPE_TEXT);
+  instance->broadcastWs(std::move(metrics), HTTPD_WS_TYPE_TEXT);
 }
 
 // ============================================================================
@@ -3195,11 +3554,10 @@ bool fileSha256(const std::string &path, char *hexOut, size_t &bytesOut) {
 
 esp_err_t sendAssetError(httpd_req_t *req, const char *status, const char *error) {
   httpd_resp_set_status(req, status);
-  httpd_resp_set_type(req, "application/json");
-  const std::string body = JsonBuilder::object().addBool("success", false)
-                               .addString("error", error)
-                               .toStringUnformatted();
-  return httpd_resp_sendstr(req, body.c_str());
+  JsonBuilder body = JsonBuilder::object();
+  body.addBool("success", false);
+  body.addString("error", error);
+  return sendJsonGuard(req, body.extractGuard());
 }
 
 }  // namespace
@@ -3298,9 +3656,7 @@ esp_err_t WebServerManager::handleWebAssets(httpd_req_t *req) {
   body.addNumber("files", reported);
   body.addNumber("bytes", totalBytes);
   body.addItem("assets", rows.extractGuard());
-  httpd_resp_set_type(req, "application/json");
-  const std::string rendered = body.toStringUnformatted();
-  return httpd_resp_send(req, rendered.c_str(), rendered.length());
+  return sendJsonGuard(req, body.extractGuard());
 }
 
 esp_err_t WebServerManager::handleAssetUpload(httpd_req_t *req) {
@@ -3390,9 +3746,7 @@ esp_err_t WebServerManager::handleAssetUpload(httpd_req_t *req) {
   body.addString("path", target);
   body.addNumber("bytes", received);
   body.addString("sha256", hex);
-  httpd_resp_set_type(req, "application/json");
-  const std::string rendered = body.toStringUnformatted();
-  return httpd_resp_send(req, rendered.c_str(), rendered.length());
+  return sendJsonGuard(req, body.extractGuard());
 }
 
 esp_err_t WebServerManager::handleOTAUpload(httpd_req_t *req) {
@@ -3467,8 +3821,31 @@ esp_err_t WebServerManager::handleOTAUpload(httpd_req_t *req) {
     skipReboot = (strcmp(param, "true") == 0);
   }
 
+  // Keep the OTA task + receive buffer allocation feasible on the classic board.
+  // Only pause MQTT when the 8-bit internal heap is actually tight; the S3 door
+  // board has plenty and keeps its MQTT connection up through the upload.
+  bool mqttSuspended = false;
+  const size_t free8 = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  const size_t largest8 = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (instance->m_mqttManager &&
+      (free8 < kOtaPauseBelowFree8 || largest8 < kOtaTaskStackBytes)) {
+    mqttSuspended = instance->m_mqttManager->pauseForOta();
+  }
+  ESP_LOGI(TAG, "OTA heap before task: 8bit free=%u largest=%u paused=%d",
+           static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+           mqttSuspended ? 1 : 0);
+
+  auto resumeMqtt = [&]() {
+    if (mqttSuspended && instance->m_mqttManager) {
+      mqttSuspended = false;
+      instance->m_mqttManager->resumeAfterOta();
+    }
+  };
+
   httpd_req_t *reqCopy = nullptr;
   if (httpd_req_async_handler_begin(req, &reqCopy) != ESP_OK) {
+    resumeMqtt();
     instance->m_otaInProgress = false;
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_status(req, "500 Internal Server Error");
@@ -3476,18 +3853,21 @@ esp_err_t WebServerManager::handleOTAUpload(httpd_req_t *req) {
     return ESP_OK;
   }
 
-  OTAParams *params = new OTAParams{reqCopy, instance, uploadType, skipReboot, req->content_len, new OTAState()};
-  params->state->inProgress = true;
+  OTAParams *params = new OTAParams{reqCopy, instance, uploadType, skipReboot, req->content_len, OTAState(), mqttSuspended};
+  params->state.inProgress = true;
+  mqttSuspended = false;  // ownership passed to the OTA task
 
 BaseType_t task;
 #ifndef CONFIG_FREERTOS_UNICORE
-    task = xTaskCreatePinnedToCore(otaTask, "ota_task", 8192, params, 5, NULL, 1);
+    task = xTaskCreatePinnedToCore(otaTask, "ota_task", kOtaTaskStackBytes, params, 5, NULL, 1);
 #else
-    task = xTaskCreate(otaTask, "ota_task", 8192, params, 5, NULL);
+    task = xTaskCreate(otaTask, "ota_task", kOtaTaskStackBytes, params, 5, NULL);
 #endif
   if (task != pdPASS) {
     ESP_LOGE(TAG, "Failed to create OTA task");
-    delete params->state;
+    if (params->mqttSuspended && instance->m_mqttManager) {
+      instance->m_mqttManager->resumeAfterOta();
+    }
     delete params;
     httpd_resp_set_type(reqCopy, "application/json");
     httpd_resp_set_status(reqCopy, "500 Internal Server Error");
@@ -3500,55 +3880,78 @@ BaseType_t task;
   return ESP_OK;
 }
 
+// Runs on the httpd task after an OTA upload that did not reboot. The OTA task
+// deletes itself immediately; give the idle task time to reclaim its stack and
+// coalesce the heap before asking FreeRTOS for the MQTT task's stack again.
+void WebServerManager::resumeMqttWork(void *arg) {
+  WebServerManager *instance = static_cast<WebServerManager *>(arg);
+  if (!instance->m_mqttManager) {
+    return;
+  }
+  for (int attempt = 0; attempt < 5; ++attempt) {
+    vTaskDelay(pdMS_TO_TICKS(attempt == 0 ? 100 : 200));
+    if (instance->m_mqttManager->resumeAfterOta()) {
+      return;
+    }
+  }
+  ESP_LOGE(TAG, "MQTT did not restart after OTA upload");
+}
+
 void WebServerManager::otaTask(void *pvParameters) {
   OTAParams *params = static_cast<OTAParams *>(pvParameters);
   WebServerManager *instance = params->instance;
   httpd_req_t *req = params->req;
   
-  params->state->currentUploadType = params->uploadType;
-  params->state->skipReboot = params->skipReboot;
-  params->state->totalBytes = params->contentLength;
-  params->state->writtenBytes = 0;
-  params->state->error.clear();
+  params->state.currentUploadType = params->uploadType;
+  params->state.skipReboot = params->skipReboot;
+  params->state.totalBytes = params->contentLength;
+  params->state.writtenBytes = 0;
+  params->state.error.clear();
 
-  params->state->handle = 0;
-  params->state->updatePartition = nullptr;
-  params->state->littlefsPartition = nullptr;
+  params->state.handle = 0;
+  params->state.updatePartition = nullptr;
+  params->state.littlefsPartition = nullptr;
 
   ESP_LOGI(TAG, "Starting OTA task. Type: %d, Size: %zu", (int)params->uploadType, params->contentLength);
 
-  const size_t buffer_size = 4096;
+  const size_t buffer_size = kOtaBufferSize;
   char *buffer = (char *)heap_caps_malloc(buffer_size, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
   bool littlefsUnmounted = false;
   if (!buffer) {
-    params->state->error = "Buffer allocation failed";
+    params->state.error = "Buffer allocation failed";
+    ESP_LOGE(TAG, "OTA buffer allocation failed: 8bit free=%u largest=%u",
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
     goto error;
   }
+  ESP_LOGI(TAG, "OTA buffer allocated: 8bit free=%u largest=%u",
+           static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
 
   if (params->uploadType == OTAUploadType::FIRMWARE) {
-    params->state->updatePartition = esp_ota_get_next_update_partition(NULL);
-    if (!params->state->updatePartition) {
-       params->state->error = "No OTA partition";
+    params->state.updatePartition = esp_ota_get_next_update_partition(NULL);
+    if (!params->state.updatePartition) {
+       params->state.error = "No OTA partition";
        goto error;
     }
-    if (esp_ota_begin(params->state->updatePartition, params->contentLength, &params->state->handle) != ESP_OK) {
-       params->state->error = "OTA begin failed";
+    if (esp_ota_begin(params->state.updatePartition, params->contentLength, &params->state.handle) != ESP_OK) {
+       params->state.error = "OTA begin failed";
        goto error;
     }
   } else {
-    params->state->littlefsPartition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, "spiffs");
-    if (!params->state->littlefsPartition) {
-      params->state->error = "No LittleFS partition";
+    params->state.littlefsPartition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, "spiffs");
+    if (!params->state.littlefsPartition) {
+      params->state.error = "No LittleFS partition";
       goto error;
     }
-    if (params->contentLength > params->state->littlefsPartition->size) {
-      params->state->error = "Image too large";
+    if (params->contentLength > params->state.littlefsPartition->size) {
+      params->state.error = "Image too large";
       goto error;
     }
     LittleFS.end();
     littlefsUnmounted = true;
-    if (esp_partition_erase_range(params->state->littlefsPartition, 0, params->state->littlefsPartition->size) != ESP_OK) {
-      params->state->error = "Erase failed";
+    if (esp_partition_erase_range(params->state.littlefsPartition, 0, params->state.littlefsPartition->size) != ESP_OK) {
+      params->state.error = "Erase failed";
       goto error;
     }
   }
@@ -3565,24 +3968,24 @@ void WebServerManager::otaTask(void *pvParameters) {
     };
     const auto onChunk = [&](char *chunk, size_t len) {
       if (params->uploadType == OTAUploadType::FIRMWARE) {
-        if (esp_ota_write(params->state->handle, chunk, len) != ESP_OK) {
+        if (esp_ota_write(params->state.handle, chunk, len) != ESP_OK) {
           writeFailed = true;
           return false;
         }
       } else {
-        if (esp_partition_write(params->state->littlefsPartition,
-                                params->state->writtenBytes, chunk, len) != ESP_OK) {
+        if (esp_partition_write(params->state.littlefsPartition,
+                                params->state.writtenBytes, chunk, len) != ESP_OK) {
           writeFailed = true;
           return false;
         }
       }
-      params->state->writtenBytes += len;
-      const bool finished = params->state->writtenBytes >= params->contentLength;
-      if ((params->state->writtenBytes - last_broadcast) >=
+      params->state.writtenBytes += len;
+      const bool finished = params->state.writtenBytes >= params->contentLength;
+      if ((params->state.writtenBytes - last_broadcast) >=
               std::max(params->contentLength / 20, (size_t)1) ||
           finished) {
-        instance->broadcastOTAStatus(*params->state);
-        last_broadcast = params->state->writtenBytes;
+        instance->broadcastOTAStatus(params->state);
+        last_broadcast = params->state.writtenBytes;
       }
       return true;
     };
@@ -3598,14 +4001,14 @@ void WebServerManager::otaTask(void *pvParameters) {
         case httpbody::ReadError::Deadline:
           ESP_LOGW(TAG, "OTA receive timed out after %zu/%zu bytes (%u timeouts)",
                    received.bytesRead, params->contentLength, received.timeouts);
-          params->state->error = "Receive timeout";
+          params->state.error = "Receive timeout";
           break;
         case httpbody::ReadError::EarlyClose:
-          params->state->error = "Received empty payload, aborting";
+          params->state.error = "Received empty payload, aborting";
           break;
         case httpbody::ReadError::RecvFailed:
         default:
-          params->state->error = writeFailed ? "Write error" : "Receive error";
+          params->state.error = writeFailed ? "Write error" : "Receive error";
           break;
       }
       goto error;
@@ -3613,34 +4016,40 @@ void WebServerManager::otaTask(void *pvParameters) {
   }
 
   if (params->uploadType == OTAUploadType::FIRMWARE) {
-    if (esp_ota_end(params->state->handle) != ESP_OK || esp_ota_set_boot_partition(params->state->updatePartition) != ESP_OK) {
-        params->state->error = "End/SetBoot failed";
+    if (esp_ota_end(params->state.handle) != ESP_OK || esp_ota_set_boot_partition(params->state.updatePartition) != ESP_OK) {
+        params->state.error = "End/SetBoot failed";
         goto error;
     }
   } else if (params->uploadType == OTAUploadType::LITTLEFS) {
     if(!LittleFS.begin()) {
       ESP_LOGE(TAG, "Failed to remount LittleFS after OTA");
-      params->state->error = "LittleFS remount failed after OTA";
+      params->state.error = "LittleFS remount failed after OTA";
       goto error;
     }
   }
 
   {
     bool shouldReboot = !params->skipReboot;
-    params->state->inProgress = false;
-    instance->broadcastOTAStatus(*params->state);
+    params->state.inProgress = false;
+    instance->broadcastOTAStatus(params->state);
     instance->m_otaInProgress = false;
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr(req, "{\"success\":true,\"message\":\"Update Complete\"}");
     httpd_req_async_handler_complete(req);
 
     // Reported here, before the reboot branch: this task runs an HTTPS client, an
-    // mbedTLS session and esp_ota_write on 8,192 bytes, and it is the one transient
-    // task whose failure mode is a board that no longer boots.
+    // mbedTLS session and esp_ota_write, and it is the one transient task whose
+    // failure mode is a board that no longer boots.
     memdiag::reportOwnStackMark("ota_task");
 
     if (buffer) free(buffer);
-    delete params->state;
+    if (!shouldReboot && params->mqttSuspended && instance->m_mqttManager) {
+      params->mqttSuspended = false;
+      if (httpd_queue_work(instance->m_server, resumeMqttWork, instance) != ESP_OK) {
+        ESP_LOGW(TAG, "Could not queue MQTT resume after OTA; resuming inline");
+        instance->m_mqttManager->resumeAfterOta();
+      }
+    }
     delete params;
 
     if (shouldReboot) {
@@ -3653,7 +4062,7 @@ void WebServerManager::otaTask(void *pvParameters) {
   }
 
 error:
-  params->state->inProgress = false;
+  params->state.inProgress = false;
   if (littlefsUnmounted) {
     // The web partition was erased before this failure. Try to mount it again
     // so the HTTP server serves the filesystem (even if empty) instead of
@@ -3669,39 +4078,43 @@ error:
     if (remounted) {
       ESP_LOGW(TAG, "LittleFS remounted after OTA failure%s",
                formatted ? " (partition formatted empty)" : "; web assets may be incomplete");
-      if (params->state->error == "LittleFS remount failed after OTA") {
-        params->state->error = formatted
+      if (params->state.error == "LittleFS remount failed after OTA") {
+        params->state.error = formatted
             ? "LittleFS remounted empty after formatting (web assets missing)"
             : "LittleFS remounted after OTA (web assets may be incomplete)";
-      } else if (params->state->error.find("LittleFS remounted") == std::string::npos) {
-        params->state->error += formatted
+      } else if (params->state.error.find("LittleFS remounted") == std::string::npos) {
+        params->state.error += formatted
             ? "; LittleFS remounted empty after formatting (web assets missing)"
             : "; LittleFS remounted (web assets may be incomplete)";
       }
     } else {
       ESP_LOGE(TAG, "LittleFS remount failed after OTA failure; web UI unavailable until a web image is pushed");
-      if (params->state->error.find("remount failed") == std::string::npos) {
-        params->state->error += "; LittleFS remount failed";
+      if (params->state.error.find("remount failed") == std::string::npos) {
+        params->state.error += "; LittleFS remount failed";
       }
     }
   }
-  instance->broadcastOTAStatus(*params->state);
-  if (params->state->handle) esp_ota_abort(params->state->handle);
+  instance->broadcastOTAStatus(params->state);
+  if (params->state.handle) esp_ota_abort(params->state.handle);
   if (buffer) free(buffer);
   // Cleared before answering, so the next upload cannot see a stale 409 once the
   // failed request's response has been received.
   instance->m_otaInProgress = false;
 
-  httpd_resp_set_type(req, "application/json");
   httpd_resp_set_status(req, "500 Internal Server Error");
-  std::string errJson = JsonBuilder::object()
-      .addBool("success", false)
-      .addString("error", params->state->error.c_str())
-      .toStringUnformatted();
-  httpd_resp_sendstr(req, errJson.c_str());
+  JsonBuilder errJson = JsonBuilder::object();
+  errJson.addBool("success", false);
+  errJson.addString("error", params->state.error.c_str());
+  (void)sendJsonGuard(req, errJson.extractGuard());
   httpd_req_async_handler_complete(req);
   memdiag::reportOwnStackMark("ota_task");
-  delete params->state;
+  if (params->mqttSuspended && instance->m_mqttManager) {
+    params->mqttSuspended = false;
+    if (httpd_queue_work(instance->m_server, resumeMqttWork, instance) != ESP_OK) {
+      ESP_LOGW(TAG, "Could not queue MQTT resume after OTA failure; resuming inline");
+      instance->m_mqttManager->resumeAfterOta();
+    }
+  }
   delete params;
   vTaskDelete(NULL);
 }
@@ -3724,6 +4137,9 @@ std::string WebServerManager::getOTAInfo() {
 }
 
 void WebServerManager::broadcastOTAStatus(const OTAState& state) {
+  if (!hasWsAudience()) {
+    return;
+  }
   JsonBuilder status = JsonBuilder::object();
   status.addString("type", "ota_status");
   if (!state.error.empty()) {
@@ -3739,7 +4155,7 @@ void WebServerManager::broadcastOTAStatus(const OTAState& state) {
   }
   
   std::string otaStatus = status.toStringUnformatted();
-  broadcastWs((const uint8_t *)otaStatus.c_str(), otaStatus.size(), HTTPD_WS_TYPE_TEXT);
+  broadcastWs(std::move(otaStatus), HTTPD_WS_TYPE_TEXT);
 }
 
 // ============================================================================
@@ -3793,13 +4209,11 @@ esp_err_t WebServerManager::handleCertificateUpload(httpd_req_t *req) {
   bool success = instance->m_configManager.saveCertificate(type, certBuf);
 
   if (success) {
-    httpd_resp_set_type(req, "application/json");
-    std::string response = JsonBuilder::object()
-        .addBool("success", true)
-        .addString("message", "Certificate saved successfully!")
-        .addNumber("size", content_len)
-        .toStringUnformatted();
-    httpd_resp_send(req, response.c_str(), response.length());
+    JsonBuilder response = JsonBuilder::object();
+    response.addBool("success", true);
+    response.addString("message", "Certificate saved successfully!");
+    response.addNumber("size", content_len);
+    (void)sendJsonGuard(req, response.extractGuard());
     return ESP_OK;
   }
 
@@ -3847,9 +4261,7 @@ esp_err_t WebServerManager::handleCertificateStatus(httpd_req_t *req) {
   });
   response.addBool("success", true);
 
-  std::string resp = response.toStringUnformatted();
-  httpd_resp_set_type(req, "application/json");
-  httpd_resp_send(req, resp.c_str(), resp.length());
+  (void)sendJsonGuard(req, response.extractGuard());
   return ESP_OK;
 }
 
@@ -3880,12 +4292,10 @@ esp_err_t WebServerManager::handleCertificateDelete(httpd_req_t *req) {
   bool success = instance->m_configManager.deleteCertificate(type);
 
   if (success) {
-    httpd_resp_set_type(req, "application/json");
-    std::string response = JsonBuilder::object()
-        .addBool("success", true)
-        .addString("message", "Certificate deleted")
-        .toStringUnformatted();
-    httpd_resp_send(req, response.c_str(), response.length());
+    JsonBuilder response = JsonBuilder::object();
+    response.addBool("success", true);
+    response.addString("message", "Certificate deleted");
+    (void)sendJsonGuard(req, response.extractGuard());
     return ESP_OK;
   }
 
@@ -3934,7 +4344,6 @@ const char *jsonStringField(const cJSON *root, const char *key) {
 }
 
 esp_err_t sendQueued(httpd_req_t *req, bool queued, const char *what, uint32_t requestSeq = 0, uint32_t bootId = 0) {
-  httpd_resp_set_type(req, "application/json");
   JsonBuilder response = JsonBuilder::object();
   response.addBool("success", queued);
   response.addBool("queued", queued);
@@ -3943,8 +4352,7 @@ esp_err_t sendQueued(httpd_req_t *req, bool queued, const char *what, uint32_t r
     response.addNumber("requestSeq", requestSeq);
     response.addNumber("bootId", bootId);
   }
-  const std::string body = response.toStringUnformatted();
-  return httpd_resp_send(req, body.c_str(), body.length());
+  return sendJsonGuard(req, response.extractGuard());
 }
 
 }  // namespace
@@ -3957,203 +4365,146 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
   if (!instance->m_eqivaController) {
     return sendJsonError(req, "EQIVA controller is not running", "503 Service Unavailable");
   }
-
+  // Stream the full status directly into HTTP chunks from a 512-byte stack
+  // buffer. No cJSON tree or printed std::string exists on the heap, so the
+  // classic board's tiny default heap has room for concurrent Wi-Fi TX buffers
+  // and the response is no longer a transient heap spike.
   const EqivaController::Snapshot snap = instance->m_eqivaController->snapshot();
-
   const bool viaSetupAp = requestCameOverSetupAp(req);
-  // Reported, never acted on. This is a GET, polled by the page and by anything else
-  // watching the board, and a status read that closed a network or rebooted a board
-  // fired before the page holding the result had anywhere to go (measured at the door,
-  // 2026-12-03). The access point ends on the explicit POST /setup/finish.
+  const IPAddress ip = WiFi.localIP();
+  char lan[16];
+  snprintf(lan, sizeof lan, "%u.%u.%u.%u", static_cast<unsigned>(ip[0]),
+           static_cast<unsigned>(ip[1]), static_cast<unsigned>(ip[2]),
+           static_cast<unsigned>(ip[3]));
 
-  JsonBuilder response = JsonBuilder::object();
-  response.addBool("registered", snap.registered);
-  // Where the board lives on the home network, so a page served by the access point
-  // can hand the person somewhere real once the access point goes away. Absent when
-  // the board has no address yet.
-  const std::string lan = WiFi.localIP().toString().c_str();
-  if (lan != "0.0.0.0") {
-    response.addString("boardUrl", (std::string("http://") + lan + "/").c_str());
+  httpd_resp_set_type(req, "application/json");
+  ChunkJsonWriter out(req);
+  out.beginRoot();
+  out.fieldBool("registered", snap.registered);
+  if (strcmp(lan, "0.0.0.0") != 0) {
+    char boardUrl[24];
+    snprintf(boardUrl, sizeof boardUrl, "http://%s/", lan);
+    out.fieldString("boardUrl", boardUrl);
   }
-  response.addBool("viaSetupAp", viaSetupAp);
-  response.addBool("credentialConfirmed", snap.credentialConfirmed);
-  response.addBool("pendingPairing", snap.pendingPairing);
-  response.addBool("pairingInProgress", snap.pairingInProgress);
-  response.addBool("credentialSuspect", snap.credentialSuspect);
-  // Whether the lock can currently name where its bolt is. A lock that has lost that
-  // - cells out, and no read will win it back - answers `unknown` to everything until
-  // the bolt has travelled both directions (measured at the door, 2026-12-05, BENCH
-  // 40). Naming it here is what stops an uncalibrated lock from looking like a dead
-  // radio path, to the page and to whoever is pressing a button at the door.
-  response.addBool("calibrationNeeded", snap.calibrationNeeded);
-  response.addString("calibrationReason", snap.calibrationReason.c_str());
-  response.addNumber("calibrationUnknownReads", snap.calibrationUnknownReads);
-  response.addBool("linkUp", snap.linkUp);
+  out.fieldBool("viaSetupAp", viaSetupAp);
+  out.fieldBool("credentialConfirmed", snap.credentialConfirmed);
+  out.fieldBool("pendingPairing", snap.pendingPairing);
+  out.fieldBool("pairingInProgress", snap.pairingInProgress);
+  out.fieldBool("credentialSuspect", snap.credentialSuspect);
+  out.fieldBool("calibrationNeeded", snap.calibrationNeeded);
+  out.fieldString("calibrationReason", snap.calibrationReason.c_str());
+  out.fieldUInt("calibrationUnknownReads", static_cast<unsigned long>(snap.calibrationUnknownReads));
+  out.fieldBool("linkUp", snap.linkUp);
   if (snap.registered) {
-    response.addString("address", eqiva::formatAddress(snap.address).c_str());
-    response.addNumber("userId", snap.userId);
+    char address[18];
+    snprintf(address, sizeof address, "%02x:%02x:%02x:%02x:%02x:%02x",
+             static_cast<unsigned>(snap.address[0]), static_cast<unsigned>(snap.address[1]),
+             static_cast<unsigned>(snap.address[2]), static_cast<unsigned>(snap.address[3]),
+             static_cast<unsigned>(snap.address[4]), static_cast<unsigned>(snap.address[5]));
+    out.fieldString("address", address);
+    out.fieldUInt("userId", static_cast<unsigned long>(snap.userId));
   }
-  // Two vocabularies, and the names keep them apart on purpose.
-  //
-  //   verifiedState / requestedTarget  LockManager::lockStates, which for the
-  //                                    values in range is HAP's LockCurrentState:
-  //                                    0 unsecured, 1 secured, 2 jammed,
-  //                                    3 unknown, -1 never observed.
-  //   lastJob.lockStatus               the eqiva wire status the lock last
-  //                                    reported: 0 unknown, 1 moving, 2 unlocked,
-  //                                    3 locked, 4 opened, -1 no reading.
-  //
-  // Decoding one with the other's table is not cosmetic: read that way, a real
-  // unlock shows as "unknown" and a real lock as "moving".
-  response.addNumber("verifiedState", snap.verifiedState);
-  response.addBool("inMotion", snap.inMotion);
-  response.addNumber("requestSeq", snap.requestSeq);
-  response.addNumber("bootId", instance->m_eqivaController->bootId());
-  // A different bootId since the last poll means the board restarted, and this says
-  // why. Attributing those restarts is otherwise impossible over the network: the
-  // boot log, which carries the same answer, dies with the process that wrote it.
+  out.fieldInt("verifiedState", static_cast<long>(snap.verifiedState));
+  out.fieldBool("inMotion", snap.inMotion);
+  out.fieldUInt("requestSeq", static_cast<unsigned long>(snap.requestSeq));
+  out.fieldUInt("bootId", static_cast<unsigned long>(instance->m_eqivaController->bootId()));
   const esp_reset_reason_t why = esp_reset_reason();
-  response.addString("resetReason", resetReasonName(why));
-  response.addBool("resetUnexpected", resetReasonUnexpected(why));
-  response.addNumber("lastFinishedRequest", snap.lastFinishedRequest);
-  response.addString("lastRequestVerdict", snap.lastRequestVerdict);
+  out.fieldString("resetReason", resetReasonName(why));
+  out.fieldBool("resetUnexpected", resetReasonUnexpected(why));
+  out.fieldUInt("lastFinishedRequest", static_cast<unsigned long>(snap.lastFinishedRequest));
+  out.fieldString("lastRequestVerdict", snap.lastRequestVerdict);
   if (snap.requestedTarget >= 0) {
-    // A request the board is still working towards. Its presence is the whole
-    // sign that anything is in flight: HAP has no "in progress" lock state.
-    response.addNumber("requestedTarget", snap.requestedTarget);
+    out.fieldInt("requestedTarget", static_cast<long>(snap.requestedTarget));
   }
   if (snap.verifiedAgeMs != UINT32_MAX) {
-    response.addNumber("verifiedAgeMs", snap.verifiedAgeMs);
+    out.fieldUInt("verifiedAgeMs", static_cast<unsigned long>(snap.verifiedAgeMs));
   }
-  response.addNumber("pollIntervalSec", snap.pollIntervalSec);
-  // Safety-relevant: says whether a lock-layer target state can move the bolt.
-  response.addBool("autoActuation", snap.autoActuation);
-  response.addBool("persistentLink", snap.persistentLink);
-  response.addString("cccdMode", eqiva::ble::cccdModeName(static_cast<eqiva::ble::CccdMode>(snap.cccdMode)));
-  // The radio's own state, and the worker's. A board that answers every request with
-  // `scan/peer-not-found` for the rest of its boot, because the NimBLE host reset and
-  // nothing restarts it, looks from here exactly like a lock that is out of range.
-  response.addBool("bleHostUp", snap.bleHostUp);
-  response.addNumber("jobQueueBacklog", snap.jobQueueBacklog);
-  // WebSocket traffic state, reported rather than logged: an abnormally closed socket
-  // is what drives ws_send_task into its failed-send path, so "was a client attached,
-  // and had one just vanished" is the pair that decides whether a reset was that path.
-  response.addNumber("wsClients", instance->m_wsClientsCount.load(std::memory_order_relaxed));
-  response.addNumber("wsClientsRemoved", instance->m_wsClientsRemoved.load(std::memory_order_relaxed));
-  response.addNumber("lastJobAgeMs", snap.lastJobAgeMs);
+  out.fieldUInt("pollIntervalSec", static_cast<unsigned long>(snap.pollIntervalSec));
+  out.fieldBool("autoActuation", snap.autoActuation);
+  out.fieldBool("persistentLink", snap.persistentLink);
+  out.fieldString("cccdMode",
+                  eqiva::ble::cccdModeName(static_cast<eqiva::ble::CccdMode>(snap.cccdMode)));
+  out.fieldBool("bleHostUp", snap.bleHostUp);
+  out.fieldUInt("jobQueueBacklog", static_cast<unsigned long>(snap.jobQueueBacklog));
+  out.fieldUInt("wsClients",
+                static_cast<unsigned long>(instance->m_wsClientsCount.load(std::memory_order_relaxed)));
+  out.fieldUInt("wsClientsRemoved",
+                static_cast<unsigned long>(instance->m_wsClientsRemoved.load(std::memory_order_relaxed)));
+  out.fieldUInt("lastJobAgeMs", static_cast<unsigned long>(snap.lastJobAgeMs));
   if (snap.followUpInMs != 0) {
-    // The worker already decided it needs to look at the lock again; showing the
-    // countdown is what tells a bench run why a job appeared on its own, and
-    // `followUpDecides` says whether that job may still command the bolt (nothing has
-    // been written for this request yet) or only watch it (a command may already have
-    // been delivered, and repeating it is the thing that must not happen).
-    response.addNumber("followUpInMs", snap.followUpInMs);
-    response.addBool("followUpDecides", snap.followUpDecides);
+    out.fieldUInt("followUpInMs", static_cast<unsigned long>(snap.followUpInMs));
+    out.fieldBool("followUpDecides", snap.followUpDecides);
   }
 
-  response.withObject("lastJob", [&](JsonBuilder &job) {
-    job.addNumber("trigger", snap.lastTrigger);
-    job.addString("stage", eqiva::stageName(static_cast<eqiva::Stage>(snap.lastStage)));
-    job.addString("error", eqiva::errorName(static_cast<eqiva::ErrorCode>(snap.lastError)));
-    job.addNumber("lockStatus", snap.lastLockStatus);
-    // The bytes that verdict was decoded from: `lockStatus` is the low nibble of byte 2,
-    // so an `Unknown` here is only evidence about the hardware alongside these.
-    if (!snap.lastStatusRaw.empty()) {
-      job.addString("statusRaw", snap.lastStatusRaw.c_str());
-    }
-    // What the session actually did, which `error` alone cannot say: whether a
-    // COMMAND was written at all (a read may have found the bolt already where it
-    // was asked for), and whether the lock ever reported the bolt travelling.
-    // "never moved" and "moved and ended elsewhere" are different faults with
-    // different fixes, and this is what tells them apart from the bench.
-    job.addBool("commandSent", snap.lastCommandSent);
-    // Distinguishes the two reasons `commandSent` can be false that matter at the door:
-    // a fresh read in that same session proved the bolt was already where the request
-    // would put it (a pass, and the only lawful reason to skip a write), versus a
-    // session that never got to decide.
-    job.addBool("writeSkipped", snap.lastWriteSkipped);
-    job.addBool("motionSeen", snap.lastMotionSeen);
-    job.withObject("timingsMs", [&](JsonBuilder &ms) {
-      ms.addNumber("total", snap.timings.totalMs);
-      ms.addNumber("scan", snap.timings.scanMs);
-      ms.addNumber("connect", snap.timings.connectMs);
-      ms.addNumber("discover", snap.timings.discoverMs);
-      ms.addNumber("subscribe", snap.timings.subscribeMs);
-      ms.addNumber("sessionInit", snap.timings.initMs);
-      ms.addNumber("action", snap.timings.actionMs);
-      ms.addNumber("close", snap.timings.closeMs);
-    });
-    job.addNumber("notifyFragments", snap.timings.notifyFragments);
-    if (snap.timings.rssi != eqiva::ble::Timings::kRssiUnknown) {
-      job.addNumber("bleRssi", snap.timings.rssi);
-    }
-    if (snap.timings.wifiRssi != eqiva::ble::Timings::kRssiUnknown) {
-      job.addNumber("wifiRssi", snap.timings.wifiRssi);
-    }
-  });
+  out.beginObject("lastJob");
+  out.fieldInt("trigger", static_cast<long>(snap.lastTrigger));
+  out.fieldString("stage", eqiva::stageName(static_cast<eqiva::Stage>(snap.lastStage)));
+  out.fieldString("error", eqiva::errorName(static_cast<eqiva::ErrorCode>(snap.lastError)));
+  out.fieldInt("lockStatus", static_cast<long>(snap.lastLockStatus));
+  if (!snap.lastStatusRaw.empty()) {
+    out.fieldString("statusRaw", snap.lastStatusRaw.c_str());
+  }
+  out.fieldBool("commandSent", snap.lastCommandSent);
+  out.fieldBool("writeSkipped", snap.lastWriteSkipped);
+  out.fieldBool("motionSeen", snap.lastMotionSeen);
+  out.beginObject("timingsMs");
+  out.fieldUInt("total", static_cast<unsigned long>(snap.timings.totalMs));
+  out.fieldUInt("scan", static_cast<unsigned long>(snap.timings.scanMs));
+  out.fieldUInt("connect", static_cast<unsigned long>(snap.timings.connectMs));
+  out.fieldUInt("discover", static_cast<unsigned long>(snap.timings.discoverMs));
+  out.fieldUInt("subscribe", static_cast<unsigned long>(snap.timings.subscribeMs));
+  out.fieldUInt("sessionInit", static_cast<unsigned long>(snap.timings.initMs));
+  out.fieldUInt("action", static_cast<unsigned long>(snap.timings.actionMs));
+  out.fieldUInt("close", static_cast<unsigned long>(snap.timings.closeMs));
+  out.endObject();
+  out.fieldUInt("notifyFragments", static_cast<unsigned long>(snap.timings.notifyFragments));
+  if (snap.timings.rssi != eqiva::ble::Timings::kRssiUnknown) {
+    out.fieldInt("bleRssi", static_cast<long>(snap.timings.rssi));
+  }
+  if (snap.timings.wifiRssi != eqiva::ble::Timings::kRssiUnknown) {
+    out.fieldInt("wifiRssi", static_cast<long>(snap.timings.wifiRssi));
+  }
+  out.endObject();
 
-  response.withObject("counters", [&](JsonBuilder &counters) {
-    counters.addNumber("jobsRun", snap.jobsRun);
-    counters.addNumber("jobsFailed", snap.jobsFailed);
-    counters.addNumber("jobsDropped", snap.jobsDropped);
-    // The pair that decides the 2U question from the bench: a request for the position
-    // the bolt already holds must move `writesSkipped` and leave `commandsSent` alone,
-    // and the opposite request must move `commandsSent` by exactly one.
-    counters.addNumber("commandsSent", snap.commandsSent);
-    counters.addNumber("writesSkipped", snap.writesSkipped);
-  });
+  out.beginObject("counters");
+  out.fieldUInt("jobsRun", static_cast<unsigned long>(snap.jobsRun));
+  out.fieldUInt("jobsFailed", static_cast<unsigned long>(snap.jobsFailed));
+  out.fieldUInt("jobsDropped", static_cast<unsigned long>(snap.jobsDropped));
+  out.fieldUInt("commandsSent", static_cast<unsigned long>(snap.commandsSent));
+  out.fieldUInt("writesSkipped", static_cast<unsigned long>(snap.writesSkipped));
+  out.endObject();
 
-  // Internal-RAM figures are the ones the milestone-1 acceptance criteria name;
-  // PSRAM numbers would make a regression here invisible.
-  response.withObject("memory", [&](JsonBuilder &memory) {
-    memory.addNumber("internalFree", snap.heapInternalFree);
-    memory.addNumber("internalLargestBlock", snap.heapInternalLargest);
-    memory.addNumber("internalLowWater", snap.heapInternalLowWater);
-    memory.addNumber("workerStackFreeBytes", snap.workerStackFreeBytes);
-    // Free means nothing until it is a fraction of what the allocator was
-    // handed at boot, which is not the linker segment: the D/IRAM segment ends
-    // where the static data stops, and components/heap/port/esp32s3/
-    // memory_layout.c hands the allocator more regions on top of it (the
-    // startup area above it, the 32 KB at 0x3fcf0000, and a 16 KB one only for a
-    // 16 KB data cache). psramFree is the field that shows whether the Wi-Fi,
-    // LwIP, mbedTLS and NimBLE allocations actually moved out to PSRAM.
-    const memdiag::Heap heap = memdiag::heap();
-    memory.addNumber("internalTotal", heap.internalTotal);
-    memory.addNumber("psramFree", heap.psramFree);
-    memory.addNumber("psramLargestBlock", heap.psramLargest);
-    // Every task's minimum free stack, worst headroom first. Task stacks are
-    // always internal RAM (components/freertos/heap_idf.c:
-    // portFREERTOS_HEAP_CAPS = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT), so this
-    // is the one pile of internal RAM the application itself controls - and each
-    // figure here is the evidence a stack size in this tree is set from.
-    memdiag::TaskStack marks[memdiag::kMaxTasks];
-    const size_t marksCount = memdiag::stacks(marks, memdiag::kMaxTasks);
-    memory.addNumber("taskStacksReported", marksCount);
-    memory.withArray("taskStacks", [&](JsonBuilder &rows) {
-      for (size_t i = 0; i < marksCount; ++i) {
-        auto row = JsonBuilder::object();
-        if (!row) {
-          break;
-        }
-        row.addString("name", marks[i].name);
-        row.addNumber("freeBytes", marks[i].freeBytes);
-        rows.addItemToArray(row.extractGuard());
-      }
-    });
-    // Not a statistic: a task under 1 KiB of stack is the state that preceded the
-    // 2026-12-05 panic, and it is worth one log line when it is true.
-    if (marksCount > 0 && marks[0].freeBytes < memdiag::kStackWarnBytes) {
-      ESP_LOGW(TAG, "task %s has %lu B of stack left, under the %lu B floor: the next deeper call "
-                    "path corrupts memory rather than failing",
-               marks[0].name, static_cast<unsigned long>(marks[0].freeBytes),
-               static_cast<unsigned long>(memdiag::kStackWarnBytes));
-    }
-  });
+  out.beginObject("memory");
+  out.fieldUInt("internalFree", static_cast<unsigned long>(snap.heapInternalFree));
+  out.fieldUInt("internalLargestBlock", static_cast<unsigned long>(snap.heapInternalLargest));
+  out.fieldUInt("internalLowWater", static_cast<unsigned long>(snap.heapInternalLowWater));
+  out.fieldUInt("workerStackFreeBytes", static_cast<unsigned long>(snap.workerStackFreeBytes));
+  const memdiag::Heap heap = memdiag::heap();
+  out.fieldUInt("internalTotal", static_cast<unsigned long>(heap.internalTotal));
+  out.fieldUInt("psramFree", static_cast<unsigned long>(heap.psramFree));
+  out.fieldUInt("psramLargestBlock", static_cast<unsigned long>(heap.psramLargest));
+  memdiag::TaskStack marks[memdiag::kMaxTasks];
+  const size_t marksCount = memdiag::stacks(marks, memdiag::kMaxTasks);
+  out.fieldUInt("taskStacksReported", static_cast<unsigned long>(marksCount));
+  out.beginArray("taskStacks");
+  for (size_t i = 0; i < marksCount && out.ok(); ++i) {
+    out.elementObject();
+    out.fieldString("name", marks[i].name);
+    out.fieldUInt("freeBytes", static_cast<unsigned long>(marks[i].freeBytes));
+    out.endObject();
+  }
+  out.endArray();
+  if (marksCount > 0 && marks[0].freeBytes < memdiag::kStackWarnBytes) {
+    ESP_LOGW(TAG, "task %s has %lu B of stack left, under the %lu B floor: the next deeper call "
+                  "path corrupts memory rather than failing",
+             marks[0].name, static_cast<unsigned long>(marks[0].freeBytes),
+             static_cast<unsigned long>(memdiag::kStackWarnBytes));
+  }
+  out.endObject();
 
-  response.addBool("success", true);
-  httpd_resp_set_type(req, "application/json");
-  const std::string rendered = response.toStringUnformatted();
-  return httpd_resp_send(req, rendered.c_str(), rendered.length());
+  out.fieldBool("success", true);
+  out.endObject();
+  return out.finish();
 }
 
 esp_err_t WebServerManager::handleEqivaAction(httpd_req_t *req) {
@@ -4322,17 +4673,14 @@ esp_err_t WebServerManager::handleEqivaSettings(httpd_req_t *req) {
                          "Nothing to change: expected pollIntervalSec, persistentLink, cccdMode or autoActuation");
   }
 
-  httpd_resp_set_type(req, "application/json");
   const EqivaController::Snapshot after = instance->m_eqivaController->snapshot();
-  const std::string rendered =
-      JsonBuilder::object()
-          .addBool("success", true)
-          .addNumber("pollIntervalSec", instance->m_eqivaController->pollInterval())
-          .addBool("autoActuation", instance->m_eqivaController->autoActuation())
-          .addBool("persistentLink", after.persistentLink)
-          .addString("cccdMode", eqiva::ble::cccdModeName(static_cast<eqiva::ble::CccdMode>(after.cccdMode)))
-          .toStringUnformatted();
-  httpd_resp_send(req, rendered.c_str(), rendered.length());
+  JsonBuilder response = JsonBuilder::object();
+  response.addBool("success", true);
+  response.addNumber("pollIntervalSec", instance->m_eqivaController->pollInterval());
+  response.addBool("autoActuation", instance->m_eqivaController->autoActuation());
+  response.addBool("persistentLink", after.persistentLink);
+  response.addString("cccdMode", eqiva::ble::cccdModeName(static_cast<eqiva::ble::CccdMode>(after.cccdMode)));
+  (void)sendJsonGuard(req, response.extractGuard());
   return ESP_OK;
 }
 
@@ -4362,8 +4710,6 @@ esp_err_t WebServerManager::handleEqivaForget(httpd_req_t *req) {
   JsonBuilder response = JsonBuilder::object();
   response.addBool("success", forgotten);
   response.addBool("registered", instance->m_eqivaController->snapshot().registered);
-  httpd_resp_set_type(req, "application/json");
-  const std::string rendered = response.toStringUnformatted();
-  httpd_resp_send(req, rendered.c_str(), rendered.length());
+  (void)sendJsonGuard(req, response.extractGuard());
   return ESP_OK;
 }

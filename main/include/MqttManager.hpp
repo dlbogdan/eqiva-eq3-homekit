@@ -9,6 +9,7 @@
 #include <vector>
 
 class LockManager;
+class JsonBuilder;
 class ConfigManager;
 class EqivaController;
 namespace espConfig { struct mqttConfig_t; struct mqtt_ssl_t;}
@@ -81,6 +82,18 @@ public:
     void end();
 
     /**
+     * @brief Temporarily stops the MQTT task while an OTA upload runs.
+     *
+     * On the classic board MQTT leaves too little default heap for the OTA task
+     * and its receive buffer; stopping the task releases its stack and transport
+     * resources. resumeAfterOta() restarts it without re-subscribing event
+     * handlers. Returns true when the client was actually paused.
+     */
+    bool pauseForOta();
+    /** Returns false when the MQTT task could not be recreated yet; safe to retry. */
+    bool resumeAfterOta();
+
+    /**
      * @brief Give the bridge the lock layer, so a broker can be answered.
      *
      * A client that reconnects asks nothing, and a broker that restarted retains
@@ -124,6 +137,7 @@ private:
 
     // --- Publishing Logic ---
     void publish(const std::string& topic, const std::string& payload, int qos = 0, bool retain = false);
+    void publishJson(const std::string& topic, JsonBuilder& payload, int qos = 0, bool retain = false);
     /**
      * @brief Re-publish the lock's position to a broker that has just been reached.
      *
@@ -162,6 +176,7 @@ private:
     void publishBatteryState(bool low);
     void publishMqttStatus(bool connected, MqttErrorCode errorCode, const std::string& errorMessage = "");
 
+    bool startClient();
     // --- SSL/TLS Configuration ---
     bool configureSSL(esp_mqtt_client_config_t& mqtt_cfg);
     void logSSLError(const char* operation, esp_err_t error);
@@ -174,6 +189,7 @@ private:
     espConfig::mqttConfig_t m_mqttConfig;
     espConfig::mqtt_ssl_t m_mqttSslConfig;
     esp_mqtt_client_handle_t m_client;
+    std::atomic<bool> m_suspended{false};
     std::string device_name;
 
     // SSL/TLS related members

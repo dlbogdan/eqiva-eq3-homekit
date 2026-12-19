@@ -7,6 +7,7 @@
 #include "JsonGuard.hpp"
 #include <cstdlib>
 #include <esp_log.h>
+#include "esp_heap_caps.h"
 #include <esp_app_desc.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -63,6 +64,52 @@ void MqttManager::end() {
         m_status.setConnected(false);
         ESP_LOGI(TAG, "MQTT client stopped");
     }
+}
+
+// Stop and tear down the MQTT client while an OTA upload needs the classic
+// board's default heap. Stopping frees the 5 KB task stack; destroying also
+// releases the client's buffers, outbox, transport and config copies, giving the
+// upload task enough contiguous headroom that WiFi TX buffer allocations do not
+// fail. The EventBus subscriptions stay installed; resumeAfterOta() recreates
+// the client and its event handler, and onConnected() re-publishes presence,
+// discovery and the verified position.
+bool MqttManager::pauseForOta() {
+    if (!m_client || m_suspended.load()) {
+        return false;
+    }
+    ESP_LOGI(TAG, "Pausing MQTT client for OTA upload (8bit free=%u largest=%u)",
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+    if (esp_mqtt_client_stop(m_client) != ESP_OK) {
+        ESP_LOGW(TAG, "MQTT client could not be stopped for OTA upload");
+        return false;
+    }
+    esp_mqtt_client_destroy(m_client);
+    m_client = nullptr;
+    m_suspended.store(true);
+    m_status.setConnected(false);
+    // Let the idle task reap the stopped MQTT task's stack before the caller
+    // allocates the upload task.
+    vTaskDelay(pdMS_TO_TICKS(50));
+    ESP_LOGI(TAG, "MQTT paused for OTA (8bit free=%u largest=%u)",
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+    return true;
+}
+
+bool MqttManager::resumeAfterOta() {
+    if (!m_suspended.load()) {
+        return true;
+    }
+    if (!m_client) {
+        ESP_LOGI(TAG, "Resuming MQTT client after OTA upload");
+        if (!startClient()) {
+            ESP_LOGE(TAG, "Failed to restart MQTT client after OTA upload; will retry");
+            return false;
+        }
+    }
+    m_suspended.store(false);
+    return true;
 }
 
 /**
@@ -142,7 +189,13 @@ bool MqttManager::begin(std::string deviceID) {
       }
     });
     this->deviceID = deviceID;
+    return startClient();
+}
 
+// Builds and starts the esp-mqtt client from the stored configuration snapshot.
+// EventBus subscriptions are installed once in begin(); pausing/destroying and
+// resuming the client around an OTA must not add duplicate subscriptions.
+bool MqttManager::startClient() {
     esp_mqtt_client_config_t mqtt_cfg = {};
     mqtt_cfg.broker.address.hostname = m_mqttConfig.mqttBroker.c_str();
     mqtt_cfg.broker.address.port = m_mqttConfig.mqttPort;
@@ -172,6 +225,10 @@ bool MqttManager::begin(std::string deviceID) {
     mqtt_cfg.session.last_will.qos = 1;
     mqtt_cfg.buffer.size = 512;
     mqtt_cfg.outbox.limit = 2048;
+    // 6,144 B left 3,336 B unused in the live task; 5,120 B keeps >2 KB of
+    // margin and frees 1 KB of default heap on the classic board (also making
+    // resuming after an OTA fit more easily).
+    mqtt_cfg.task.stack_size = 5120;
 
     m_client = esp_mqtt_client_init(&mqtt_cfg);
     if (!m_client) {
@@ -204,6 +261,9 @@ bool MqttManager::begin(std::string deviceID) {
  * @param retain If true, the broker will retain the message as the last known value for the topic.
  */
 void MqttManager::publish(const std::string& topic, const std::string& payload, int qos, bool retain) {
+    if (m_suspended.load(std::memory_order_relaxed)) {
+        return;
+    }
     if (!m_client) {
         ESP_LOGW(TAG, "Cannot publish, MQTT client not initialized.");
         return;
@@ -213,6 +273,30 @@ void MqttManager::publish(const std::string& topic, const std::string& payload, 
     // standing at a broker: a QoS 0 publish produces no event and leaves no trace on the
     // board. A window in which this does not move, while the lock layer reads the bolt,
     // is the bridge going quiet.
+    m_publishCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Print a JSON tree straight to the MQTT client. esp_mqtt_client_publish copies the
+// bytes into its own outbound buffer before returning, so the cJSON tree can be freed
+// before the call and the printed buffer right after, without the intermediate
+// std::string copy that used to double the peak allocation for every JSON payload.
+void MqttManager::publishJson(const std::string& topic, JsonBuilder& payload, int qos, bool retain) {
+    if (m_suspended.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (!m_client) {
+        ESP_LOGW(TAG, "Cannot publish, MQTT client not initialized.");
+        return;
+    }
+    JsonGuard guard = payload.extractGuard();
+    char* raw = guard ? cJSON_PrintUnformatted(guard.get()) : nullptr;
+    guard.reset();
+    if (!raw) {
+        ESP_LOGW(TAG, "Cannot publish %s, JSON payload unavailable", topic.c_str());
+        return;
+    }
+    esp_mqtt_client_publish(m_client, topic.c_str(), raw, static_cast<int>(strlen(raw)), qos, retain);
+    cJSON_free(raw);
     m_publishCount.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -493,7 +577,7 @@ void MqttManager::publishEqivaDiagnostics() {
 
     // Same topic family the board's own configuration names - every topic there is
     // `<prefix>/...`, and the prefix is what a person copies out of `/config?type=mqtt`.
-    publish(topicBase() + "/eqiva/status", body.toStringUnformatted(), 0, true);
+    publishJson(topicBase() + "/eqiva/status", body, 0, true);
 
     // The same flag as something Home Assistant can put on a dashboard and alert on.
     // It is its own topic because the lock says this only while a read is happening:
@@ -693,13 +777,12 @@ void MqttManager::publishLockState(const int currentState, const int targetState
  * @param readerId Byte sequence of the reader identifier; encoded as an uppercase hex string in the `readerId` JSON field.
  */
 void MqttManager::publishHomeKeyTap(const std::vector<uint8_t>& issuerId, const std::vector<uint8_t>& endpointId, const std::vector<uint8_t>& readerId) {
-    std::string payload = JsonBuilder::object()
-        .addString("issuerId", fmt::format("{:02X}", fmt::join(issuerId, "")))
-        .addString("endpointId", fmt::format("{:02X}", fmt::join(endpointId, "")))
-        .addString("readerId", fmt::format("{:02X}", fmt::join(readerId, "")))
-        .addBool("homekey", true)
-        .toStringUnformatted();
-    publish(m_mqttConfig.hkTopic, payload);
+    JsonBuilder payload = JsonBuilder::object();
+    payload.addString("issuerId", fmt::format("{:02X}", fmt::join(issuerId, "")));
+    payload.addString("endpointId", fmt::format("{:02X}", fmt::join(endpointId, "")));
+    payload.addString("readerId", fmt::format("{:02X}", fmt::join(readerId, "")));
+    payload.addBool("homekey", true);
+    publishJson(m_mqttConfig.hkTopic, payload);
 }
 
 /**
@@ -717,14 +800,13 @@ void MqttManager::publishHomeKeyTap(const std::vector<uint8_t>& issuerId, const 
  */
 void MqttManager::publishUidTap(const std::vector<uint8_t>& uid, const std::array<uint8_t,2> &atqa, const uint8_t &sak) {
     if(!m_mqttConfig.nfcTagNoPublish){
-      std::string payload = JsonBuilder::object()
-          .addString("uid", fmt::format("{:02X}", fmt::join(uid, "")))
-          .addBool("homekey", false)
-          .addString("atqa", fmt::format("{:02X}", fmt::join(atqa, "")))
-          .addString("sak", fmt::format("{:02X}", sak))
-          .addString("readerId", this->deviceID)
-          .toStringUnformatted();
-      publish(m_mqttConfig.hkTopic, payload);
+      JsonBuilder payload = JsonBuilder::object();
+      payload.addString("uid", fmt::format("{:02X}", fmt::join(uid, "")));
+      payload.addBool("homekey", false);
+      payload.addString("atqa", fmt::format("{:02X}", fmt::join(atqa, "")));
+      payload.addString("sak", fmt::format("{:02X}", sak));
+      payload.addString("readerId", this->deviceID);
+      publishJson(m_mqttConfig.hkTopic, payload);
     } else ESP_LOGW(TAG, "MQTT publishing of Tag UID not enabled, ignoring!");
 }
 
@@ -788,9 +870,8 @@ void MqttManager::publishHassDiscovery() {
 
         fillPayload(payload);
 
-        std::string payloadStr = payload.toStringUnformatted();
         std::string topic = "homeassistant/" + topicSuffix;
-        publish(topic, payloadStr, 1, true);
+        publishJson(topic, payload, 1, true);
     };
 
     // Publish Lock config

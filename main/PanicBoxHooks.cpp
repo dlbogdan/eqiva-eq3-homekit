@@ -43,7 +43,9 @@ extern "C" {
 void __real_esp_system_abort(const char *details) __attribute__((noreturn));
 
 void __attribute__((noreturn)) __wrap_esp_system_abort(const char *details) {
-  panicbox_capture_abort(details, static_cast<uint32_t>(xTaskGetTickCountFromISR()));
+  TaskHandle_t handle = xTaskGetCurrentTaskHandle();
+  const char *task = handle != nullptr ? pcTaskGetName(handle) : nullptr;
+  panicbox_capture_abort(details, static_cast<uint32_t>(xTaskGetTickCountFromISR()), task);
   __real_esp_system_abort(details);
 }
 

@@ -60,6 +60,7 @@ public:
   void setNfcManager(NfcManager *nfcManager) { m_nfcManager = nfcManager; }
   void setEqivaController(EqivaController *controller) { m_eqivaController = controller; }
   void broadcastWs(const uint8_t *payload, size_t len, httpd_ws_type_t type);
+  void broadcastWs(std::string&& payload, httpd_ws_type_t type);
   void setWSBackLogSize(const uint16_t size);
 
   /**
@@ -70,6 +71,14 @@ public:
    */
   [[nodiscard]] uint64_t getWsFrameDropCount() const {
     return m_wsFrameDropped.load(std::memory_order_relaxed);
+  }
+
+  /** True when a WebSocket payload has somewhere to go: a live client or the
+   *  log backlog. Lets the log sinker and metrics timer skip JSON formatting
+   *  when nobody is listening instead of allocating a frame only to drop it. */
+  [[nodiscard]] bool hasWsAudience() const {
+    return m_wsClientsCount.load(std::memory_order_relaxed) > 0 ||
+           wsBacklogSize.load(std::memory_order_relaxed) > 0;
   }
 
   /**
@@ -138,7 +147,8 @@ private:
     OTAUploadType uploadType;
     bool skipReboot;
     size_t contentLength;
-    OTAState *state;
+    OTAState state;
+    bool mqttSuspended;
   };
 
   // ------------------------------------------------------------------------
@@ -146,6 +156,7 @@ private:
   // ------------------------------------------------------------------------
   static void ws_send_task(void *arg);
   static void otaTask(void *pvParameters);
+  static void resumeMqttWork(void *arg);
   static void statusTimerCallback(void *arg);
 
   // ------------------------------------------------------------------------
@@ -213,6 +224,10 @@ private:
   // The cheap status read, meant to be polled every few seconds. See the handler.
   static esp_err_t handleWatch(httpd_req_t *req);
 
+  // Raw text view of the RTC panic box and the last failed heap allocation. Kept
+  // out of JSON so reading it cannot itself allocate its way into an abort.
+  static esp_err_t handlePanicBox(httpd_req_t *req);
+
   // Read-only view of one GPIO's allocator state and owner. See the handler.
   static esp_err_t handleDebugGpio(httpd_req_t *req);
 
@@ -247,6 +262,7 @@ private:
   void touchActivity();
   static esp_err_t sendAuthFailure(httpd_req_t *req);
   static esp_err_t ws_post_handshake_cb(httpd_req_t *req);
+  static void httpdCloseCallback(httpd_handle_t hd, int sockfd);
   static esp_err_t sendJsonError(httpd_req_t *req, const std::string &msg, 
                             const char *status = "400 Bad Request");
   static bool heapGuardOk(httpd_req_t *req, bool otherActive,

@@ -27,6 +27,7 @@
  */
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -34,9 +35,11 @@ extern "C" {
 #endif
 
 #define PANICBOX_MAGIC 0x50424B31u /* "PBK1" */
-#define PANICBOX_VERSION 2u
+#define PANICBOX_VERSION 3u
 #define PANICBOX_TASK_LEN 24u
 #define PANICBOX_ASSERT_LEN 192u /* IDF builds assert strings up to 200 B */
+#define PANICBOX_FUNC_LEN 24u
+#define PANICBOX_BACKTRACE_LEN 8u
 
 /* What ended the boot - inferred from the abort string's prefix. */
 enum {
@@ -75,7 +78,32 @@ typedef struct {
   uint32_t diedOnBoot; /* bootCount of the boot that died */
   char task[PANICBOX_TASK_LEN];
   char assertion[PANICBOX_ASSERT_LEN]; /* abort string, truncated */
+  /* Caller stack of the abort/assert, raw PCs processed for addr2line. */
+  uint32_t backtraceLen;
+  uint32_t backtrace[PANICBOX_BACKTRACE_LEN];
 } panicbox_record_t;
+
+/*
+ * Last failed heap allocation before this boot end, captured by the heap
+ * allocator's failed-allocation hook *before* std::bad_alloc reaches the C++
+ * exception stub and aborts. A failed allocation is not always fatal (cJSON
+ * handles a null return), so this keeps the latest one and a per-boot count.
+ */
+typedef struct {
+  uint32_t count;         /* failed allocations seen in bootCount */
+  uint32_t bootCount;     /* boot in which the failure happened */
+  uint32_t size;          /* requested bytes */
+  uint32_t caps;          /* requested MALLOC_CAP_* bitmask */
+  uint32_t freeDefault;   /* esp_get_free_heap_size() at failure */
+  uint32_t largestDefault;
+  uint32_t lowDefault;    /* since-boot low water of the default heap */
+  uint32_t freeInternal;
+  uint32_t largestInternal;
+  uint32_t backtraceLen;
+  uint32_t backtrace[PANICBOX_BACKTRACE_LEN];
+  char func[PANICBOX_FUNC_LEN]; /* heap function that failed */
+  char task[PANICBOX_TASK_LEN]; /* task that requested it */
+} panicbox_alloc_t;
 
 /* The RAM-side view taken at boot and served on /debug/watch. */
 typedef struct {
@@ -84,6 +112,7 @@ typedef struct {
   uint32_t resetReason;     /* esp_reset_reason() at init */
   uint32_t lastPhaseAtBoot; /* the phase mirrored just before this boot started */
   panicbox_record_t record; /* the last capture; diedOnBoot says which boot */
+  panicbox_alloc_t alloc;   /* last failed allocation on this or previous boot */
 } panicbox_snapshot_t;
 
 /* Validate/reset the RTC struct, count this boot, snapshot for serving.
@@ -94,8 +123,11 @@ void panicbox_init(void);
 void panicbox_set_phase(uint32_t phase);
 
 /* The capture point - called from main/PanicBoxHooks.cpp's
- * __wrap_esp_system_abort with IDF's abort string. */
-void panicbox_capture_abort(const char *details, uint32_t tick);
+ * __wrap_esp_system_abort with IDF's abort string and the current task name. */
+void panicbox_capture_abort(const char *details, uint32_t tick, const char *task);
+
+/* Registered by panicbox_init() as the heap failed-allocation hook. */
+void panicbox_alloc_failed(size_t size, uint32_t caps, const char *function_name);
 
 /* The copy init took. */
 void panicbox_snapshot(panicbox_snapshot_t *out);

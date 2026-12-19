@@ -91,7 +91,7 @@ static void append_entry(fmt::memory_buffer& out, const LogMessage& message) {
  * logging must never block or throw.
  */
 void WebSocketLogSinker::broadcast_entries(const LogMessage* messages, size_t count) {
-    if (count == 0) {
+    if (count == 0 || !m_webServerManager.hasWsAudience()) {
         return;
     }
 
