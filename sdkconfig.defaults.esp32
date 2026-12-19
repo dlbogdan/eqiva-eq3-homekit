@@ -26,3 +26,14 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="with_ota_4mb.csv"
 # already tight; with the IRAM set in force the same board sits near 60 KB internal free,
 # and the 2026-12-09 measurement of one attached client moved its low water by 3.1 KB.
 CONFIG_EQIVA_SERVE_WS_ROUTE=y
+
+# Classic-board RAM budget during browser page loads. Dynamic WiFi TX buffers are
+# ~1.5 KB each and are allocated from the tight 8-bit internal heap; lwIP TCP
+# buffers add per-connection pressure. A multi-connection UI load otherwise
+# exhausted the default heap (hundreds of failed TX allocations and stalls).
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=2
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=3072
+CONFIG_LWIP_TCP_WND_DEFAULT=3072
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=4
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=2
+CONFIG_ESP_WIFI_RX_BA_WIN=2

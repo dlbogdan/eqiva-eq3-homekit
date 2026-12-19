@@ -115,6 +115,23 @@ static esp_err_t sendJsonGuard(httpd_req_t *req, JsonGuard guard) {
   return err;
 }
 
+// Wait briefly for lwIP to receive ACKs and release the TCP send pbufs of a
+// just-finished response. Browser page loads open several connections at once;
+// without this the previous connection's final in-flight pbuf (up to one MSS)
+// can still be queued while the next response allocates its own, which on the
+// classic board's small default heap fragments/fails later TCP allocations.
+static void waitForHttpResponseDrain(size_t freeBeforeBytes) {
+  constexpr size_t kRecoveredSlack = 512;
+  for (int waited = 0; waited < 250; waited += 5) {
+    vTaskDelay(pdMS_TO_TICKS(5));
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) +
+            kRecoveredSlack >=
+        freeBeforeBytes) {
+      break;
+    }
+  }
+}
+
 static bool json_append_raw(char *buf, size_t cap, size_t &used, const char *s) {
   const size_t n = strlen(s);
   if (used + n >= cap) return false;
@@ -1261,6 +1278,8 @@ esp_err_t WebServerManager::handleStaticFiles(httpd_req_t *req) {
     httpd_resp_send_404(req);
     return ESP_FAIL;
   }
+  const size_t freeBeforeResponse =
+      heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   File file = LittleFS.open(filepath.c_str(), "r");
   if (!file) {
     httpd_resp_send_404(req);
@@ -1314,7 +1333,11 @@ esp_err_t WebServerManager::handleStaticFiles(httpd_req_t *req) {
       ESP_LOGW(TAG, "Asset transfer interrupted: %s", req->uri);
       return err;
   }
-  return httpd_resp_send_chunk(req, NULL, 0); // End chunked stream cleanly
+  err = httpd_resp_send_chunk(req, NULL, 0); // End chunked stream cleanly
+  if (err == ESP_OK) {
+    waitForHttpResponseDrain(freeBeforeResponse);
+  }
+  return err;
 }
 
 /**
@@ -1340,6 +1363,8 @@ esp_err_t WebServerManager::handleRootOrHash(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "Set-Cookie", sessionCookie.c_str());
   }
 
+  const size_t freeBeforeResponse =
+      heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   File file = LittleFS.open("/index.html.gz", "r");
   if (!file) {
     httpd_resp_send_404(req);
@@ -1364,7 +1389,11 @@ esp_err_t WebServerManager::handleRootOrHash(httpd_req_t *req) {
     }
   }
   file.close();
-  return httpd_resp_send_chunk(req, NULL, 0);
+  const esp_err_t endErr = httpd_resp_send_chunk(req, NULL, 0);
+  if (endErr == ESP_OK) {
+    waitForHttpResponseDrain(freeBeforeResponse);
+  }
+  return endErr;
 }
 
 // ============================================================================
