@@ -77,8 +77,9 @@ public:
    *  log backlog. Lets the log sinker and metrics timer skip JSON formatting
    *  when nobody is listening instead of allocating a frame only to drop it. */
   [[nodiscard]] bool hasWsAudience() const {
-    return m_wsClientsCount.load(std::memory_order_relaxed) > 0 ||
-           wsBacklogSize.load(std::memory_order_relaxed) > 0;
+    return !m_wsSuspended.load(std::memory_order_relaxed) &&
+           (m_wsClientsCount.load(std::memory_order_relaxed) > 0 ||
+            wsBacklogSize.load(std::memory_order_relaxed) > 0);
   }
 
   /**
@@ -135,7 +136,6 @@ private:
     const esp_partition_t *littlefsPartition = nullptr;
     size_t writtenBytes = 0;
     size_t totalBytes = 0;
-    bool skipReboot = false;
     bool inProgress = false;
     std::string error;
     OTAUploadType currentUploadType = OTAUploadType::FIRMWARE;
@@ -145,10 +145,8 @@ private:
     httpd_req_t *req;
     WebServerManager *instance;
     OTAUploadType uploadType;
-    bool skipReboot;
     size_t contentLength;
     OTAState state;
-    bool mqttSuspended;
   };
 
   // ------------------------------------------------------------------------
@@ -156,7 +154,7 @@ private:
   // ------------------------------------------------------------------------
   static void ws_send_task(void *arg);
   static void otaTask(void *pvParameters);
-  static void resumeMqttWork(void *arg);
+  static void resumeOtaTasksWork(void *arg);
   static void statusTimerCallback(void *arg);
 
   // ------------------------------------------------------------------------
@@ -253,6 +251,11 @@ private:
   std::string getOTAInfo();
   // OTA management
   void broadcastOTAStatus(const OTAState& state);
+  bool createWsTask();
+  bool suspendWsTaskForOta();
+  bool resumeWsTaskAfterOta();
+  bool resumeOtaTasks();
+  static void queueResumeOtaTasks(WebServerManager *instance);
 
   // Utility methods
   static bool validateRequest(httpd_req_t *req, cJSON *currentData,
@@ -308,6 +311,9 @@ private:
   // because a client closing abnormally is the trigger that takes that task deep.
   std::atomic<uint32_t> m_wsClientsCount{0};
   std::atomic<uint32_t> m_wsClientsRemoved{0};
+  // True while the WS send task is intentionally stopped for an OTA upload;
+  // queue_ws_frame/broadcastWs drop instead of filling the queue.
+  std::atomic<bool> m_wsSuspended{false};
   uint64_t m_lastReportedWsFrameDropped{0};
   std::atomic<bool> m_otaInProgress{false};
   // Milliseconds (esp_timer time) of the last request served; 0 until the first.

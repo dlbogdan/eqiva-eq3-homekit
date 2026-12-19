@@ -22,6 +22,7 @@
 #include "BasicAuth.hpp"
 #include "MemReport.hpp"
 #include "MqttManager.hpp"
+#include "LoggingControl.hpp"
 #include "NfcManager.hpp"
 #include "ReaderDataManager.hpp"
 #include "ResetReason.hpp"
@@ -700,25 +701,10 @@ void WebServerManager::begin() {
     m_server = nullptr;
     return;
   }
-BaseType_t task;
-    m_wsTaskGone.store(false);
-    // 6,144 B, not 4,096. Measured on the door board (2026-12-10, same boot, one
-    // variable at a time): fresh boot with no client ever attached, 1,112 B of this
-    // task's stack still unused; one clean 10 s log client, no change; three clients
-    // killed mid-stream, 712 B left - 312 B under this tree's own 1,024 B floor, the
-    // state memdiag's guard names as the one that preceded the 2026-12-05 panic. The
-    // failed-send branch is the deepest path the task has, so the stack has to cover
-    // that, not the ordinary one. 6,144 B leaves 2,760 B clear of the measured worst.
-#ifndef CONFIG_FREERTOS_UNICORE
-    task = xTaskCreatePinnedToCore(ws_send_task, "ws_send_task", 6144, this, 2,
-                      &m_wsTaskHandle, 1);
-#else
-    task = xTaskCreate(ws_send_task, "ws_send_task", 6144, this, 2,
-                      &m_wsTaskHandle);
-#endif
-  if (task != pdPASS) {
+  if (!createWsTask()) {
     ESP_LOGE(TAG, "Failed to create WebSocket task");
     vQueueDelete(m_wsQueue);
+    m_wsQueue = nullptr;
     httpd_stop(m_server);
     m_server = nullptr;
     return;
@@ -739,6 +725,89 @@ BaseType_t task;
   ESP_LOGI(TAG, "Web server initialization complete");
 
   m_isInitialized = true;
+}
+
+// 6,144 B, not 4,096. Measured on the door board (2026-12-10, same boot, one
+// variable at a time): fresh boot with no client ever attached, 1,112 B of this
+// task's stack still unused; one clean 10 s log client, no change; three clients
+// killed mid-stream, 712 B left - 312 B under this tree's own 1,024 B floor, the
+// state memdiag's guard names as the one that preceded the 2026-12-05 panic. The
+// failed-send branch is the deepest path the task has, so the stack has to cover
+// that, not the ordinary one. 6,144 B leaves 2,760 B clear of the measured worst.
+bool WebServerManager::createWsTask() {
+  m_wsTaskGone.store(false);
+#ifndef CONFIG_FREERTOS_UNICORE
+  BaseType_t task = xTaskCreatePinnedToCore(ws_send_task, "ws_send_task", 6144,
+                                            this, 2, &m_wsTaskHandle, 1);
+#else
+  BaseType_t task = xTaskCreate(ws_send_task, "ws_send_task", 6144, this, 2,
+                                &m_wsTaskHandle);
+#endif
+  return task == pdPASS;
+}
+
+bool WebServerManager::suspendWsTaskForOta() {
+  if (m_wsSuspended.load(std::memory_order_relaxed)) {
+    return true;
+  }
+  m_wsSuspended.store(true, std::memory_order_relaxed);
+  if (!m_wsTaskHandle || !m_wsQueue) {
+    return true;
+  }
+  WsFrame *sentinel = nullptr;
+  if (xQueueSend(m_wsQueue, &sentinel, pdMS_TO_TICKS(100)) != pdTRUE) {
+    ESP_LOGW(TAG, "Could not queue the WebSocket stop sentinel for OTA");
+    m_wsSuspended.store(false, std::memory_order_relaxed);
+    return false;
+  }
+  for (int waited = 0; waited < 2000 && !m_wsTaskGone.load(); waited += 10) {
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  if (!m_wsTaskGone.load()) {
+    ESP_LOGW(TAG, "ws_send_task did not retire for OTA");
+    return false;
+  }
+  m_wsTaskHandle = nullptr;
+  // Let the idle task reclaim the deleted task's stack before the OTA task
+  // allocation is attempted.
+  vTaskDelay(pdMS_TO_TICKS(20));
+  return true;
+}
+
+bool WebServerManager::resumeWsTaskAfterOta() {
+  if (!m_wsSuspended.load(std::memory_order_relaxed)) {
+    return true;
+  }
+  if (m_wsTaskHandle) {
+    if (!m_wsTaskGone.load()) {
+      return false;
+    }
+    m_wsTaskHandle = nullptr;
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+  if (!m_wsQueue) {
+    m_wsQueue = xQueueCreate(128, sizeof(WsFrame *));
+    if (!m_wsQueue) {
+      return false;
+    }
+  }
+  if (!createWsTask()) {
+    ESP_LOGE(TAG, "Failed to recreate WebSocket task after OTA failure");
+    return false;
+  }
+  m_wsSuspended.store(false, std::memory_order_relaxed);
+  return true;
+}
+
+bool WebServerManager::resumeOtaTasks() {
+  bool ok = resumeWsTaskAfterOta();
+  if (!logging_control::resumeWsLogSink()) {
+    ok = false;
+  }
+  if (m_mqttManager && !m_mqttManager->resumeAfterOta()) {
+    ok = false;
+  }
+  return ok;
 }
 
 /**
@@ -805,6 +874,7 @@ void WebServerManager::end() {
     vQueueDelete(m_wsQueue);
     m_wsQueue = nullptr;
   }
+  m_wsSuspended.store(false, std::memory_order_relaxed);
 
   ESP_LOGI(TAG, "WebServerManager ended");
 }
@@ -3213,6 +3283,9 @@ void WebServerManager::setWSBackLogSize(const uint16_t size){
 
 void WebServerManager::broadcastWs(const uint8_t *payload, size_t len,
                                    httpd_ws_type_t type) {
+  if (m_wsSuspended.load(std::memory_order_relaxed)) {
+    return;
+  }
   // The HTTP server has 8 sockets; a small stack array avoids the vector
   // allocation that used to precede every broadcast even with one client.
   int fds[16];
@@ -3250,6 +3323,9 @@ void WebServerManager::broadcastWs(const uint8_t *payload, size_t len,
 // instead of copying its bytes first. Used by the periodic metrics and OTA status
 // producers, which would otherwise hold two full copies during the broadcast.
 void WebServerManager::broadcastWs(std::string&& payload, httpd_ws_type_t type) {
+  if (m_wsSuspended.load(std::memory_order_relaxed)) {
+    return;
+  }
   int fds[16];
   size_t fdCount = 0;
   {
@@ -3284,6 +3360,9 @@ void WebServerManager::broadcastWs(std::string&& payload, httpd_ws_type_t type) 
 
 void WebServerManager::queue_ws_frame(int fd, std::shared_ptr<const std::string> payload,
                                       httpd_ws_type_t type) {
+  if (m_wsSuspended.load(std::memory_order_relaxed) || !m_wsQueue) {
+    return;
+  }
   WsFrame *frame = new (std::nothrow) WsFrame{fd, type, std::move(payload)};
   if (!frame)
     return;
@@ -3781,9 +3860,9 @@ esp_err_t WebServerManager::handleOTAUpload(httpd_req_t *req) {
   // /ota/file?path=... is the per-file route: one asset into the mounted
   // filesystem, no partition erase. It has to be taken out of the suffix dispatch
   // below, which reads anything that is not "littlefs" as firmware. Prefix match,
-  // not last-slash: esp_http_server keeps the query string in req->uri (that is how
-  // the existing ?skipReboot=true works), so a suffix test would see "x" for
-  // `/ota/file?path=/assets/x` and fall through to the firmware branch.
+  // not last-slash: esp_http_server keeps the query string in req->uri, so a suffix
+  // test would see "x" for `/ota/file?path=/assets/x` and fall through to the
+  // firmware branch.
   if (strncmp(req->uri, "/ota/file", 9) == 0) {
     return handleAssetUpload(req);
   }
@@ -3836,49 +3915,38 @@ esp_err_t WebServerManager::handleOTAUpload(httpd_req_t *req) {
     }
   }
 
-  bool skipReboot = false;
-  char query[256], param[32];
-  if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
-      httpd_query_key_value(query, "skipReboot", param, sizeof(param)) ==
-          ESP_OK) {
-    skipReboot = (strcmp(param, "true") == 0);
-  }
-
   // Keep the OTA task + receive buffer allocation feasible on the classic board.
-  // Only pause MQTT when the 8-bit internal heap is actually tight; the S3 door
-  // board has plenty and keeps its MQTT connection up through the upload.
-  bool mqttSuspended = false;
+  // Only tear down optional tasks when the 8-bit internal heap is tight; the S3
+  // door board has plenty and keeps MQTT/WebSocket/logging up through the upload.
   const size_t free8 = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   const size_t largest8 = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  if (instance->m_mqttManager &&
-      (free8 < kOtaPauseBelowFree8 || largest8 < kOtaTaskStackBytes)) {
-    mqttSuspended = instance->m_mqttManager->pauseForOta();
+  bool wsSuspended = false;
+  bool logSuspended = false;
+  bool mqttSuspended = false;
+  if (free8 < kOtaPauseBelowFree8 || largest8 < kOtaTaskStackBytes) {
+    logSuspended = logging_control::suspendWsLogSink();
+    wsSuspended = instance->suspendWsTaskForOta();
+    if (instance->m_mqttManager) {
+      mqttSuspended = instance->m_mqttManager->pauseForOta();
+    }
   }
-  ESP_LOGI(TAG, "OTA heap before task: 8bit free=%u largest=%u paused=%d",
+  ESP_LOGI(TAG, "OTA heap before task: 8bit free=%u largest=%u ws=%d log=%d mqtt=%d",
            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
            static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
-           mqttSuspended ? 1 : 0);
-
-  auto resumeMqtt = [&]() {
-    if (mqttSuspended && instance->m_mqttManager) {
-      mqttSuspended = false;
-      instance->m_mqttManager->resumeAfterOta();
-    }
-  };
+           wsSuspended ? 1 : 0, logSuspended ? 1 : 0, mqttSuspended ? 1 : 0);
 
   httpd_req_t *reqCopy = nullptr;
   if (httpd_req_async_handler_begin(req, &reqCopy) != ESP_OK) {
-    resumeMqtt();
     instance->m_otaInProgress = false;
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_status(req, "500 Internal Server Error");
     httpd_resp_sendstr(req, "{\"success\":false,\"error\":\"Failed to start OTA\"}");
+    WebServerManager::queueResumeOtaTasks(instance);
     return ESP_OK;
   }
 
-  OTAParams *params = new OTAParams{reqCopy, instance, uploadType, skipReboot, req->content_len, OTAState(), mqttSuspended};
+  OTAParams *params = new OTAParams{reqCopy, instance, uploadType, req->content_len, OTAState()};
   params->state.inProgress = true;
-  mqttSuspended = false;  // ownership passed to the OTA task
 
 BaseType_t task;
 #ifndef CONFIG_FREERTOS_UNICORE
@@ -3888,36 +3956,43 @@ BaseType_t task;
 #endif
   if (task != pdPASS) {
     ESP_LOGE(TAG, "Failed to create OTA task");
-    if (params->mqttSuspended && instance->m_mqttManager) {
-      instance->m_mqttManager->resumeAfterOta();
-    }
     delete params;
     httpd_resp_set_type(reqCopy, "application/json");
     httpd_resp_set_status(reqCopy, "500 Internal Server Error");
     httpd_resp_sendstr(reqCopy, "{\"success\":false,\"error\":\"Failed to create OTA task\"}");
     httpd_req_async_handler_complete(reqCopy);
     instance->m_otaInProgress = false;
+    WebServerManager::queueResumeOtaTasks(instance);
     return ESP_FAIL; 
   }
 
   return ESP_OK;
 }
 
-// Runs on the httpd task after an OTA upload that did not reboot. The OTA task
-// deletes itself immediately; give the idle task time to reclaim its stack and
-// coalesce the heap before asking FreeRTOS for the MQTT task's stack again.
-void WebServerManager::resumeMqttWork(void *arg) {
+// Runs on the httpd task after a failed OTA upload. The OTA task deletes itself
+// immediately; wait for the idle task to reclaim its stack and coalesce the heap
+// before recreating the tasks torn down for the upload.
+void WebServerManager::resumeOtaTasksWork(void *arg) {
   WebServerManager *instance = static_cast<WebServerManager *>(arg);
-  if (!instance->m_mqttManager) {
-    return;
-  }
   for (int attempt = 0; attempt < 5; ++attempt) {
     vTaskDelay(pdMS_TO_TICKS(attempt == 0 ? 100 : 200));
-    if (instance->m_mqttManager->resumeAfterOta()) {
+    if (instance->resumeOtaTasks()) {
       return;
     }
   }
-  ESP_LOGE(TAG, "MQTT did not restart after OTA upload");
+  ESP_LOGE(TAG, "Could not restore all tasks after OTA failure");
+}
+
+void WebServerManager::queueResumeOtaTasks(WebServerManager *instance) {
+  if (!instance) {
+    return;
+  }
+  if (httpd_queue_work(instance->m_server, resumeOtaTasksWork, instance) != ESP_OK) {
+    ESP_LOGW(TAG, "Could not queue OTA task restore; retrying inline");
+    if (!instance->resumeOtaTasks()) {
+      ESP_LOGE(TAG, "OTA task restore incomplete");
+    }
+  }
 }
 
 void WebServerManager::otaTask(void *pvParameters) {
@@ -3926,7 +4001,6 @@ void WebServerManager::otaTask(void *pvParameters) {
   httpd_req_t *req = params->req;
   
   params->state.currentUploadType = params->uploadType;
-  params->state.skipReboot = params->skipReboot;
   params->state.totalBytes = params->contentLength;
   params->state.writtenBytes = 0;
   params->state.error.clear();
@@ -4052,7 +4126,6 @@ void WebServerManager::otaTask(void *pvParameters) {
   }
 
   {
-    bool shouldReboot = !params->skipReboot;
     params->state.inProgress = false;
     instance->broadcastOTAStatus(params->state);
     instance->m_otaInProgress = false;
@@ -4060,26 +4133,16 @@ void WebServerManager::otaTask(void *pvParameters) {
     httpd_resp_sendstr(req, "{\"success\":true,\"message\":\"Update Complete\"}");
     httpd_req_async_handler_complete(req);
 
-    // Reported here, before the reboot branch: this task runs an HTTPS client, an
+    // Reported here, before the reboot: this task runs an HTTPS client, an
     // mbedTLS session and esp_ota_write, and it is the one transient task whose
     // failure mode is a board that no longer boots.
     memdiag::reportOwnStackMark("ota_task");
 
     if (buffer) free(buffer);
-    if (!shouldReboot && params->mqttSuspended && instance->m_mqttManager) {
-      params->mqttSuspended = false;
-      if (httpd_queue_work(instance->m_server, resumeMqttWork, instance) != ESP_OK) {
-        ESP_LOGW(TAG, "Could not queue MQTT resume after OTA; resuming inline");
-        instance->m_mqttManager->resumeAfterOta();
-      }
-    }
     delete params;
 
-    if (shouldReboot) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        esp_restart();
-    }
-
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    esp_restart();
     vTaskDelete(NULL);
     return;
   }
@@ -4131,13 +4194,7 @@ error:
   (void)sendJsonGuard(req, errJson.extractGuard());
   httpd_req_async_handler_complete(req);
   memdiag::reportOwnStackMark("ota_task");
-  if (params->mqttSuspended && instance->m_mqttManager) {
-    params->mqttSuspended = false;
-    if (httpd_queue_work(instance->m_server, resumeMqttWork, instance) != ESP_OK) {
-      ESP_LOGW(TAG, "Could not queue MQTT resume after OTA failure; resuming inline");
-      instance->m_mqttManager->resumeAfterOta();
-    }
-  }
+  WebServerManager::queueResumeOtaTasks(instance);
   delete params;
   vTaskDelete(NULL);
 }

@@ -33,6 +33,7 @@
 #include "loggable.hpp"
 #include "loggable_espidf.hpp"
 #include "WebSocketLogSinker.h"
+#include "LoggingControl.hpp"
 #include "lwip/inet.h"
 #include "nvs_flash.h"
 #include "EqivaController.hpp"
@@ -54,6 +55,40 @@ EqivaStore eqivaStore;
 std::unique_ptr<EqivaController> eqivaController;
 
 static dns_server_handle_t dns_server = NULL;
+
+namespace {
+std::shared_ptr<loggable::WebSocketLogSinker> ws_log_sinker;
+loggable::SinkConfig ws_log_sinker_cfg{};
+bool ws_log_sink_suspended = false;
+}  // namespace
+
+namespace logging_control {
+
+bool suspendWsLogSink() noexcept {
+  if (!ws_log_sinker || ws_log_sink_suspended) {
+    return true;
+  }
+  loggable::Sinker::instance().remove_sinker(ws_log_sinker);
+  ws_log_sink_suspended = true;
+  return true;
+}
+
+bool resumeWsLogSink() noexcept {
+  if (!ws_log_sink_suspended) {
+    return true;
+  }
+  if (!ws_log_sinker) {
+    ws_log_sink_suspended = false;
+    return true;
+  }
+  if (!loggable::Sinker::instance().add_sinker(ws_log_sinker, ws_log_sinker_cfg)) {
+    return false;
+  }
+  ws_log_sink_suspended = false;
+  return true;
+}
+
+}  // namespace logging_control
 
 bool pollHS = false;
 
@@ -956,7 +991,9 @@ bool initLogging(){
   ws_cfg.max_batch = 8;
   ws_cfg.name = "log_ws";
   ws_cfg.task.task_stack_size = 3072;
-  Sinker::instance().add_sinker(std::make_shared<loggable::WebSocketLogSinker>(webServerManager), ws_cfg);
+  ws_log_sinker_cfg = ws_cfg;
+  ws_log_sinker = std::make_shared<loggable::WebSocketLogSinker>(webServerManager);
+  Sinker::instance().add_sinker(ws_log_sinker, ws_log_sinker_cfg);
   return true;
 }
 
