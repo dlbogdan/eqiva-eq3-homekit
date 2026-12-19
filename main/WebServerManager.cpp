@@ -644,11 +644,10 @@ void WebServerManager::begin() {
   ssl_config.httpd.global_user_ctx_free_fn = noFreeGlobalCtx;
   ssl_config.httpd.close_fn = httpdCloseCallback;
   ssl_config.httpd.max_open_sockets = 8;
-  // Plain HTTP measured at 4,584 B used (3,608 B of an 8,192 B stack still free
-  // in /eqiva/status), so 6,144 B leaves 1,560 B margin and frees 2 KB of the
-  // classic board's default heap for the OTA upload task and WiFi TX buffers.
-  // Keep the full 8,192 B when HTTPS/mbedTLS is active.
-  ssl_config.httpd.stack_size = isHttpsActive ? 8192 : 6144;
+  // 8,192 B: 6,144 B overflowed the httpd task when a browser loaded the UI
+  // (the page pulls several endpoints/assets at once), so the full stack is
+  // required even in plain HTTP mode.
+  ssl_config.httpd.stack_size = 8192;
   ssl_config.httpd.uri_match_fn = httpd_uri_match_wildcard;
   ssl_config.httpd.lru_purge_enable = true;
   ssl_config.httpd.backlog_conn = 4;
