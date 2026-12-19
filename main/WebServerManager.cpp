@@ -79,6 +79,12 @@ const size_t MAX_WS_PAYLOAD = 1024;
 const size_t HEAP_UPPER_THRESHOLD = 70 * 1000;
 const size_t HEAP_LOWER_THRESHOLD = 50 * 1000;
 
+// newlib's stdio allocates a st_blksize (4 KB on LittleFS) buffer on first
+// fread/fwrite via __smakebuf_r; on the classic board that allocation failed
+// while serving UI assets. Set a smaller buffer immediately after open, before
+// any I/O, through the File wrapper's setvbuf helper.
+constexpr size_t kFileBufferBytes = 512;
+
 // ============================================================================
 // Helper Functions
 // ============================================================================
@@ -1190,6 +1196,13 @@ esp_err_t WebServerManager::handleStaticFiles(httpd_req_t *req) {
     httpd_resp_send_404(req);
     return ESP_FAIL;
   }
+  if (!file.setBufferSize(kFileBufferBytes)) {
+    ESP_LOGW(TAG, "Could not set %u B file buffer for %s",
+             static_cast<unsigned>(kFileBufferBytes), filepath.c_str());
+    file.close();
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
 
   // Determine content type
   const char *content_type = "text/plain";
@@ -1260,6 +1273,11 @@ esp_err_t WebServerManager::handleRootOrHash(httpd_req_t *req) {
   File file = LittleFS.open("/index.html.gz", "r");
   if (!file) {
     httpd_resp_send_404(req);
+    return ESP_FAIL;
+  }
+  if (!file.setBufferSize(kFileBufferBytes)) {
+    file.close();
+    httpd_resp_send_500(req);
     return ESP_FAIL;
   }
   httpd_resp_set_type(req, "text/html");
@@ -3523,7 +3541,8 @@ bool fileSha256(const std::string &path, char *hexOut, size_t &bytesOut) {
   hexOut[0] = '\0';
   bytesOut = 0;
   File file = LittleFS.open(path.c_str(), "r");
-  if (!file) {
+  if (!file || !file.setBufferSize(kFileBufferBytes)) {
+    if (file) file.close();
     return false;
   }
   mbedtls_sha256_context ctx;
@@ -3695,6 +3714,11 @@ esp_err_t WebServerManager::handleAssetUpload(httpd_req_t *req) {
   File out = LittleFS.open(temp.c_str(), "w");
   if (!out) {
     return sendAssetError(req, "500 Internal Server Error", "cannot open the temporary file");
+  }
+  if (!out.setBufferSize(kFileBufferBytes)) {
+    out.close();
+    LittleFS.remove(temp.c_str());
+    return sendAssetError(req, "500 Internal Server Error", "cannot allocate file buffer");
   }
 
   mbedtls_sha256_context ctx;
