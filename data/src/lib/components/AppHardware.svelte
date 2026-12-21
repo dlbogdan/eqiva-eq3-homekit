@@ -3,14 +3,16 @@
 	import type { EthConfig, MiscConfig, NfcGpioPinsPreset } from '$lib/types/api';
 	import { diff } from '$lib/utils/objDiff';
 	import { notifications } from '$lib/stores/notifications.svelte.js';
+	import { setPageDirty } from '$lib/stores/dirtyGuard.svelte';
 	import HardwareConfig from '$lib/components/HardwareConfig.svelte';
+	import RouteError from './RouteError.svelte';
 	import SaveBar from './SaveBar.svelte';
 
 	let {
 		misc = null,
 		eth = null,
 		nfcPresets = null,
-		nfcConnected = false,
+		nfcConnected = undefined,
 		error = null
 	}: {
 		misc?: MiscConfig | null;
@@ -30,118 +32,9 @@
 			Object.keys(diff($state.snapshot(baseline), $state.snapshot(config))).length > 0
 	);
 
-	const handleNfcPresetChange = (preset: number) => {
-		config.nfcPinsPreset = preset;
-		if (preset !== 255 && nfcPresets) {
-			const presetData = nfcPresets.presets[preset];
-			if (presetData) {
-				config.nfcGpioPins = [
-					presetData.gpioPins[0],
-					presetData.gpioPins[1],
-					presetData.gpioPins[2],
-					presetData.gpioPins[3]
-				];
-				if (presetData.type === 1) {
-					config.nfcIrqPin = presetData.irqPin;
-					config.nfcVenPin = presetData.venPin;
-				}
-			}
-		} else if (preset === 255 && baseline) {
-			config.nfcGpioPins = [
-				baseline.nfcGpioPins[0],
-				baseline.nfcGpioPins[1],
-				baseline.nfcGpioPins[2],
-				baseline.nfcGpioPins[3]
-			];
-			if (config.nfcReaderType === 1) {
-				config.nfcIrqPin = baseline.nfcIrqPin;
-				config.nfcVenPin = baseline.nfcVenPin;
-			}
-		}
-	};
-
-	const handleEthPresetChange = (preset: number) => {
-		config.ethActivePreset = preset;
-		if (preset !== 255 && eth?.boardPresets) {
-			const presetData = eth.boardPresets[preset];
-			if (presetData) {
-				config.ethPhyType = presetData.ethChip.phy_type;
-				if (presetData.spi_conf) {
-					config.ethSpiConfig = [
-						presetData.spi_conf.spi_freq_mhz,
-						presetData.spi_conf.pin_cs,
-						presetData.spi_conf.pin_irq,
-						presetData.spi_conf.pin_rst,
-						presetData.spi_conf.pin_sck,
-						presetData.spi_conf.pin_miso,
-						presetData.spi_conf.pin_mosi
-					];
-					config.ethRmiiConfig = baseline?.ethRmiiConfig
-						? [
-								baseline.ethRmiiConfig[0],
-								baseline.ethRmiiConfig[1],
-								baseline.ethRmiiConfig[2],
-								baseline.ethRmiiConfig[3],
-								baseline.ethRmiiConfig[4]
-							]
-						: [0, -1, -1, -1, 0];
-				}
-				if (presetData.rmii_conf) {
-					config.ethRmiiConfig = [
-						presetData.rmii_conf.phy_addr,
-						presetData.rmii_conf.pin_mcd,
-						presetData.rmii_conf.pin_mdio,
-						presetData.rmii_conf.pin_power,
-						presetData.rmii_conf.pin_rmii_clock
-					];
-					config.ethSpiConfig = baseline?.ethSpiConfig
-						? [
-								baseline.ethSpiConfig[0],
-								baseline.ethSpiConfig[1],
-								baseline.ethSpiConfig[2],
-								baseline.ethSpiConfig[3],
-								baseline.ethSpiConfig[4],
-								baseline.ethSpiConfig[5],
-								baseline.ethSpiConfig[6]
-							]
-						: [20, -1, -1, -1, -1, -1, -1];
-				}
-			}
-		}
-	};
-
-	// Apply saved presets when the page loads.
 	$effect(() => {
-		if (baseline?.ethActivePreset !== undefined && baseline.ethActivePreset !== 255 && misc) {
-			handleEthPresetChange(baseline.ethActivePreset);
-		}
-	});
-
-	// Apply user-driven preset selection.
-	$effect(() => {
-		const preset = config?.ethActivePreset;
-		if (preset !== undefined && misc) {
-			handleEthPresetChange(preset);
-		}
-	});
-
-	// Apply saved/selected NFC preset.
-	$effect(() => {
-		const preset = config?.nfcPinsPreset;
-		if (preset !== undefined && misc) {
-			handleNfcPresetChange(preset);
-		}
-	});
-
-	// Changing reader type resets the preset to custom (255).
-	// svelte-ignore state_referenced_locally
-	let prevNfcReaderType = $state(config?.nfcReaderType);
-	$effect(() => {
-		const current = config?.nfcReaderType;
-		if (current !== prevNfcReaderType) {
-			prevNfcReaderType = current;
-			config.nfcPinsPreset = 255;
-		}
+		setPageDirty(dirty);
+		return () => setPageDirty(false);
 	});
 
 	async function saveConfigForm(e: Event) {
@@ -169,12 +62,12 @@
 	<div class="page-head">
 		<div>
 			<h1 class="page-title">Peripherals</h1>
-			<p class="page-sub">Wiring, buses, board pins, and radio settings for the NFC reader, Ethernet, and HomeSpan.</p>
+			<p class="page-sub">Wiring, buses, pins, and radio settings for NFC, Ethernet, and HomeSpan.</p>
 		</div>
 	</div>
 
 	{#if !misc && error}
-		<div class="alert alert-error"><span>Error: {error}</span></div>
+		<RouteError {error} />
 	{:else if misc}
 		<form onsubmit={saveConfigForm} class="space-y-4">
 			<div class="panel panel-pad">
@@ -204,7 +97,7 @@
 					<p class="panel-sub">Bluetooth transmit power and HomeSpan indicator/control pins.</p>
 				</div>
 
-				<div class="field max-w-xs">
+				<div class="field max-w-sm">
 					<label class="field-label" for="ble-tx-power">Bluetooth TX Power (dBm)</label>
 					<input
 						id="ble-tx-power"
@@ -214,8 +107,8 @@
 						class="input"
 					/>
 					<p class="field-help">
-						Requested BLE transmit power in dBm. The board snaps this to the nearest level its chip
-						supports and saves that snapped value in NVS; the change applies after the reboot.
+						Requested BLE TX power in dBm; snapped to the nearest supported level, saved in
+						NVS, applied after reboot.
 					</p>
 				</div>
 

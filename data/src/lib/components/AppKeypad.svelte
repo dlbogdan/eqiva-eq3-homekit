@@ -3,6 +3,8 @@
 	import type { MiscConfig } from '$lib/types/api';
 	import { diff } from '$lib/utils/objDiff';
 	import { notifications } from '$lib/stores/notifications.svelte.js';
+	import { setPageDirty } from '$lib/stores/dirtyGuard.svelte';
+	import RouteError from './RouteError.svelte';
 	import SaveBar from './SaveBar.svelte';
 
 	let {
@@ -15,14 +17,71 @@
 	// svelte-ignore state_referenced_locally
 	let config = $state<MiscConfig>(misc ? $state.snapshot(misc) : ({} as MiscConfig));
 
+	// svelte-ignore state_referenced_locally
+	let rowPinsText = $state((config.keypadRowPins ?? [39, 40, 41, 42, 45]).join(', '));
+	// svelte-ignore state_referenced_locally
+	let colPinsText = $state((config.keypadColumnPins ?? [46, 47, 48, 255]).join(', '));
+	let rowPinsError = $state('');
+	let colPinsError = $state('');
+
 	const dirty = $derived(
 		Boolean(misc) &&
 			Object.keys(diff($state.snapshot(baseline), $state.snapshot(config))).length > 0
 	);
 
+	$effect(() => {
+		setPageDirty(dirty);
+		return () => setPageDirty(false);
+	});
+
+	function parsePins(text: string, count: number, unusedAllowed: boolean): number[] | null {
+		const pins = text.split(',').map((v) => parseInt(v.trim(), 10));
+		if (pins.length !== count || pins.some((p) => isNaN(p) || p < 0 || p > 255)) return null;
+		if (!unusedAllowed && pins.some((p) => p === 255)) return null;
+		return pins;
+	}
+
+	function updateRowPins(value: string) {
+		rowPinsText = value;
+		const pins = parsePins(value, 5, false);
+		if (pins) {
+			config.keypadRowPins = [pins[0], pins[1], pins[2], pins[3], pins[4]];
+			rowPinsError = '';
+		} else {
+			rowPinsError = 'Enter exactly 5 comma-separated pin numbers (0–254).';
+		}
+	}
+
+	function updateColPins(value: string) {
+		colPinsText = value;
+		const pins = parsePins(value, 4, true);
+		if (pins) {
+			config.keypadColumnPins = [pins[0], pins[1], pins[2], pins[3]];
+			colPinsError = '';
+		} else {
+			colPinsError = 'Enter exactly 4 comma-separated pins (0–255, 255 = unused).';
+		}
+	}
+
+	function changeLayout(layout: number) {
+		config.keypadLayout = layout;
+		// 'A' (65) exists only on the 4x4 layout; fall back to the layout default.
+		if (layout === 0 && (config.keypadDoorbellKey ?? 0) >= 65) {
+			config.keypadDoorbellKey = 0;
+		}
+	}
+
+	function syncPinText() {
+		rowPinsText = (config.keypadRowPins ?? [39, 40, 41, 42, 45]).join(', ');
+		colPinsText = (config.keypadColumnPins ?? [46, 47, 48, 255]).join(', ');
+		rowPinsError = '';
+		colPinsError = '';
+	}
+
 	async function saveConfigForm(e: Event) {
 		e.preventDefault();
 		if (!misc) return;
+		if (rowPinsError || colPinsError) return;
 		const payload = diff($state.snapshot(baseline), $state.snapshot(config));
 		if (Object.keys(payload).length === 0) return;
 		try {
@@ -30,6 +89,7 @@
 			if (result.success) {
 				baseline = $state.snapshot(result.data);
 				config = $state.snapshot(result.data);
+				syncPinText();
 			}
 		} catch (e) {
 			notifications.addError(e instanceof Error ? e.message : String(e));
@@ -38,6 +98,7 @@
 
 	function resetForm() {
 		config = $state.snapshot(baseline);
+		syncPinText();
 	}
 </script>
 
@@ -45,12 +106,12 @@
 	<div class="page-head">
 		<div>
 			<h1 class="page-title">Keypad</h1>
-			<p class="page-sub">Matrix keypad wiring and access-code rules. Access codes are managed from the Home app.</p>
+			<p class="page-sub">Keypad wiring and access-code rules; codes live in the Home app.</p>
 		</div>
 	</div>
 
 	{#if !misc && error}
-		<div class="alert alert-error"><span>Error: {error}</span></div>
+		<RouteError {error} />
 	{:else if misc}
 		<form onsubmit={saveConfigForm} class="space-y-4">
 			<div class="panel panel-pad space-y-4">
@@ -67,7 +128,12 @@
 						<div class="grid gap-4 md:grid-cols-2">
 							<div class="field">
 								<label class="field-label" for="keypad-layout">Layout</label>
-								<select id="keypad-layout" bind:value={config.keypadLayout} class="select">
+								<select
+									id="keypad-layout"
+									value={config.keypadLayout}
+									onchange={(e) => changeLayout(Number(e.currentTarget.value))}
+									class="select"
+								>
 									<option value={0}>5x3 with doorbell row</option>
 									<option value={1}>4x4 (A-D)</option>
 								</select>
@@ -90,47 +156,47 @@
 						</div>
 
 						<div class="subpanel space-y-3">
-							<h3 class="text-xs font-semibold text-muted">Matrix wiring</h3>
+							<h2 class="text-xs font-semibold text-muted">Matrix wiring</h2>
 							<div class="grid gap-4 md:grid-cols-2">
 								<div class="field">
 									<label class="field-label" for="keypad-rows">Row GPIO Pins</label>
 									<input
 										id="keypad-rows"
 										type="text"
-										value={(config.keypadRowPins ?? [39, 40, 41, 42, 45]).join(', ')}
-										oninput={(e) => {
-											const pins = e.currentTarget.value.split(',').map((v) => parseInt(v.trim(), 10));
-											if (pins.length === 5 && pins.every((p) => !isNaN(p) && p >= 0 && p <= 255)) {
-												config.keypadRowPins = [pins[0], pins[1], pins[2], pins[3], pins[4]];
-												e.currentTarget.setCustomValidity('');
-											} else {
-												e.currentTarget.setCustomValidity('Enter exactly 5 comma-separated pin numbers');
-											}
-										}}
+										value={rowPinsText}
+										oninput={(e) => updateRowPins(e.currentTarget.value)}
 										placeholder="39, 40, 41, 42, 45"
 										class="input font-mono"
+										aria-invalid={rowPinsError ? 'true' : undefined}
+										aria-describedby={rowPinsError ? 'keypad-rows-error' : 'keypad-rows-help'}
+										autocomplete="off"
+										spellcheck="false"
 									/>
-									<span class="field-help">Five comma-separated pin numbers.</span>
+									{#if rowPinsError}
+										<span id="keypad-rows-error" class="field-help text-bad" role="alert">{rowPinsError}</span>
+									{:else}
+										<span id="keypad-rows-help" class="field-help">Five comma-separated pin numbers (0–254).</span>
+									{/if}
 								</div>
 								<div class="field">
 									<label class="field-label" for="keypad-cols">Column GPIO Pins</label>
 									<input
 										id="keypad-cols"
 										type="text"
-										value={(config.keypadColumnPins ?? [46, 47, 48, 255]).join(', ')}
-										oninput={(e) => {
-											const pins = e.currentTarget.value.split(',').map((v) => parseInt(v.trim(), 10));
-											if (pins.length === 4 && pins.every((p) => !isNaN(p) && p >= 0 && p <= 255)) {
-												config.keypadColumnPins = [pins[0], pins[1], pins[2], pins[3]];
-												e.currentTarget.setCustomValidity('');
-											} else {
-												e.currentTarget.setCustomValidity('Enter exactly 4 comma-separated pin numbers (255 for unused)');
-											}
-										}}
+										value={colPinsText}
+										oninput={(e) => updateColPins(e.currentTarget.value)}
 										placeholder="46, 47, 48, 255"
 										class="input font-mono"
+										aria-invalid={colPinsError ? 'true' : undefined}
+										aria-describedby={colPinsError ? 'keypad-cols-error' : 'keypad-cols-help'}
+										autocomplete="off"
+										spellcheck="false"
 									/>
-									<span class="field-help">Four comma-separated pins (255 for unused).</span>
+									{#if colPinsError}
+										<span id="keypad-cols-error" class="field-help text-bad" role="alert">{colPinsError}</span>
+									{:else}
+										<span id="keypad-cols-help" class="field-help">Four comma-separated pins (255 for unused).</span>
+									{/if}
 								</div>
 								<div class="field">
 									<label class="field-label" for="keypad-level">Input Active Level</label>
@@ -149,12 +215,13 @@
 										bind:value={config.keypadDebounceTicks}
 										class="input"
 									/>
+									<span class="field-help">Scan ticks ignored after a key transition.</span>
 								</div>
 							</div>
 						</div>
 
 						<div class="subpanel space-y-3">
-							<h3 class="text-xs font-semibold text-muted">Access-code rules</h3>
+							<h2 class="text-xs font-semibold text-muted">Access-code rules</h2>
 							<div class="grid gap-4 sm:grid-cols-3">
 								<div class="field">
 									<label class="field-label" for="keypad-min">Min Code Length</label>

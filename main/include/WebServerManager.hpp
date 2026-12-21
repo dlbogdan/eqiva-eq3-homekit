@@ -166,6 +166,7 @@ private:
   static esp_err_t handleClearConfig(httpd_req_t *req);
   static esp_err_t handleSaveConfig(httpd_req_t *req);
   static esp_err_t handleReboot(httpd_req_t *req);
+  static esp_err_t handleFactoryReset(httpd_req_t *req);
   static esp_err_t handleHKReset(httpd_req_t *req);
   static esp_err_t handleWifiReset(httpd_req_t *req);
   static esp_err_t handleStartConfigAP(httpd_req_t *req);
@@ -270,7 +271,29 @@ private:
                             const char *status = "400 Bad Request");
   static bool heapGuardOk(httpd_req_t *req, bool otherActive,
                                     const char *thisName, const char *otherName);
+  /** Reject handlers that reboot or tear down the server during OTA/save. */
+  bool rejectIfBusy(httpd_req_t *req) const;
   bool shouldEnableHttps() const;
+
+  // ------------------------------------------------------------------------
+  // Filesystem reader/maintenance gate for LittleFS OTA
+  // ------------------------------------------------------------------------
+  // Asset handlers are readers (HTTPD task); a LittleFS OTA sets maintenance,
+  // waits for readers to drain, then unmounts/erases the partition. Atomics
+  // only: no heap and no long lock held across HTTP requests.
+  bool acquireFsRead();
+  void releaseFsRead();
+  bool acquireFsMaintenance(uint32_t waitMs);
+  void releaseFsMaintenance();
+  struct FsReadGuard {
+    WebServerManager *manager = nullptr;
+    bool held = false;
+    explicit FsReadGuard(WebServerManager *m);
+    ~FsReadGuard();
+    bool ok() const { return held; }
+    FsReadGuard(const FsReadGuard &) = delete;
+    FsReadGuard &operator=(const FsReadGuard &) = delete;
+  };
 
   // ------------------------------------------------------------------------
   // Member Variables
@@ -320,6 +343,9 @@ private:
   std::atomic<uint32_t> m_lastRequestMs{0};
   // Save tasks currently running; see saveInProgress().
   std::atomic<int8_t> m_saveInFlight{0};
+  // LittleFS reader/maintenance gate; see acquireFsRead().
+  std::atomic<uint32_t> m_fsReaders{0};
+  std::atomic<bool> m_fsMaintenance{false};
   bool m_isInitialized{false};
 
   std::mutex m_authDigestMutex;

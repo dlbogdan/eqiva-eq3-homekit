@@ -92,9 +92,10 @@ private:
     std::unique_ptr<AuthSession> m_cachedSession;
     std::atomic<uint32_t> m_readerDataGeneration{0};
 
-    std::array<uint8_t, 18> m_ecpData;
+    void refreshEcpData();
+    std::array<uint8_t, 18> m_ecpData{};
 
-    ddk::Flow authFlow = ddk::Flow::Fast;
+    std::atomic<ddk::Flow> authFlow{ddk::Flow::Fast};
 
     static const char* TAG;
     AppEventLoop::SubscriptionHandle m_hk_event;

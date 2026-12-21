@@ -3,137 +3,46 @@
 	import {
 		getEqivaStatus,
 		eqivaPair,
-		eqivaPollInterval,
-		eqivaPersistentLink,
 		explainEqivaError,
 		type EqivaStatus
 	} from '$lib/services/eqiva';
 	import { decodeQrFromPhoto, QrImageError } from '$lib/utils/qrDecode';
 	import { describeKeyCard } from '$lib/utils/keyCard';
-	import { judgePollInterval, pollIntervalSaved, pollIntervalShown } from '$lib/utils/pollInterval';
 
 	let status = $state<EqivaStatus | null>(null);
 	let code = $state('');
 	let scanStage = $state<'idle' | 'reading'>('idle');
 	let busy = $state(false);
 	let message = $state('');
-	let failure = $state(false);
+	let messageKind = $state<'info' | 'success' | 'error'>('info');
 	let replaceConfirmed = $state(false);
 	let statusError = $state('');
-
-	// The poll interval is edited here, so it is kept here as text: the board's answer
-	// may lag a save by a refresh, and a number input fed from that answer can undo
-	// what was just typed.
-	let intervalText = $state('');
-	let intervalApplied = $state<number | null>(null);
-	let intervalBusy = $state(false);
-	let intervalError = $state('');
-
-	let persistentBusy = $state(false);
-	let persistentError = $state('');
-	let persistentSaved = $state('');
-	const persistentLink = $derived(status?.persistentLink ?? false);
 
 	const preview = $derived(code.trim() === '' ? null : describeKeyCard(code));
 	const registered = $derived(status?.registered ?? false);
 	const canRegister = $derived(
 		code.trim() !== '' && preview?.ok === true && !busy && (!registered || replaceConfirmed)
 	);
-	const interval = $derived(judgePollInterval(intervalText, intervalBusy));
-	const shownInterval = $derived(intervalApplied ?? status?.pollIntervalSec ?? null);
-	const intervalSaved = $derived(
-		intervalApplied === null ? '' : pollIntervalSaved(intervalApplied)
-	);
 
 	let timer: ReturnType<typeof setInterval> | undefined;
 	let deadline = 0;
 	let fileInput = $state<HTMLInputElement | undefined>();
 
-	function note(text: string, isError = false) {
+	function note(text: string, kind: 'info' | 'success' | 'error' = 'info') {
 		message = text;
-		failure = isError;
+		messageKind = kind;
 	}
 
-	async function refresh(): Promise<EqivaStatus | null> {
+	async function refresh(notify = true): Promise<EqivaStatus | null> {
 		try {
 			const next = await getEqivaStatus();
 			status = next;
 			statusError = '';
+			if (notify) window.dispatchEvent(new Event('eqiva:refresh'));
 			return next;
 		} catch (err) {
 			statusError = err instanceof Error ? err.message : 'Could not read the board status.';
 			return null;
-		}
-	}
-
-	/** Take the interval from the board the first time, then never fight the keyboard. */
-	function syncInterval() {
-		if (intervalApplied === null && intervalText === '' && status) {
-			intervalText = String(status.pollIntervalSec);
-		}
-	}
-
-	const persistentWarning =
-		"1. Battery drain: the lock's Bluetooth radio stays connected continuously, which will " +
-		'drain its batteries much faster.\n\n' +
-		'2. No phone-app backup: the lock accepts only one Bluetooth connection at a time. While ' +
-		'this board holds the link, the vendor phone app (and any other controller) cannot connect ' +
-		'to lock or unlock the door, so you cannot use the phone app as a backup.';
-
-	async function applyPersistentLink(enabled: boolean): Promise<boolean> {
-		if (persistentBusy) return false;
-		if (
-			enabled &&
-			!confirm(`Enable persistent Bluetooth link?\n\n${persistentWarning}\n\nEnable anyway?`)
-		) {
-			return false;
-		}
-		persistentBusy = true;
-		persistentError = '';
-		persistentSaved = '';
-		try {
-			const ack = await eqivaPersistentLink(enabled);
-			const applied = ack.persistentLink ?? enabled;
-			await refresh();
-			persistentSaved = applied
-				? 'Persistent link enabled. It will be used on the next lock session.'
-				: 'Persistent link disabled.';
-			return true;
-		} catch (err) {
-			persistentError =
-				err instanceof Error ? err.message : 'The board did not accept the persistent-link setting.';
-			return false;
-		} finally {
-			persistentBusy = false;
-		}
-	}
-
-	function handlePersistentChange(event: Event) {
-		const input = event.currentTarget as HTMLInputElement;
-		const wanted = input.checked;
-		void applyPersistentLink(wanted).then((ok) => {
-			if (!ok) input.checked = persistentLink;
-		});
-	}
-
-	async function applyInterval() {
-		if (intervalBusy || !interval.valid) {
-			return;
-		}
-		const wanted = interval.seconds;
-		if (shownInterval === wanted) {
-			return;
-		}
-		intervalBusy = true;
-		intervalError = '';
-		try {
-			const ack = await eqivaPollInterval(wanted);
-			intervalApplied = ack.pollIntervalSec ?? wanted;
-			await refresh();
-		} catch (err) {
-			intervalError = err instanceof Error ? err.message : 'The board did not accept the interval.';
-		} finally {
-			intervalBusy = false;
 		}
 	}
 
@@ -146,13 +55,13 @@
 			return;
 		}
 		scanStage = 'reading';
-		note('Looking for a QR code in that photo\u2026');
+		note('Looking for a QR code in that photo…');
 		try {
 			const result = await decodeQrFromPhoto(photo);
 			if (result.text === null) {
 				note(
 					'No QR code found in that photo. Fill the frame with the card, tap the screen to focus, and shoot again. You can also paste the code below.',
-					true
+					'error'
 				);
 				return;
 			}
@@ -160,13 +69,14 @@
 			const described = describeKeyCard(code);
 			if (described.ok) {
 				note(
-					`Read the Key Card: lock ${described.address}${described.serial ? `, serial ${described.serial}` : ''}.`
+					`Read the Key Card: lock ${described.address}${described.serial ? `, serial ${described.serial}` : ''}.`,
+					'success'
 				);
 			} else {
-				note(described.error ?? 'That code is not a Key Card payload.', true);
+				note(described.error ?? 'That code is not a Key Card payload.', 'error');
 			}
 		} catch (err) {
-			note(err instanceof QrImageError ? err.message : 'The photo could not be processed.', true);
+			note(err instanceof QrImageError ? err.message : 'The photo could not be processed.', 'error');
 		} finally {
 			scanStage = 'idle';
 		}
@@ -199,7 +109,7 @@
 				if (Date.now() > deadline) {
 					stopPolling();
 					busy = false;
-					note('Lost contact with the board while registering.', true);
+					note('Lost contact with the board while registering.', 'error');
 				}
 				return;
 			}
@@ -207,10 +117,10 @@
 				if (Date.now() > deadline) {
 					stopPolling();
 					busy = false;
-					note('The board has not confirmed the registration.', true);
+					note('The board has not confirmed the registration.', 'error');
 					return;
 				}
-				note(`Registering: ${describeStage(next)}\u2026`);
+				note(`Registering: ${describeStage(next)}…`);
 				return;
 			}
 			if (next.counters.jobsRun === baseJobs) {
@@ -218,7 +128,7 @@
 				if (Date.now() > deadline) {
 					stopPolling();
 					busy = false;
-					note('The worker never started the registration.', true);
+					note('The worker never started the registration.', 'error');
 				}
 				return;
 			}
@@ -234,27 +144,28 @@
 					replaceConfirmed = false;
 					note(
 						`Registered. The lock assigned user id ${next.userId ?? '?'}${next.address ? ` at ${next.address}` : ''}. ` +
-							`Session ${next.lastJob.timingsMs.total} ms.`
+							`Session ${next.lastJob.timingsMs.total} ms.`,
+						'success'
 					);
 					return;
 				}
 				if (next.lastJob.error !== 'ok') {
-					note(explainEqivaError(next.lastJob.error), true);
+					note(explainEqivaError(next.lastJob.error), 'error');
 					return;
 				}
 				note(
 					'The pairing session completed but the lock did not confirm the credential. Check the code against the card.',
-					true
+					'error'
 				);
 				return;
 			}
 			if (Date.now() > deadline) {
 				stopPolling();
 				busy = false;
-				note('The registration did not finish in time. The lock may have stopped advertising.', true);
+				note('The registration did not finish in time. The lock may have stopped advertising.', 'error');
 				return;
 			}
-			note(`Registering: ${describeStage(next)}\u2026`);
+			note(`Registering: ${describeStage(next)}…`);
 		}, 1500);
 	}
 
@@ -292,20 +203,19 @@
 		}
 		const baseJobs = status?.counters.jobsRun ?? 0;
 		busy = true;
-		failure = false;
-		note('Queuing the registration\u2026');
+		note('Queuing the registration…');
 		try {
 			const ack = await eqivaPair(code.trim(), undefined, replaceConfirmed);
 			if (!ack.success || ack.queued !== true) {
 				busy = false;
-				note(ack.message ?? ack.error ?? 'The board did not accept the code.', true);
+				note(ack.message ?? ack.error ?? 'The board did not accept the code.', 'error');
 				return;
 			}
 			note('Registration queued; the lock should be in pairing mode now.');
 			watchPairing(baseJobs);
 		} catch (err) {
 			busy = false;
-			note(err instanceof Error ? err.message : 'The registration request failed.', true);
+			note(err instanceof Error ? err.message : 'The registration request failed.', 'error');
 		}
 	}
 
@@ -313,13 +223,18 @@
 		// The page can be reloaded while the camera app owns the screen, which on
 		// iOS is common. The board holds the truth, so a fresh page picks the
 		// registration up instead of losing it.
-		void refresh().then((next) => {
-			syncInterval();
+		void refresh(false).then((next) => {
 			if (next && (next.pairingInProgress ?? next.pendingPairing)) {
 				busy = true;
 				watchPairing((next.counters?.jobsRun ?? 0) - 1);
 			}
 		});
+		const onExternalRefresh = () => void refresh(false);
+		window.addEventListener('eqiva:refresh', onExternalRefresh);
+		return () => {
+			window.removeEventListener('eqiva:refresh', onExternalRefresh);
+			stopPolling();
+		};
 	});
 
 	onDestroy(stopPolling);
@@ -327,20 +242,21 @@
 
 <div class="panel panel-pad flex flex-col gap-3.5">
 	<div>
-		<h3 class="panel-title">Register a lock</h3>
+		<h2 class="panel-title">Register a lock</h2>
 		<p class="panel-sub">
-			Scans the Key Card QR with the phone camera. Keep the board within a metre or two of the lock.
+			Scan the Key Card QR with the phone camera, within a metre or two of the lock.
 		</p>
 	</div>
 
 	{#if statusError}
-		<div class="alert alert-warning py-2 text-sm">
-			<span>{statusError}</span>
+		<div class="alert alert-warning py-2 text-sm" role="alert">
+			<span class="min-w-0 flex-1">{statusError}</span>
+			<button type="button" class="btn btn-sm shrink-0" onclick={() => refresh()}>Retry</button>
 		</div>
 	{:else if status === null}
-		<div class="text-sm text-muted">Reading the board status…</div>
+		<div class="text-sm text-muted" role="status">Reading the board status…</div>
 	{:else if status.pendingPairing}
-		<div class="alert alert-warning py-2 text-sm">
+		<div class="alert alert-warning py-2 text-sm" role="alert">
 			<span>Registration hasn&rsquo;t been confirmed by the lock.</span>
 		</div>
 	{:else if status.registered}
@@ -363,7 +279,7 @@
 
 	<ol class="list-decimal space-y-1 pl-5 text-[12.5px] text-muted">
 		<li>Hold the lock's button until it signals pairing mode.</li>
-		<li>Read the Key Card, then Register.</li>
+		<li>Scan the Key Card, then Register.</li>
 		<li>Wait about ten seconds; the lock beeps when it accepts.</li>
 	</ol>
 
@@ -402,11 +318,15 @@
 			placeholder="M001A221844E2K…"
 			bind:value={code}
 			disabled={busy}
+			autocomplete="off"
+			autocapitalize="characters"
+			{...{ autocorrect: 'off' }}
+			spellcheck="false"
 		></textarea>
 	</div>
 
 	{#if preview}
-		<div class="text-xs {preview.ok ? 'text-ok' : 'text-bad'} font-mono break-all">
+		<div class="text-xs {preview.ok ? 'text-ok' : 'text-bad'} font-mono break-all" role="status">
 			{preview.ok
 				? `lock ${preview.address}${preview.serial ? ` · serial ${preview.serial}` : ''}`
 				: preview.error}
@@ -428,115 +348,21 @@
 	</button>
 
 	{#if message}
-		<div class="alert {failure ? 'alert-error' : 'alert-success'} py-2 text-sm">
+		<div
+			class="alert {messageKind === 'error' ? 'alert-error' : messageKind === 'success' ? 'alert-success' : 'alert-info'} py-2 text-sm"
+			role={messageKind === 'error' ? 'alert' : 'status'}
+		>
 			<span>{message}</span>
 		</div>
 	{/if}
 
 	{#if status && status.lastJob.stage !== 'none'}
-		<div class="font-mono text-[10px] leading-relaxed text-muted break-all">
-			last job: {status.lastJob.stage}/{status.lastJob.error} &middot; {status.lastJob.timingsMs.total} ms
-			{status.lastJob.bleRssi !== undefined ? `· ${status.lastJob.bleRssi} dBm` : ''}
-		</div>
+		<details class="subpanel">
+			<summary class="text-xs font-semibold text-muted">Pairing diagnostics</summary>
+			<div class="mt-2 font-mono text-xs leading-relaxed text-muted break-all">
+				last job: {status.lastJob.stage}/{status.lastJob.error} &middot; {status.lastJob.timingsMs.total} ms
+				{status.lastJob.bleRssi !== undefined ? `· ${status.lastJob.bleRssi} dBm` : ''}
+			</div>
+		</details>
 	{/if}
 </div>
-
-{#if status?.registered}
-	<div class="panel panel-pad flex flex-col gap-3.5">
-		<div>
-			<h3 class="panel-title">Reading the lock on its own</h3>
-			<p class="panel-sub">
-				How often the board wakes the lock to read its position. This never moves the
-				bolt; it only costs the lock a session of about 3 seconds of radio.
-			</p>
-		</div>
-		<div class="field w-full max-w-xs">
-			<label class="field-label" for="eqiva-poll">Poll every (seconds, 0 = never)</label>
-			<input
-				id="eqiva-poll"
-				type="text"
-				inputmode="numeric"
-				class="input input-sm font-mono"
-				bind:value={intervalText}
-				disabled={intervalBusy}
-				onkeydown={(e) => e.key === 'Enter' && applyInterval()}
-			/>
-			<div class="flex justify-between gap-3 text-[11px]">
-				<span class={interval.valid ? 'text-muted' : 'text-bad'}>{interval.note}</span>
-				<span class="text-muted">{pollIntervalShown(shownInterval)}</span>
-			</div>
-		</div>
-		<div class="flex flex-wrap gap-2">
-			<button
-				type="button"
-				class="btn btn-sm btn-primary"
-				disabled={intervalBusy || !interval.valid || shownInterval === interval.seconds}
-				onclick={applyInterval}
-			>
-				Apply
-			</button>
-			{#each [0, 300, 3600] as preset (preset)}
-				<button
-					type="button"
-					class="btn btn-sm btn-ghost"
-					disabled={intervalBusy}
-					onclick={() => {
-						intervalText = String(preset);
-						void applyInterval();
-					}}
-				>
-					{preset === 0 ? 'Off' : preset === 300 ? '5 min' : '1 h'}
-				</button>
-			{/each}
-		</div>
-		{#if intervalError}
-			<div class="alert alert-error py-2 text-sm">
-				<span>{intervalError}</span>
-			</div>
-		{:else if intervalSaved}
-			<p class="text-xs text-ok">{intervalSaved}</p>
-		{/if}
-	</div>
-{/if}
-
-{#if status?.registered}
-	<div class="panel panel-pad flex flex-col gap-3.5">
-		<div>
-			<h3 class="panel-title">Persistent Bluetooth link</h3>
-			<p class="panel-sub">
-				Keep the Bluetooth link open between jobs so status reads and commands skip connecting.
-				Off by default; takes effect on the next lock session.
-			</p>
-		</div>
-		<div class="alert alert-warning flex-col items-start gap-2 py-2 text-sm" role="alert">
-			<span>
-				<strong>Battery drain:</strong> the lock&rsquo;s radio stays connected continuously, which
-				significantly shortens the batteries&rsquo; life.
-			</span>
-			<span>
-				<strong>No phone-app backup:</strong> the lock accepts only one Bluetooth connection at a
-				time. While this board holds the link, the vendor phone app (and any other controller)
-				cannot connect to control the door.
-			</span>
-		</div>
-		<label class="flex cursor-pointer items-center gap-3">
-			<input
-				type="checkbox"
-				class="switch"
-				checked={persistentLink}
-				disabled={persistentBusy}
-				onchange={handlePersistentChange}
-			/>
-			<span class="text-sm">
-				{persistentLink ? 'Persistent link enabled' : 'Persistent link disabled'}
-			</span>
-		</label>
-		{#if persistentError}
-			<div class="alert alert-error py-2 text-sm">
-				<span>{persistentError}</span>
-			</div>
-		{:else if persistentSaved}
-			<p class="text-xs text-ok">{persistentSaved}</p>
-		{/if}
-	</div>
-{/if}

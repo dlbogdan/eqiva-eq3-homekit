@@ -3,6 +3,7 @@
 	import { CertificateType } from '$lib/types/api';
 	import { deleteCertificate, getCertificateStatus, uploadCertificate } from '$lib/services/api';
 	import { notifications } from '$lib/stores/notifications.svelte.js';
+	import { confirm } from '$lib/stores/confirm.svelte';
 	import { SvelteDate } from 'svelte/reactivity';
 	import { onMount } from 'svelte';
 
@@ -29,7 +30,8 @@
 	let selectedKeyFile: File | null = $state(null);
 	let selectedCaFile: File | null = $state(null);
 	let isUploading = $state(false);
-	let isDeleting = $state(false);
+	let deleting = $state<'' | 'cert' | 'ca'>('');
+	let statusLoading = $state(true);
 	let certInputRef: HTMLInputElement | null = $state(null);
 	let keyInputRef: HTMLInputElement | null = $state(null);
 	let caInputRef: HTMLInputElement | null = $state(null);
@@ -44,6 +46,7 @@
 	const keyInfo = $derived(certStatus?.[keyType as keyof CertificatesStatus] as any);
 
 	const fetchCertificateStatus = async () => {
+		statusLoading = true;
 		try {
 			const response = await getCertificateStatus();
 			if (response.success && response.data) {
@@ -51,6 +54,8 @@
 			}
 		} catch (e) {
 			console.error('Error fetching certificate status:', e);
+		} finally {
+			statusLoading = false;
 		}
 	};
 	onMount(() => {
@@ -133,19 +138,17 @@
 	let uploadProgress = $state<{ [key: string]: number }>({ cert: 0, key: 0, ca: 0 });
 
 	async function handleUpload() {
-		if (mode === 'mqtt') {
-			if (!selectedCaFile) {
-				notifications.addError('Please select a CA certificate file for server verification');
-				return;
-			}
-			if (selectedCertFile && !selectedKeyFile) {
-				notifications.addError('Please select a private key file to match the client certificate');
-				return;
-			}
-			if (selectedKeyFile && !selectedCertFile) {
-				notifications.addError('Please select a client certificate file to match the private key');
-				return;
-			}
+		if (mode === 'mqtt' && !selectedCaFile) {
+			notifications.addError('Please select a CA certificate file for server verification');
+			return;
+		}
+		if (selectedCertFile && !selectedKeyFile) {
+			notifications.addError('Please select the private key that matches this certificate');
+			return;
+		}
+		if (selectedKeyFile && !selectedCertFile) {
+			notifications.addError('Please select the certificate that matches this private key');
+			return;
 		}
 
 		isUploading = true;
@@ -203,18 +206,20 @@
 		}
 	}
 
-	async function handleDelete(type: string) {
-		if (type !== 'cert' && type !== 'ca')
-			console.error(`invalid handleDelete call with type "${type}"`);
-		if (
-			!confirm(
-				`This will delete the ${type == 'cert' ? 'certificate, private key' : 'CA certificate'}. Continue?`
-			)
-		) {
-			return;
-		}
+	async function handleDelete(type: 'cert' | 'ca') {
+		if (deleting) return;
+		const ok = await confirm({
+			title: type === 'cert' ? 'Delete certificate and key?' : 'Delete CA certificate?',
+			message:
+				type === 'cert'
+					? `Removes the ${mode === 'https' ? 'server' : 'client'} certificate and private key.`
+					: 'Removes the CA certificate.',
+			confirmLabel: 'Delete',
+			danger: true
+		});
+		if (!ok) return;
 
-		isDeleting = true;
+		deleting = type;
 		try {
 			if (type === 'cert') {
 				const certResult = await deleteCertificate(certType);
@@ -227,23 +232,23 @@
 					notifications.addError(keyResult.error);
 					return;
 				}
-			} else if (type === 'ca') {
-				if (caType !== undefined) {
-					const caResult = await deleteCertificate(caType);
-					if (!caResult.success) {
-						notifications.addError(caResult.error);
-						return;
-					}
+			} else if (caType !== undefined) {
+				const caResult = await deleteCertificate(caType);
+				if (!caResult.success) {
+					notifications.addError(caResult.error);
+					return;
 				}
 			}
 
-			notifications.addSuccess(`Certificate ${type == 'cert' ? 'and keys' : ''} deleted.`);
+			notifications.addSuccess(
+				type === 'cert' ? 'Certificate and private key deleted.' : 'CA certificate deleted.'
+			);
 			await fetchCertificateStatus();
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			notifications.addError(`Delete failed: ${message}`);
 		} finally {
-			isDeleting = false;
+			deleting = '';
 		}
 	}
 
@@ -258,8 +263,13 @@
 
 <div class="space-y-3">
 	<!-- Certificate Status Display -->
-	<div class="subpanel space-y-3">
-		{#if certInfo}
+	<div class="subpanel space-y-3" aria-live="polite">
+		{#if statusLoading && !certStatus}
+			<p class="flex items-center gap-2 text-xs text-muted" role="status">
+				<span class="loading-spinner loading-xs"></span>
+				Loading certificate status…
+			</p>
+		{:else if certInfo}
 			<div class="space-y-2">
 				<div class="flex items-center justify-between gap-2">
 					<div class="flex items-center gap-2">
@@ -270,16 +280,16 @@
 					<button
 						type="button"
 						class="btn btn-sm btn-danger"
-						disabled={isDeleting}
-						onclick={async () => handleDelete('cert')}
+						disabled={deleting !== '' || isUploading}
+						onclick={() => handleDelete('cert')}
 					>
-						{#if isDeleting}
+						{#if deleting === 'cert'}
 							<span class="loading-spinner loading-xs"></span>
 						{/if}
-						Delete
+						{deleting === 'cert' ? 'Deleting…' : mode === 'https' ? 'Delete certificate & key' : 'Delete client cert & key'}
 					</button>
 				</div>
-				<div class="space-y-1.5 text-[11px]">
+				<div class="space-y-1.5 text-[11.5px]">
 					{#if certInfo.issuer}
 						<div>
 							<div class="text-muted">Issuer</div>
@@ -317,10 +327,10 @@
 							<div class="text-muted">Key Type</div>
 							<div class="font-mono truncate">{keyInfo.keyType}</div>
 							{#if keyInfo.keyType === 'RSA'}
-								<div class="alert alert-warning mt-2">
+								<div class="alert alert-warning mt-2" role="status">
 									<div>
 										<p class="text-xs font-semibold">Switch to EC if possible</p>
-										<p class="text-[11px] text-muted">
+										<p class="text-[11.5px] text-muted">
 											RSA is computationally intensive and significantly slows down requests processing times
 										</p>
 									</div>
@@ -338,7 +348,7 @@
 				</div>
 			</div>
 		{:else}
-			<p class="text-xs italic text-muted">No certificate information available</p>
+			<p class="text-xs text-muted">No certificate uploaded yet.</p>
 		{/if}
 
 		{#if caCertInfo}
@@ -348,16 +358,16 @@
 					<button
 						type="button"
 						class="btn btn-sm btn-danger"
-						disabled={isDeleting}
-						onclick={async () => handleDelete('ca')}
+						disabled={deleting !== '' || isUploading}
+						onclick={() => handleDelete('ca')}
 					>
-						{#if isDeleting}
+						{#if deleting === 'ca'}
 							<span class="loading-spinner loading-xs"></span>
 						{/if}
-						Delete
+						{deleting === 'ca' ? 'Deleting…' : 'Delete CA certificate'}
 					</button>
 				</div>
-				<div class="mt-2 space-y-1.5 text-[11px]">
+				<div class="mt-2 space-y-1.5 text-[11.5px]">
 					{#if caCertInfo.issuer}
 						<div>
 							<div class="text-muted">Issuer</div>
@@ -397,30 +407,30 @@
 
 	<!-- Warning Messages -->
 	{#if isExpired}
-		<div class="alert alert-error text-xs">Certificate has expired! Please upload a new certificate.</div>
+		<div class="alert alert-error text-xs" role="alert">Certificate has expired. Upload a new certificate.</div>
 	{:else if isExpiringSoon}
-		<div class="alert alert-warning text-xs">Certificate expires soon. Consider renewing.</div>
+		<div class="alert alert-warning text-xs" role="status">Certificate expires within 30 days. Consider renewing it.</div>
 	{/if}
 	{#if isCaExpired}
-		<div class="alert alert-error text-xs">CA certificate has expired! Please upload a new CA certificate.</div>
+		<div class="alert alert-error text-xs" role="alert">CA certificate has expired. Upload a new CA certificate.</div>
 	{:else if isCaExpiringSoon}
-		<div class="alert alert-warning text-xs">CA certificate expires soon. Consider renewing.</div>
+		<div class="alert alert-warning text-xs" role="status">CA certificate expires within 30 days. Consider renewing it.</div>
 	{/if}
 
 	<!-- File Upload Section -->
 	<div class="subpanel space-y-3">
-		<h4 class="text-sm font-semibold">Upload Certificate</h4>
+		<h3 class="text-sm font-semibold">Upload Certificate</h3>
 		<div class="rounded-lg border-l-4 border-info bg-infosoft p-3">
 			<p class="text-xs font-semibold">Certificate Requirements</p>
-			<ul class="mt-1 list-inside list-disc space-y-0.5 text-[11px] text-muted">
+			<ul class="mt-1 list-inside list-disc space-y-0.5 text-[11.5px] text-muted">
 				<li>Must be in PEM format</li>
 				<li>Supported keys: RSA (2048+ bits) and SECP256R1 (P-256)</li>
 				{#if mode === 'mqtt'}
-					<li><strong>CA certificate</strong> is required for verifying the MQTT broker's identity</li>
-					<li><strong>Client certificate + key</strong> are only needed for mutual TLS (mTLS) authentication</li>
+					<li><strong>CA certificate</strong> verifies the MQTT broker</li>
+					<li><strong>Client certificate + key</strong> only for mutual TLS (mTLS)</li>
 				{:else}
-					<li><strong>Server certificate + private key</strong> are required for HTTPS operation</li>
-					<li><strong>CA certificate</strong> is only needed if requiring client certificate validation (mTLS)</li>
+					<li><strong>Server certificate + private key</strong> are required for HTTPS</li>
+					<li><strong>CA certificate</strong> only for client certificate validation (mTLS)</li>
 				{/if}
 			</ul>
 		</div>
@@ -444,6 +454,7 @@
 						<button
 							type="button"
 							class="btn btn-sm shrink-0"
+							disabled={isUploading}
 							onclick={() => {
 								selectedCertFile = null;
 								certInputRef!.value = '';
@@ -452,7 +463,7 @@
 					{/if}
 				</div>
 				{#if uploadProgress.cert > 0}
-					<progress class="h-1.5 w-full" value={uploadProgress.cert} max="100"></progress>
+					<progress class="h-1.5 w-full" value={uploadProgress.cert} max="100" aria-label="Certificate upload progress"></progress>
 				{/if}
 			</div>
 
@@ -474,6 +485,7 @@
 						<button
 							type="button"
 							class="btn btn-sm shrink-0"
+							disabled={isUploading}
 							onclick={() => {
 								selectedKeyFile = null;
 								keyInputRef!.value = '';
@@ -482,7 +494,7 @@
 					{/if}
 				</div>
 				{#if uploadProgress.key > 0}
-					<progress class="h-1.5 w-full" value={uploadProgress.key} max="100"></progress>
+					<progress class="h-1.5 w-full" value={uploadProgress.key} max="100" aria-label="Private key upload progress"></progress>
 				{/if}
 			</div>
 		</div>
@@ -503,6 +515,7 @@
 					<button
 						type="button"
 						class="btn btn-sm shrink-0"
+						disabled={isUploading}
 						onclick={() => {
 							selectedCaFile = null;
 							caInputRef!.value = '';
@@ -511,7 +524,7 @@
 				{/if}
 			</div>
 			{#if uploadProgress.ca > 0}
-				<progress class="h-1.5 w-full" value={uploadProgress.ca} max="100"></progress>
+				<progress class="h-1.5 w-full" value={uploadProgress.ca} max="100" aria-label="CA certificate upload progress"></progress>
 			{/if}
 		</div>
 
@@ -524,7 +537,7 @@
 		>
 			{#if isUploading}
 				<span class="loading-spinner loading-xs"></span>
-				Uploading...
+				Uploading…
 			{:else}
 				Upload
 			{/if}

@@ -435,7 +435,8 @@ public:
         result.error = ErrorCode::LocalAbort;
         break;
       }
-      if (!m_persistent.load() || !linkUp()) {
+      const bool sameLinkAddress = m_hasLinkAddress && m_linkAddress == address.bytes;
+      if (!m_persistent.load() || !linkUp() || !sameLinkAddress) {
         // One GAP connect procedure both listens for the lock's advertisement and
         // initiates the link. The old flow scanned until it heard the lock, then
         // cancelled the scan and asked for a fresh connect - which on this lock waits
@@ -452,6 +453,8 @@ public:
         panicbox_set_phase(PANICBOX_PHASE_CONNECT);
         if (connectPeer(address, budget.connectMs)) {
           result.timings.connectMs = elapsedMs(connectStart);
+          m_linkAddress = address.bytes;
+          m_hasLinkAddress = true;
           ESP_LOGI(TAG, "connected (%" PRIu32 " ms)", result.timings.connectMs);
         } else if (abortRequested()) {
           failure = Stage::Local;
@@ -621,6 +624,12 @@ public:
     dropLink();
   }
 
+  void dropLinkNow() {
+    m_dropLinkRequested.store(false);
+    dropLink();
+    clearLink();
+  }
+
   bool persistent() const {
     return m_persistent.load();
   }
@@ -788,6 +797,8 @@ private:
     m_cccdHandle.store(0);
     m_serviceFound.store(false);
     m_disconnectSeen.store(false);
+    m_hasLinkAddress = false;
+    m_linkAddress.fill(0);
   }
 
   bool loadCachedGatt(const Address &address) {
@@ -1655,6 +1666,10 @@ private:
   std::atomic<uint16_t> m_notifyHandle{0};
   std::atomic<uint16_t> m_cccdHandle{0};
   std::atomic<bool> m_writeWithResponse{true};
+  // Address of the currently held persistent link (worker-only). A persistent
+  // link may only be reused for the same lock address.
+  bool m_hasLinkAddress = false;
+  std::array<uint8_t, 6> m_linkAddress{};
   // Per-boot GATT characteristic map, keyed by lock address; survives the link
   // deliberately so the next connection can skip service/characteristic discovery.
   bool m_hasCachedGatt = false;
@@ -1929,6 +1944,10 @@ bool Runner::linkUp() const {
 
 void Runner::processPendingLinkDrop() {
   m_impl->processPendingLinkDrop();
+}
+
+void Runner::dropHeldLink() {
+  m_impl->dropLinkNow();
 }
 
 }  // namespace ble

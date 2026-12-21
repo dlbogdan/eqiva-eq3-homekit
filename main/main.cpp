@@ -647,12 +647,15 @@ static void start_setup_ap(void *)
     WiFi.mode(WIFI_AP);
   }
   if (!WiFi.softAP(macStr.c_str(), misc.accessPointPassword.c_str(), apChannel, false, 4)) {
-    ESP_LOGE("Main", "Could not start setup access point %s", macStr.c_str());
+    // The normal station services were already stopped above. Restoring them
+    // here would race the half-configured Wi-Fi mode and leave pollHS false,
+    // so restart into a known-good boot instead of leaving the board mute.
+    ESP_LOGE("Main", "Could not start setup access point %s; restarting to recover", macStr.c_str());
     apStartInProgress.store(false);
-    // Nothing is up, so the recovery watchdog is allowed to ask again on a later
-    // tick. Leaving s_portalUp set here would retire the feature for the boot.
     s_portalUp.store(false);
     s_recoveryPortal.store(false);
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    esp_restart();
     vTaskDelete(nullptr);
     return;
   }

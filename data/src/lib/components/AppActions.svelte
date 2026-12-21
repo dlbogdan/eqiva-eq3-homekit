@@ -2,6 +2,8 @@
 	import { saveConfig } from '$lib/services/api';
 	import type { ActionsConfig } from '$lib/types/api';
 	import { diff } from '$lib/utils/objDiff';
+	import { setPageDirty } from '$lib/stores/dirtyGuard.svelte';
+	import RouteError from './RouteError.svelte';
 	import SaveBar from './SaveBar.svelte';
 
 	let {
@@ -19,8 +21,19 @@
 			Object.keys(diff($state.snapshot(baseline), $state.snapshot(config))).length > 0
 	);
 
+	$effect(() => {
+		setPageDirty(dirty);
+		return () => setPageDirty(false);
+	});
+
 	const rgb = (color: [number, number][] | undefined) =>
 		`rgb(${color?.[0]?.[1] ?? 0}, ${color?.[1]?.[1] ?? 0}, ${color?.[2]?.[1] ?? 0})`;
+
+	const hex = (color: [number, number][] | undefined) =>
+		'#' +
+		[0, 1, 2]
+			.map((i) => (color?.[i]?.[1] ?? 0).toString(16).padStart(2, '0'))
+			.join('');
 
 	async function saveActionsConfig(e: Event) {
 		e.preventDefault();
@@ -47,19 +60,19 @@
 	<div class="page-head">
 		<div>
 			<h1 class="page-title">Indicators &amp; Triggers</h1>
-			<p class="page-sub">Hardware outputs that react to HomeKey, NFC tag, and lock-state events.</p>
+			<p class="page-sub">Outputs that react to HomeKey, NFC tag, and lock-state events.</p>
 		</div>
 	</div>
 
 	{#if !actions && error}
-		<div class="alert alert-error"><span>Error: {error}</span></div>
+		<RouteError {error} />
 	{:else if actions}
 		<form onsubmit={saveActionsConfig} class="space-y-4">
 			<!-- NeoPixel status LED -->
 			<div class="panel panel-pad space-y-4">
 				<div>
 					<h2 class="panel-title">NeoPixel status LED</h2>
-					<p class="panel-sub">A single addressable LED for visual feedback.</p>
+					<p class="panel-sub">One addressable LED for visual feedback.</p>
 				</div>
 
 				<div class="grid gap-4 md:grid-cols-2">
@@ -91,7 +104,10 @@
 					<div class="subpanel space-y-3">
 						<div class="flex items-center justify-between gap-2">
 							<h3 class="text-xs font-semibold">Auth Success</h3>
-							<span class="size-4 rounded border border-line" style="background:{rgb(config.neopixelSuccessColor)}"></span>
+							<span class="flex items-center gap-1.5">
+								<span class="font-mono text-[11.5px] text-muted">{hex(config.neopixelSuccessColor)}</span>
+								<span class="size-5 rounded border border-line" style="background:{rgb(config.neopixelSuccessColor)}"></span>
+							</span>
 						</div>
 						<div class="field">
 							<label class="field-label" for="pixel-success-ms">Timeout (ms)</label>
@@ -99,15 +115,15 @@
 						</div>
 						<div class="grid grid-cols-3 gap-2">
 							<div class="field">
-								<label class="field-label text-[11px]" for="pixel-success-r">R</label>
+								<label class="field-label text-xs" for="pixel-success-r">R</label>
 								<input id="pixel-success-r" type="number" min="0" max="255" bind:value={config.neopixelSuccessColor[0][1]} placeholder="255" class="input" />
 							</div>
 							<div class="field">
-								<label class="field-label text-[11px]" for="pixel-success-g">G</label>
+								<label class="field-label text-xs" for="pixel-success-g">G</label>
 								<input id="pixel-success-g" type="number" min="0" max="255" bind:value={config.neopixelSuccessColor[1][1]} placeholder="255" class="input" />
 							</div>
 							<div class="field">
-								<label class="field-label text-[11px]" for="pixel-success-b">B</label>
+								<label class="field-label text-xs" for="pixel-success-b">B</label>
 								<input id="pixel-success-b" type="number" min="0" max="255" bind:value={config.neopixelSuccessColor[2][1]} placeholder="255" class="input" />
 							</div>
 						</div>
@@ -117,7 +133,10 @@
 					<div class="subpanel space-y-3">
 						<div class="flex items-center justify-between gap-2">
 							<h3 class="text-xs font-semibold">Auth Failure</h3>
-							<span class="size-4 rounded border border-line" style="background:{rgb(config.neopixelFailureColor)}"></span>
+							<span class="flex items-center gap-1.5">
+								<span class="font-mono text-[11.5px] text-muted">{hex(config.neopixelFailureColor)}</span>
+								<span class="size-5 rounded border border-line" style="background:{rgb(config.neopixelFailureColor)}"></span>
+							</span>
 						</div>
 						<div class="field">
 							<label class="field-label" for="pixel-fail-ms">Timeout (ms)</label>
@@ -125,15 +144,15 @@
 						</div>
 						<div class="grid grid-cols-3 gap-2">
 							<div class="field">
-								<label class="field-label text-[11px]" for="pixel-fail-r">R</label>
+								<label class="field-label text-xs" for="pixel-fail-r">R</label>
 								<input id="pixel-fail-r" type="number" min="0" max="255" bind:value={config.neopixelFailureColor[0][1]} placeholder="255" class="input" />
 							</div>
 							<div class="field">
-								<label class="field-label text-[11px]" for="pixel-fail-g">G</label>
+								<label class="field-label text-xs" for="pixel-fail-g">G</label>
 								<input id="pixel-fail-g" type="number" min="0" max="255" bind:value={config.neopixelFailureColor[1][1]} placeholder="255" class="input" />
 							</div>
 							<div class="field">
-								<label class="field-label text-[11px]" for="pixel-fail-b">B</label>
+								<label class="field-label text-xs" for="pixel-fail-b">B</label>
 								<input id="pixel-fail-b" type="number" min="0" max="255" bind:value={config.neopixelFailureColor[2][1]} placeholder="255" class="input" />
 							</div>
 						</div>
@@ -143,7 +162,10 @@
 					<div class="subpanel space-y-3">
 						<div class="flex items-center justify-between gap-2">
 							<h3 class="text-xs font-semibold">NFC Tag Event</h3>
-							<span class="size-4 rounded border border-line" style="background:{rgb(config.neopixelTagEventColor)}"></span>
+							<span class="flex items-center gap-1.5">
+								<span class="font-mono text-[11.5px] text-muted">{hex(config.neopixelTagEventColor)}</span>
+								<span class="size-5 rounded border border-line" style="background:{rgb(config.neopixelTagEventColor)}"></span>
+							</span>
 						</div>
 						<div class="field">
 							<label class="field-label" for="pixel-tag-ms">Timeout (ms)</label>
@@ -151,15 +173,15 @@
 						</div>
 						<div class="grid grid-cols-3 gap-2">
 							<div class="field">
-								<label class="field-label text-[11px]" for="pixel-tag-r">R</label>
+								<label class="field-label text-xs" for="pixel-tag-r">R</label>
 								<input id="pixel-tag-r" type="number" min="0" max="255" bind:value={config.neopixelTagEventColor[0][1]} placeholder="255" class="input" />
 							</div>
 							<div class="field">
-								<label class="field-label text-[11px]" for="pixel-tag-g">G</label>
+								<label class="field-label text-xs" for="pixel-tag-g">G</label>
 								<input id="pixel-tag-g" type="number" min="0" max="255" bind:value={config.neopixelTagEventColor[1][1]} placeholder="255" class="input" />
 							</div>
 							<div class="field">
-								<label class="field-label text-[11px]" for="pixel-tag-b">B</label>
+								<label class="field-label text-xs" for="pixel-tag-b">B</label>
 								<input id="pixel-tag-b" type="number" min="0" max="255" bind:value={config.neopixelTagEventColor[2][1]} placeholder="255" class="input" />
 							</div>
 						</div>

@@ -7,5 +7,10 @@ const app = mount(App, {
 });
 
 document.getElementById('startup')?.remove();
+const url = new URL(location.href);
+if (url.searchParams.has('loadRetry')) {
+  url.searchParams.delete('loadRetry');
+  history.replaceState(history.state, '', url.pathname + url.search + url.hash);
+}
 
 export default app;

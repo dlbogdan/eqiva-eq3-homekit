@@ -14,7 +14,9 @@ Welcome to the control center of your HomeKey-ESP32! This guide will walk you th
 
 ## 1. Accessing the Web Interface
 
-After you've successfully flashed the firmware and completed the initial setup (connecting to the setup Wi-Fi AP and configuring your home network), you can access the web interface by navigating to your device's IP address in your web browser. If you're unsure of the IP address, check your router's connected devices list, or try accessing using the following hostname format `<Serial Number>.local` (replace `<Serial Number>` with the Serial Number seen in the Home App, e.g. `HK-A1B2C3D4.local`).
+After you've successfully flashed the firmware and completed the initial setup (connecting to the setup Wi-Fi AP and configuring your home network), you can access the web interface by navigating to your device's IP address in your web browser. If you're unsure of the IP address, check your router's connected devices list, or try accessing using `<sanitized device name>.local` (spaces and unsupported characters in the Device Name are replaced with hyphens, e.g. `Front Door` becomes `Front-Door.local`; the default is `HK-A1B2C3D4.local`).
+
+The **Device Name** is set once under **Settings → Network** and is shared by Apple Home, the web interface, Home Assistant's device name, and the mDNS/DHCP hostname (spaces and unsupported characters are replaced with hyphens automatically for the hostname). MQTT client IDs and topic names stay on their stable MAC-based defaults when the device name changes. **Settings → Maintenance** also has **Factory defaults**, which erases all saved settings and credentials and restarts into setup mode while keeping the firmware and web interface.
 
 The web interface is built using a lightweight Svelte 5 single-page architecture (utilizing `sv-router` / `svelte-router` for client-side navigation instead of a full framework overhead).
 
@@ -121,7 +123,7 @@ Below Quick Actions, settings are structured into three intuitive tabs: **HomeKi
 
 Configure HomeKit device identity and authentication behavior.
 
-*   **Device Name:** Name of your HomeKit accessory as seen in the Apple Home app (e.g., `HK`).
+*   **Device Name:** Shown read-only here; set the unified name under **Settings → Network** so it applies to Apple Home, hostname, and MQTT.
 *   **Setup Code:** 8-digit HomeKit pairing setup code (default: `46637726`).
 *   **Always Lock on HomeKey:** Forces the device into a Locked state whenever a valid HomeKey is tapped, regardless of its current lock state.
 *   **Always Unlock on HomeKey:** Forces the device into an Unlocked state whenever a valid HomeKey is tapped, regardless of its current lock state.

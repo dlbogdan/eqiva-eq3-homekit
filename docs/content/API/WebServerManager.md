@@ -94,6 +94,7 @@ These endpoints are available when the device is in Access Point configuration m
 ### System Actions
 
 *   `POST /reboot_device`: Reboots the device.
+*   `POST /factory_reset`: Erases the NVS partition (all settings, Wi-Fi credentials, HomeKit pairing, certificates, reader data, access codes and lock records) and restarts into setup mode. Firmware and the web interface stay installed.
 *   `GET /reset_hk_pair`: Erases all HomeKit pairings and reader data, then reboots.
 *   `GET /reset_wifi_cred`: Erases saved Wi-Fi credentials and reboots.
 *   `GET /start_config_ap`: Stops the web server and puts the device into Wi-Fi Access Point mode for configuration.

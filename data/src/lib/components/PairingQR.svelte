@@ -1,5 +1,5 @@
 <script lang="ts">
-	import qrcode from 'qrcode-generator';
+	import { qrSvg } from '$lib/utils/qr';
 
 	interface Props {
 		/** 8-digit HomeKit setup code, e.g. "46637726". */
@@ -41,18 +41,10 @@
 		}
 		encoded = encoded.padStart(9, '0');
 
-		return `X-HM://${encoded}${setupId}`;
+		return `X-HM://${encoded}${setupId.toUpperCase()}`;
 	});
 
-	const svg = $derived.by(() => {
-		if (!payloadUri) return null;
-		// Type 0 = auto-size. 'M' error correction matches what Apple's own
-		// setup labels use.
-		const qr = qrcode(0, 'M');
-		qr.addData(payloadUri);
-		qr.make();
-		return qr.createSvgTag({ cellSize: 4, margin: 4, scalable: true });
-	});
+	const svg = $derived(payloadUri ? qrSvg(payloadUri) : null);
 
 	const formattedCode = $derived.by(() => {
 		const d = (setupCode ?? '').replace(/\D/g, '');
@@ -71,13 +63,13 @@
 				{@html svg}
 			</div>
 			<div class="text-center sm:text-left">
-				<p class="mb-1 text-[11px] text-muted">Setup code</p>
+				<p class="mb-1 text-xs text-muted">Setup code</p>
 				<p class="mb-2 font-mono text-2xl tracking-wider">{formattedCode}</p>
-				<p class="text-[11px] leading-relaxed text-muted">
+				<p class="text-xs leading-relaxed text-muted">
 					Scan with the Home app, or enter the code manually via
 					<span class="whitespace-nowrap">Add Accessory &rarr; More options</span>.
 				</p>
-				<p class="mt-2 font-mono text-[10px] break-all text-muted">{payloadUri}</p>
+				<p class="mt-2 font-mono text-[11.5px] break-all text-muted">{payloadUri}</p>
 			</div>
 		</div>
 	{:else}

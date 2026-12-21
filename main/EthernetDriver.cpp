@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 
+#include "DeviceIdentity.hpp"
 #include "esp_log.h"
 #include "eth_structs.hpp"
 #include "app_event_loop.hpp"
@@ -15,26 +16,30 @@ const char* TAG = "EthernetDriver";
 
 std::atomic<bool> s_started{false};
 std::atomic<bool> s_bringUpFailed{false};
+std::string s_hostname;
 
 /**
  * @brief Handle Arduino ethernet events, update hostname, and republish on the app event bus.
  *
- * ETH_START sets the hostname from the MAC. Every state change is logged and
- * mirrored onto ETH_APP_EVENT so other components (e.g. captive-portal
- * provisioning) can wait for link/IP without polling the driver.
+ * ETH_START sets the hostname derived from the configured device name. Every
+ * state change is logged and mirrored onto ETH_APP_EVENT so other components
+ * (e.g. captive-portal provisioning) can wait for link/IP without polling the
+ * driver.
  *
  * @param event The Arduino ethernet event identifier.
  * @param info  Event-specific data; provides the netif descriptor for GOT_IP logging.
  */
 void ethEventHandler(arduino_event_id_t event, arduino_event_info_t info) {
   uint8_t mac[6] = { 0, 0, 0, 0, 0, 0 };
-  std::string macStr;
   switch (event) {
     case ARDUINO_EVENT_ETH_START:
       ESP_LOGI(TAG, "ETH Started");
       ETH.macAddress(mac);
-      macStr = fmt::format("ESP32_{:02X}{:02X}{:02X}", mac[0], mac[1], mac[2]);
-      ETH.setHostname(macStr.c_str());
+      if (s_hostname.empty()) {
+        s_hostname = fmt::format("ESP32_{:02X}{:02X}{:02X}", mac[0], mac[1], mac[2]);
+      }
+      ESP_LOGI(TAG, "Setting Ethernet hostname to '%s'", s_hostname.c_str());
+      ETH.setHostname(s_hostname.c_str());
       AppEventLoop::publish(ETH_APP_EVENT, ETH_STARTED, nullptr, 0);
       break;
     case ARDUINO_EVENT_ETH_CONNECTED:
@@ -80,6 +85,7 @@ bool start(const espConfig::misc_config_t& config) {
   }
 
   ESP_LOGI(TAG, "Ethernet is enabled. Initializing...");
+  s_hostname = device_identity::identifierOrFallback(config.deviceName, default_device_identifier());
 
   spi_host_device_t spiHost = SPI2_HOST;
   if (config.ethSpiBus < static_cast<unsigned char>(SPI_HOST_MAX)) {

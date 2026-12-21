@@ -1,13 +1,14 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { getCurrentTheme, toggleTheme, initTheme, logoSrc } from '$lib/stores/theme.svelte.js';
-	import { websocketState } from '$lib/stores/websocket.svelte';
+	import { getCurrentTheme, toggleTheme, initTheme } from '$lib/stores/theme.svelte.js';
+	import Logo from '$lib/assets/favicon.png';
+	import { connectionClass, connectionLabel, websocketState } from '$lib/stores/websocket.svelte';
 	import { p } from 'sv-router/generated';
 	import { isActiveLink } from 'sv-router';
-	import { systemInfo } from '$lib/stores/system.svelte';
+	import { isSysinfoReady, systemInfo } from '$lib/stores/system.svelte';
 	import Icon from './Icon.svelte';
 
-	let { onClose = () => {}, id }: { onClose?: () => void; id?: string } = $props();
+	let { onClose = () => {} }: { onClose?: () => void } = $props();
 
 	onMount(() => {
 		initTheme();
@@ -44,47 +45,34 @@
 			]
 		}
 	] as const;
+
+	const deviceLabel = $derived(systemInfo.deviceName || 'HomeKey-ESP32');
+	const showSkeleton = $derived(
+		!isSysinfoReady() &&
+			(websocketState.state === 'connecting' || websocketState.state === 'reconnecting')
+	);
+	const statusLabel = $derived(connectionLabel());
+	const statusClass = $derived(connectionClass());
 </script>
 
-<div
-	class="flex h-full w-full flex-col overflow-hidden bg-base-200 text-base-content"
-	role="navigation"
-	aria-label="Main navigation"
-	{id}
->
+<div class="flex h-full w-full flex-col overflow-hidden bg-base-200 text-base-content">
 	<!-- Brand -->
 	<div class="hidden lg:flex items-center gap-3 px-4 pt-5 pb-3">
 		<div class="flex size-9 items-center justify-center rounded-xl bg-primary/10 p-1.5">
-			<img src={logoSrc()} alt="HomeKey-ESP32 logo" class="size-6" />
+			<img src={Logo} alt="HomeKey-ESP32 logo" class="logo-mark size-6" />
 		</div>
 		<div class="min-w-0">
 			<div class="truncate text-sm font-bold leading-tight">
-				{#if !systemInfo.deviceName}
+				{#if showSkeleton}
 					<span class="skeleton h-4 w-28"></span>
 				{:else}
-					{systemInfo.deviceName}
+					{deviceLabel}
 				{/if}
 			</div>
 			<div class="mt-0.5 flex items-center gap-1.5">
-				<span
-					class="size-2 rounded-full {websocketState.connected
-						? 'bg-ok'
-						: websocketState.state === 'reconnecting'
-							? 'bg-warn'
-							: 'bg-bad'}"
-				></span>
-				<span
-					class="text-[11px] {websocketState.connected
-						? 'text-ok'
-						: websocketState.state === 'reconnecting'
-							? 'text-warn'
-							: 'text-bad'}"
-				>
-					{websocketState.state === 'open'
-						? 'Online'
-						: websocketState.state === 'reconnecting'
-							? 'Reconnecting'
-							: 'Offline'}
+				<span class="size-2 rounded-full {statusClass.split(' ')[0]}"></span>
+				<span class="text-[11.5px] {statusClass.split(' ')[1]}">
+					{statusLabel}
 				</span>
 			</div>
 		</div>
@@ -93,8 +81,8 @@
 	<!-- Mobile brand / close -->
 	<div class="flex items-center justify-between border-b border-line px-4 py-3 lg:hidden">
 		<div class="flex items-center gap-2.5">
-			<img src={logoSrc()} alt="HomeKey-ESP32 logo" class="size-5" />
-			<span class="text-sm font-bold">{systemInfo.deviceName || 'HomeKey-ESP32'}</span>
+			<img src={Logo} alt="HomeKey-ESP32 logo" class="logo-mark size-5" />
+			<span class="text-sm font-bold">{deviceLabel}</span>
 		</div>
 		<button type="button" class="btn btn-ghost btn-sm btn-square" onclick={onClose} aria-label="Close menu">
 			<Icon name="x" size={18} />
@@ -102,7 +90,7 @@
 	</div>
 
 	<!-- Links -->
-	<nav class="min-h-0 flex-1 overflow-y-auto px-3 py-2">
+	<nav class="min-h-0 flex-1 overflow-y-auto px-3 py-2" aria-label="Main navigation">
 		<a
 			href={p('/')}
 			class="nav-link"
@@ -132,9 +120,9 @@
 	</nav>
 
 	<div class="border-t border-line p-3">
-		<button type="button" class="nav-link w-full" onclick={toggleTheme} aria-label="Toggle theme">
+		<button type="button" class="nav-link w-full" onclick={toggleTheme}>
 			<Icon name={getCurrentTheme() === 'dark' ? 'sun' : 'moon'} />
-			<span>{getCurrentTheme() === 'dark' ? 'Light theme' : 'Dark theme'}</span>
+			<span>{getCurrentTheme() === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}</span>
 		</button>
 	</div>
 </div>

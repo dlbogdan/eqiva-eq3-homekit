@@ -70,7 +70,7 @@ assert(web.includes('.addBool("persistentLink", after.persistentLink)'),
   '/eqiva/settings must return the applied persistentLink value');
 
 // ------------------------------------------------------------------- lock page
-const page = read(SRC, 'lib/components/EqivaPairing.svelte');
+const page = read(SRC, 'lib/components/EqivaLinkSettings.svelte');
 assert(page.includes('eqivaPersistentLink('), 'the page saves through the service');
 assert(page.includes('checked={persistentLink}'), 'the page has a toggle bound to the board value');
 assert(/batter/i.test(page) && /drain/i.test(page),

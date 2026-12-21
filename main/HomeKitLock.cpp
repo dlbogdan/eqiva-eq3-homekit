@@ -2,6 +2,7 @@
 #include "EthernetDriver.hpp"
 #include "fmt/ranges.h"
 #include "config.hpp"
+#include "DeviceIdentity.hpp"
 #include "esp_log.h"
 #include "eth_structs.hpp"
 #include "eventStructs.hpp"
@@ -207,11 +208,21 @@ void HomeKitLock::begin() {
     homeSpan.setSketchVersion(app_version);
     homeSpan.enableOTA(miscConfig.otaPasswd.c_str());
     homeSpan.setPortNum(1201);
-    uint8_t mac[6];
-    esp_read_mac(mac, ESP_MAC_BT);
-    const std::string macStr = fmt::format("{:02X}{:02X}{:02X}{:02X}", mac[2], mac[3], mac[4], mac[5]);
-    homeSpan.setHostNameSuffix(macStr.c_str());
 
+    // One device name feeds Apple Home, the mDNS/DHCP hostname and the web UI.
+    // Apple Home keeps the display name as entered; the hostname derived for
+    // mDNS/DHCP replaces spaces and unsupported characters with hyphens so it is
+    // always a valid DNS label.
+    std::string displayName;
+    if (!device_identity::normalizeDisplayName(miscConfig.deviceName, &displayName)) {
+        displayName = default_device_name();
+    }
+    const std::string hostname =
+        device_identity::identifierOrFallback(displayName, default_device_identifier());
+    if (!WiFi.setHostname(hostname.c_str())) {
+        ESP_LOGW(TAG, "Could not set Wi-Fi hostname to '%s'", hostname.c_str());
+    }
+    homeSpan.setHostNameSuffix("");
     initializeETH();
 
 #ifdef CONFIG_EQIVA_WIFI_TX_POWER_15_DBM
@@ -233,7 +244,8 @@ void HomeKitLock::begin() {
         const auto reason = static_cast<wifi_err_reason_t>(event->event_info.wifi_sta_disconnected.reason);
         ESP_LOGW(TAG, "Wi-Fi disconnected: %u (%s)", unsigned(reason), WiFi.STA.disconnectReasonName(reason));
     }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
-    homeSpan.begin(Category::Locks, miscConfig.deviceName.c_str(), "HK-", "HomeKey-ESP32");
+    ESP_LOGI(TAG, "Device name: '%s' (hostname: '%s.local')", displayName.c_str(), hostname.c_str());
+    homeSpan.begin(Category::Locks, displayName.c_str(), hostname.c_str(), "HomeKey-ESP32");
 
     new SpanAccessory();
       new NFCAIS(miscConfig);

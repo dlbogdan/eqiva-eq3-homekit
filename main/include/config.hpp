@@ -5,6 +5,7 @@
 #include <array>
 #include "defaults.h"
 #include "BleTxPower.hpp"
+#include "DeviceIdentity.hpp"
 #include "esp_log_level.h"
 #include "fmt/format.h"
 #include "esp_mac.h"
@@ -33,18 +34,51 @@ struct gpioLockAction {
 };
 
 /**
- * @brief Create a platform identifier string derived from the device MAC address.
- *
- * Reads the device Bluetooth MAC address and formats an identifier using bytes 2–5.
- *
- * @return std::string Identifier in the form "ESP_{XX}{XX}{XX}{XX}" where each `XX`
- *         is the Bluetooth MAC byte starting from 2 rendered as two uppercase hexadecimal digits.
+ * @brief Last four bytes of the Bluetooth MAC as 8 uppercase hex digits.
  */
-static const std::string platform_create_id_string(void) {
+inline const std::string device_mac_suffix_string(void) {
   uint8_t mac[6];
   esp_read_mac(mac, ESP_MAC_BT);
-  const std::string macStr = fmt::format("ESP_{:02X}{:02X}{:02X}{:02X}", mac[2], mac[3], mac[4], mac[5]);
-  return macStr;
+  return fmt::format("{:02X}{:02X}{:02X}{:02X}", mac[2], mac[3], mac[4], mac[5]);
+}
+
+/**
+ * @brief Stable MQTT client/topic identifier derived only from the device MAC.
+ *
+ * Kept independent of the display name so renaming the device never changes MQTT
+ * client IDs or topics. Home Assistant gets the friendly name from the discovery
+ * payload instead. Format: `HK-{XX}{XX}{XX}{XX}` (Bluetooth MAC bytes 2-5).
+ */
+inline const std::string& default_mqtt_identifier(void) {
+  static const std::string identifier = "HK-" + device_mac_suffix_string();
+  return identifier;
+}
+
+/**
+ * @brief Default device display name, expanding DEVICE_NAME's `{MAC}` placeholder.
+ */
+inline const std::string& default_device_name(void) {
+  static const std::string name = []() {
+    std::string result = DEVICE_NAME;
+    if (result.ends_with("{MAC}")) {
+      result.resize(result.size() - 5);
+      result.append(device_mac_suffix_string());
+    }
+    if (result.empty()) {
+      result = "HomeKey-ESP32";
+    }
+    return result;
+  }();
+  return name;
+}
+
+/**
+ * @brief Default hostname identifier for the device, derived from its name.
+ */
+inline const std::string& default_device_identifier(void) {
+  static const std::string identifier =
+      device_identity::identifierOrFallback(default_device_name(), "HomeKey-ESP32");
+  return identifier;
 }
 
 struct nfcGpioPins_t {
@@ -88,12 +122,11 @@ namespace espConfig
     /**
      * @brief Initialize MQTT configuration with defaults and compose topic names.
      *
-     * Constructs an mqttConfig_t using a platform-generated client identifier, assigns
-     * that identifier to the mqttClientId member, and appends standard MQTT topic
-     * suffixes to the identifier to populate the various topic string members.
+     * Uses the stable MAC-based identifier as the default client identifier and
+     * topic prefix, then appends the standard MQTT topic suffixes.
      */
     mqttConfig_t(){
-      std::string id = platform_create_id_string();
+      std::string id = default_mqtt_identifier();
       mqttClientId = id;
       lwtTopic.append(id).append("/" MQTT_LWT_TOPIC);
       hkTopic.append(id).append("/" MQTT_AUTH_TOPIC);
@@ -171,15 +204,7 @@ namespace espConfig
   struct misc_config_t
   {
     misc_config_t() {
-      std::string name = DEVICE_NAME;
-      if (name.ends_with("{MAC}")) {
-        name.resize(name.size() - 5);
-        uint8_t mac[6];
-        esp_read_mac(mac, ESP_MAC_BT);
-        const std::string macStr = fmt::format("{:02X}{:02X}{:02X}{:02X}", mac[2], mac[3], mac[4], mac[5]);
-        name.append(macStr);
-      }
-      deviceName = name;
+      deviceName = default_device_name();
     }
     std::string deviceName;
     std::string otaPasswd = OTA_PWD;

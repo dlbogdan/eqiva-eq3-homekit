@@ -1,7 +1,8 @@
-// Fake-NVS fault-injection tests for EqivaStore (L5): every public mutation
-// must either commit atomically or leave RAM and the last committed NVS layout
-// agreeing after a simulated reboot. Replacement compaction must never drop the
-// last working credential until its replacement is durable.
+// Fake-NVS (write-through, like real ESP-IDF NVS) fault-injection tests for
+// EqivaStore (L5): every public mutation writes one fixed-size blob, so a
+// failed nvs_set_blob() leaves the previous blob and the RAM state agreeing
+// after a simulated reboot. Replacement compaction must never drop the last
+// working credential until its replacement is durable.
 
 #include "EqivaStore.hpp"
 #include "nvs.h"
@@ -84,10 +85,10 @@ void checkReloadMatches(const EqivaStore &store) {
 }
 
 // Run `operation` with a failure injected at each individual NVS set / erase /
-// commit call in turn; after every failure the store and a fresh reload must
-// still hold the same old state, and the old confirmed credential must work.
+// call in turn; after every failure the store and a fresh reload must still
+// hold the same old state, and the old confirmed credential must work.
 template <typename Setup, typename Operation, typename CheckOld>
-void sweepFailures(Setup setup, int setCalls, int eraseCalls, int commitCalls,
+void sweepFailures(Setup setup, int setCalls, int eraseCalls,
                    Operation operation, CheckOld checkOld, const char *label) {
   for (int call = 1; call <= setCalls; ++call) {
     fake_nvs::reset();
@@ -111,17 +112,6 @@ void sweepFailures(Setup setup, int setCalls, int eraseCalls, int commitCalls,
     checkReloadMatches(store);
     if (g_failures != 0) std::fprintf(stderr, "  while sweeping %s erase #%d\n", label, call);
   }
-  for (int call = 1; call <= commitCalls; ++call) {
-    fake_nvs::reset();
-    EqivaStore store;
-    setup(store);
-    fake_nvs::reset_counters();
-    fake_nvs::fail_commit_call(call);
-    CHECK(!operation(store));
-    checkOld(store);
-    checkReloadMatches(store);
-    if (g_failures != 0) std::fprintf(stderr, "  while sweeping %s commit #%d\n", label, call);
-  }
 }
 
 void testStagePendingFailureMatrix() {
@@ -134,7 +124,7 @@ void testStagePendingFailureMatrix() {
     CHECK(out.userKey == keyWith(0x11));
     CHECK(!store.lock(1, out));
   };
-  // Reference success: new slot writes record + count + commit.
+  // Reference success: one single-blob write.
   {
     fake_nvs::reset();
     EqivaStore store;
@@ -147,7 +137,7 @@ void testStagePendingFailureMatrix() {
     checkReloadMatches(store);
   }
   sweepFailures([](EqivaStore &store) { seedConfirmed(store, 1, 0x11, 1); },
-                2, 0, 1,
+                1, 0,
                 [](EqivaStore &store) {
                   EqivaStore::LockRecord staged = pendingRecord(2, 0x22);
                   size_t index = 99;
@@ -205,15 +195,14 @@ void testCommitWithReplacementFailureMatrix() {
     checkReloadMatches(store);
   }
 
-  // Stage records at index 1, compaction write at index 0, erase old slot 1,
-  // stage count, commit. Sweep every boundary.
+  // The replacement and compaction are one single-blob write.
   sweepFailures([](EqivaStore &store) {
                   seedConfirmed(store, 1, 0x11, 1);
                   EqivaStore::LockRecord staged = pendingRecord(1, 0x22, 255);
                   size_t index = 99;
                   CHECK(store.stagePending(staged, index));
                 },
-                3, 1, 1,
+                1, 0,
                 [](EqivaStore &store) {
                   eqiva::Credentials replacement;
                   replacement.userKey = keyWith(0x33);
@@ -240,7 +229,7 @@ void testCommitWithoutReplacementFailureMatrix() {
                   size_t index = 99;
                   CHECK(store.stagePending(staged, index));
                 },
-                1, 0, 1,
+                1, 0,
                 [](EqivaStore &store) {
                   eqiva::Credentials creds;
                   creds.userKey = keyWith(0x33);
@@ -282,14 +271,14 @@ void testDiscardCompactionFailureMatrix() {
     CHECK(out.pending());
     checkReloadMatches(store);
   }
-  // Write moved slot 0, erase old slot 1, write count, commit.
+  // The cleared slot and compaction are one single-blob write.
   sweepFailures([](EqivaStore &store) {
                   seedConfirmed(store, 1, 0x11, 1);
                   EqivaStore::LockRecord staged = pendingRecord(2, 0x22, 255);
                   size_t index = 99;
                   CHECK(store.stagePending(staged, index));
                 },
-                2, 1, 1,
+                1, 0,
                 [](EqivaStore &store) { return store.discard(0); },
                 oldState, "discard compaction");
 }
@@ -339,7 +328,7 @@ void testRemoveCompactionFailureMatrix() {
                   creds.hasUserKey = true;
                   CHECK(store.commit(1, creds, "B"));
                 },
-                2, 1, 1,
+                1, 0,
                 [](EqivaStore &store) { return store.remove(0); },
                 oldState, "remove compaction");
 }
@@ -363,13 +352,53 @@ void testSaveSettingsFailureMatrix() {
     checkReloadMatches(store);
   }
   sweepFailures([](EqivaStore &store) { CHECK(store.begin()); },
-                1, 0, 1,
+                1, 0,
                 [](EqivaStore &store) {
                   EqivaStore::Settings changed;
                   changed.pollIntervalSec = 42;
                   return store.saveSettings(changed);
                 },
                 oldState, "saveSettings");
+}
+
+void testLegacyLayoutMigratesOnce() {
+  fake_nvs::reset();
+  nvs_handle_t h = 0;
+  CHECK(nvs_open("eqiva_locks", NVS_READWRITE, &h) == ESP_OK);
+  EqivaStore::LockRecord old{};
+  old.address = address(7);
+  old.userKey = keyWith(0x44);
+  old.userId = 3;
+  old.flags = EqivaStore::LockRecord::HasAddress | EqivaStore::LockRecord::HasUserKey;
+  CHECK(nvs_set_blob(h, "r0", &old, sizeof(old)) == ESP_OK);
+  const uint8_t count = 1;
+  CHECK(nvs_set_u8(h, "cnt", count) == ESP_OK);
+  nvs_close(h);
+
+  {
+    EqivaStore store;
+    CHECK(store.begin());
+    CHECK(store.lockCount() == 1);
+    EqivaStore::LockRecord out{};
+    CHECK(store.lock(0, out));
+    CHECK(recordEquals(out, old));
+    // The first load persisted the new single-blob layout.
+    CHECK(nvs_open("eqiva_locks", NVS_READONLY, &h) == ESP_OK);
+    size_t len = 0;
+    CHECK(nvs_get_blob(h, "locks", nullptr, &len) == ESP_OK);
+    CHECK(len > 0);
+    nvs_close(h);
+  }
+  EqivaStore reloaded;
+  CHECK(reloaded.begin());
+  CHECK(reloaded.lockCount() == 1);
+  EqivaStore::LockRecord out{};
+  CHECK(reloaded.lock(0, out));
+  CHECK(recordEquals(out, old));
+  CHECK(reloaded.remove(0));
+  EqivaStore after;
+  CHECK(after.begin());
+  CHECK(after.lockCount() == 0);
 }
 
 }  // namespace
@@ -381,6 +410,7 @@ int main() {
   testDiscardCompactionFailureMatrix();
   testRemoveCompactionFailureMatrix();
   testSaveSettingsFailureMatrix();
+  testLegacyLayoutMigratesOnce();
   std::printf("eqiva_store_test: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

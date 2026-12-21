@@ -3,26 +3,15 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f4f6f9" />
     <title>HomeKey-ESP32</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%230e7c87'/%3E%3C/svg%3E" />
+    <script>(()=>{try{var s=localStorage.getItem('theme'),d=s==='dark'||s==='dracula'||!(s==='light'||s==='autumn')&&matchMedia('(prefers-color-scheme:dark)').matches,t=d?'dark':'light';document.documentElement.dataset.theme=t;document.querySelector('meta[name=theme-color]').setAttribute('content',d?'#0e141b':'#f4f6f9')}catch(e){}})()</script>
+    <style>html,body{margin:0;background:#f4f6f9;color:#17212b}html[data-theme=dark],html[data-theme=dark] body{background:#0e141b;color:#e7eef6}#startup{position:fixed;inset:0;margin:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;font:14px/1.5 system-ui,sans-serif;text-align:center;padding:16px}#startup:before{content:"";width:28px;height:28px;border-radius:50%;border:3px solid color-mix(in srgb,currentColor 25%,transparent);border-top-color:currentColor;animation:spin .8s linear infinite}#startup a{color:inherit;display:inline-block;padding:6px 14px;border:1px solid currentColor;border-radius:8px;text-decoration:none}#startup.failed::before{display:none}@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){#startup:before{animation:none}}</style>
   </head>
   <body>
     <p id="startup" role="status">Connecting to the board… <a href="">Reload</a></p>
-    <script>
-      // The portal can lose an asset transfer while the phone switches networks.
-      // Recover a failed module graph with one fresh navigation, preserving the
-      // hand-off query. Never reload an application that has already started.
-      window.addEventListener('error', (event) => {
-        const status = document.getElementById('startup');
-        if (!status || !(event.target instanceof HTMLScriptElement) || event.target.type !== 'module') return;
-        const url = new URL(location.href);
-        if (!url.searchParams.has('loadRetry')) {
-          url.searchParams.set('loadRetry', '1');
-          location.replace(url.href);
-        } else {
-          status.firstChild.textContent = 'Could not load the page from the board. ';
-        }
-      }, true);
-    </script>
+    <script>{let pending=false;window.addEventListener('error',(event)=>{const status=document.getElementById('startup');if(!status||pending||!(event.target instanceof HTMLScriptElement)||event.target.type!=='module')return;const url=new URL(location.href),n=Number(url.searchParams.get('loadRetry')||0);if(n<4){pending=true;url.searchParams.set('loadRetry',String(n+1));status.firstChild.textContent=`Retrying page load (${n+2}/5)… `;setTimeout(()=>location.replace(url.href),600*(n+1))}else{status.classList.add('failed');status.firstChild.textContent='Could not load the page from the board. '}},true)}</script>
     <div id="app"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>

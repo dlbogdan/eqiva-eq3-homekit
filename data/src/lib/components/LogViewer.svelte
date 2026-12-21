@@ -1,10 +1,12 @@
 <script lang="ts">
 	import { onMount, onDestroy, untrack } from 'svelte';
 	import { fade } from 'svelte/transition';
-	import type { LogLevel } from '$lib/types/api';
+	import type { LogEntry, LogLevel } from '$lib/types/api';
 	import ws from '$lib/services/ws.js';
 	import { systemInfo } from '$lib/stores/system.svelte';
 	import { clearLogs, logs } from '$lib/stores/logs.svelte';
+	import { notifications } from '$lib/stores/notifications.svelte.js';
+	import { confirm } from '$lib/stores/confirm.svelte';
 	import { createVirtualizer } from '@tanstack/svelte-virtual';
 	import Icon from './Icon.svelte';
 
@@ -41,6 +43,7 @@
 	const backLogMaxSize = $derived(String(systemInfo.backlog_max_size));
 	let debounceTimer: ReturnType<typeof setTimeout>;
 
+
 	function getLogLevelColor(level: LogLevel): string {
 		return `level-${level}`;
 	}
@@ -50,14 +53,40 @@
 		return `badge-level-${level}`;
 	}
 
-	function formatRelativeTime(ts: string | number | Date) {
-		const then = new Date(ts);
-		const diffInSeconds = Math.floor((currentTime.getTime() - then.getTime()) / 1000);
+	/** Device timestamp in ms since epoch; falls back to client receive time. */
+	function deviceTimeMs(log: LogEntry): number {
+		const ts = Number(log.ts);
+		if (Number.isFinite(ts) && ts > 0) return ts < 1e12 ? ts * 1000 : ts;
+		const received = new Date(log.localts).getTime();
+		return Number.isFinite(received) ? received : 0;
+	}
+
+	function formatRelativeTime(ms: number) {
+		if (!ms) return 'unknown';
+		const diffInSeconds = Math.floor((currentTime.getTime() - ms) / 1000);
 		if (diffInSeconds < 5) return 'just now';
 		if (diffInSeconds < 60) return `${diffInSeconds}s ago`;
 		if (diffInSeconds < 3600) return `${Math.floor(diffInSeconds / 60)}m ago`;
 		if (diffInSeconds < 86400) return `${Math.floor(diffInSeconds / 3600)}h ago`;
-		return then.toLocaleDateString();
+		return new Date(ms).toLocaleDateString();
+	}
+
+	function formatTime(ms: number, full = false) {
+		if (!ms) return 'unknown';
+		const d = new Date(ms);
+		return full ? d.toLocaleString() : d.toLocaleTimeString();
+	}
+
+	function formatUptime(ms: number) {
+		if (!Number.isFinite(ms) || ms < 0) return 'unknown';
+		const totalSeconds = Math.floor(ms / 1000);
+		const days = Math.floor(totalSeconds / 86400);
+		const hours = Math.floor((totalSeconds % 86400) / 3600);
+		const minutes = Math.floor((totalSeconds % 3600) / 60);
+		const seconds = totalSeconds % 60;
+		const pad = (n: number) => String(n).padStart(2, '0');
+		if (days > 0) return `${days}d ${pad(hours)}h ${pad(minutes)}m`;
+		return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
 	}
 
 	function toggleLogLevel(level: LogLevel): void {
@@ -163,11 +192,44 @@
 		}
 	}
 
+	function changeLogLevel(event: Event) {
+		const select = event.currentTarget as HTMLSelectElement;
+		const level = Number(select.value);
+		const sent = ws.send({ type: 'set_log_level', data: level });
+		if (sent) {
+			notifications.addSuccess('Log level updated.');
+		} else {
+			select.value = sysLogLevel;
+			notifications.addError('WebSocket is disconnected.');
+		}
+	}
+
+	function scheduleBacklogChange(event: Event) {
+		const input = event.currentTarget as HTMLInputElement;
+		const rawValue = input.value;
+		clearTimeout(debounceTimer);
+		if (rawValue.trim() === '') return;
+		const value = Number(rawValue);
+		if (!Number.isInteger(value) || value < 0 || value > 65535) {
+			notifications.addError('Backlog size must be a whole number between 0 and 65535.');
+			return;
+		}
+		debounceTimer = setTimeout(() => {
+			const sent = ws.send({ type: 'set_backlog_max_size', data: value });
+			if (sent) {
+				notifications.addSuccess(`Backlog size: ${value}.`);
+			} else {
+				input.value = backLogMaxSize;
+				notifications.addError('WebSocket is disconnected.');
+			}
+		}, 500);
+	}
+
 	function exportLogs() {
 		const logsToExport = filteredLogs();
 		const data = JSON.stringify(logsToExport, null, 2);
 		const filename = `logs-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.json`;
-		const blob = new Blob([data], { type: 'text/plain' });
+		const blob = new Blob([data], { type: 'application/json' });
 		const url = URL.createObjectURL(blob);
 		const a = document.createElement('a');
 		a.href = url;
@@ -178,6 +240,17 @@
 		URL.revokeObjectURL(url);
 	}
 
+	async function clearAllLogs() {
+		if (logs.length === 0) return;
+		const ok = await confirm({
+			title: 'Clear logs?',
+			message: `Remove ${logs.length} log ${logs.length === 1 ? 'entry' : 'entries'} from this view? The board keeps its own backlog.`,
+			confirmLabel: 'Clear logs',
+			danger: true
+		});
+		if (ok) clearLogs();
+	}
+
 	function measureEl(el: HTMLElement) {
 		$virtualizer?.measureElement(el);
 		return { destroy() {} };
@@ -186,7 +259,11 @@
 	onMount(() => {
 		const savedLogLevels = localStorage.getItem('logviewer-levels');
 		if (savedLogLevels) {
-			logLevels = JSON.parse(savedLogLevels);
+			try {
+				logLevels = { ...logLevels, ...JSON.parse(savedLogLevels) };
+			} catch {
+				/* ignore corrupt preference */
+			}
 		}
 		timeUpdateInterval = setInterval(() => {
 			currentTime = new Date();
@@ -195,10 +272,11 @@
 
 	onDestroy(() => {
 		if (timeUpdateInterval) clearInterval(timeUpdateInterval);
+		clearTimeout(debounceTimer);
 	});
 </script>
 
-<div class="flex h-full flex-col px-5 py-4 text-base-content">
+<div class="mx-auto flex h-full w-full max-w-[1120px] flex-col px-5 py-4 text-base-content">
 	<div class="flex flex-wrap items-center justify-between gap-3 pb-3">
 		<div>
 			<h1 class="page-title">Logs</h1>
@@ -219,6 +297,9 @@
 					class="input pl-9"
 					bind:value={searchText}
 					aria-label="Search logs"
+					autocapitalize="none"
+					autocorrect="off"
+					spellcheck="false"
 				/>
 			</div>
 			<div class="flex shrink-0 items-center gap-2">
@@ -226,12 +307,7 @@
 					class="select w-auto min-w-[96px]"
 					aria-label="Device log level"
 					value={sysLogLevel}
-					onchange={(e) => {
-						ws.send({
-							type: 'set_log_level',
-							data: Number((e.target as HTMLSelectElement).value)
-						});
-					}}
+					onchange={changeLogLevel}
 				>
 					<option value="0">NONE</option>
 					<option value="1">ERROR</option>
@@ -254,13 +330,13 @@
 
 		<div class="{toolbarExpanded ? 'block' : 'hidden'} sm:block">
 			<div class="flex flex-col gap-3 border-t border-line pt-3 sm:flex-row sm:items-end sm:justify-between">
-				<div class="flex flex-wrap items-center gap-1.5">
+				<div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter by log level">
 					<span class="text-xs text-muted">Filter:</span>
 					{#each Object.keys(logLevels) as level}
 						<button
 							type="button"
 							onclick={() => toggleLogLevel(level as LogLevel)}
-							class="badge cursor-pointer border-0 {getLogLevelBadgeStyle(level as LogLevel, logLevels[level as LogLevel])}"
+							class="badge filter-chip cursor-pointer border-0 {getLogLevelBadgeStyle(level as LogLevel, logLevels[level as LogLevel])}"
 							aria-pressed={logLevels[level as LogLevel]}
 						>
 							{level}
@@ -274,27 +350,19 @@
 							type="number"
 							min="0"
 							max="65535"
-							placeholder="Backlog Max Size"
+							step="1"
+							placeholder="200"
 							class="input w-24"
 							value={backLogMaxSize}
-							oninput={(e) => {
-								const rawValue = (e.currentTarget as HTMLInputElement).value;
-								clearTimeout(debounceTimer);
-								if (rawValue.trim() === '') return;
-								debounceTimer = setTimeout(() => {
-									ws.send({
-										type: 'set_backlog_max_size',
-										data: Number(rawValue)
-									});
-								}, 500);
-							}}
+							oninput={scheduleBacklogChange}
+							autocomplete="off"
 						/>
 					</label>
 					<div class="flex gap-1">
-						<button type="button" onclick={exportLogs} class="btn btn-sm">
+						<button type="button" onclick={exportLogs} class="btn btn-sm" disabled={filteredCount() === 0}>
 							Export
 						</button>
-						<button type="button" onclick={clearLogs} class="btn btn-sm">
+						<button type="button" onclick={clearAllLogs} class="btn btn-sm" disabled={logs.length === 0}>
 							Clear
 						</button>
 					</div>
@@ -304,18 +372,20 @@
 	</div>
 
 	<!-- Live Logs -->
-	<div class="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-surface">
+	<div class="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-surface">
 		<div class="flex items-center justify-between gap-3 border-b border-line px-4 py-2.5">
 			<div class="flex items-center gap-2">
-				<span class="font-medium">Live Logs</span>
-				<span class="badge">{filteredCount()}</span>
+				<h2 class="font-medium">Live Logs</h2>
+				<span class="badge" title="Shown / total buffered logs">
+					{filteredCount()}{#if filteredCount() !== logs.length} / {logs.length}{/if}
+				</span>
 			</div>
 			<label class="flex cursor-pointer items-center gap-2 text-xs">
 				<input
 					type="checkbox"
 					class="switch"
 					bind:checked={autoScrollActive}
-					aria-label="Toggle auto-scroll"
+					aria-label="Follow new logs automatically"
 				/>
 				<span class="text-muted">Auto-scroll</span>
 			</label>
@@ -323,8 +393,8 @@
 
 		<div class="relative flex-1 overflow-hidden">
 			{#if filteredCount() === 0}
-				<div class="absolute inset-0 flex items-center justify-center text-sm text-muted">
-					No logs to display
+				<div class="absolute inset-0 flex items-center justify-center px-4 text-center text-sm text-muted" role="status">
+					{logs.length === 0 ? 'No logs to display' : 'No logs match the current filters'}
 				</div>
 			{:else}
 				<div class="absolute inset-0 overflow-y-auto p-2 font-mono text-sm" bind:this={scrollEl}>
@@ -340,28 +410,32 @@
 									<div class="mb-1 w-full last:mb-0">
 										<button
 											type="button"
-											class="flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg border border-line bg-base-200 p-2.5 text-left transition-colors hover:bg-base-300"
+											class="flex w-full cursor-pointer flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-line bg-base-200 p-2.5 text-left transition-colors hover:bg-base-300 sm:flex-nowrap sm:gap-3"
 											onclick={() => (item.expanded = !item?.expanded)}
+											aria-expanded={item?.expanded ?? false}
 										>
-											<div class="flex min-w-0 flex-1 items-center gap-2">
-												<span class="shrink-0 transition-transform {item?.expanded ? 'rotate-90' : ''}">
-													<Icon name="chevron" size={14} />
-												</span>
-												<span class="shrink-0 text-[11px] font-bold {getLogLevelColor(item?.level)}">
-													{item?.level}
-												</span>
-												<span class="badge shrink-0 font-mono text-[10px]">{item?.tag}</span>
-												<span class="line-clamp-1 text-xs break-all text-base-content/80">{item?.msg}</span>
-											</div>
-											<span class="shrink-0 whitespace-nowrap text-[11px] text-muted" title={item?.localts}>
-												{formatRelativeTime(item?.localts)}
+											<span class="shrink-0 transition-transform {item?.expanded ? 'rotate-90' : ''}">
+												<Icon name="chevron" size={14} />
+											</span>
+											<span class="shrink-0 text-[11.5px] font-bold {getLogLevelColor(item?.level)}">
+												{item?.level}
+											</span>
+											<span class="badge shrink-0 font-mono text-[11.5px]">{item?.tag}</span>
+											<span class="order-last line-clamp-2 w-full pl-6 text-xs break-all text-base-content/80 sm:order-none sm:line-clamp-1 sm:min-w-0 sm:flex-1 sm:pl-0">
+												{item?.msg}
+											</span>
+											<span
+												class="ml-auto shrink-0 whitespace-nowrap text-[11.5px] text-muted sm:ml-0"
+												title={formatTime(deviceTimeMs(item), true)}
+											>
+												{formatRelativeTime(deviceTimeMs(item))}
 											</span>
 										</button>
 										{#if item?.expanded}
-											<div class="rounded-b-lg border border-t-0 border-line bg-base-200/60 p-3 text-[11px]" transition:fade={{ duration: 150 }}>
+											<div class="rounded-b-lg border border-t-0 border-line bg-base-200/60 p-3 text-xs" transition:fade={{ duration: 150 }}>
 												<div class="space-y-1 text-muted">
-													<p><span class="font-semibold">RTC Timestamp:</span> {item.uptime}</p>
-													<p><span class="font-semibold">Boot Timestamp:</span> {item.ts}</p>
+													<p><span class="font-semibold">Device time:</span> {formatTime(deviceTimeMs(item))} <span class="opacity-70">({formatTime(deviceTimeMs(item), true)})</span></p>
+													<p><span class="font-semibold">Uptime:</span> {formatUptime(item.uptime)}</p>
 													<p class="mt-2 whitespace-pre-wrap break-all text-base-content">{item.msg}</p>
 												</div>
 											</div>
@@ -373,14 +447,19 @@
 					{/if}
 				</div>
 			{/if}
+
+			{#if !atBottom() && !autoScrollActive && filteredCount() > 0}
+				<div class="pointer-events-none absolute inset-x-0 bottom-4 z-10 flex justify-end px-4" transition:fade={{ duration: 200 }}>
+					<button
+						type="button"
+						onclick={scrollToBottom}
+						class="btn btn-primary btn-square pointer-events-auto shadow-lg"
+						aria-label="Scroll to bottom"
+					>
+						<Icon name="chevron" size={18} class="rotate-90" />
+					</button>
+				</div>
+			{/if}
 		</div>
 	</div>
-
-	{#if !atBottom() && !autoScrollActive && filteredCount() > 0}
-		<div class="fixed bottom-16 right-6 z-10" transition:fade={{ duration: 200 }}>
-			<button type="button" onclick={scrollToBottom} class="btn btn-primary btn-square shadow-lg" aria-label="Scroll to bottom">
-				<Icon name="chevron" size={18} class="rotate-90" />
-			</button>
-		</div>
-	{/if}
 </div>

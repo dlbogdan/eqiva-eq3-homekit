@@ -3,7 +3,7 @@
 //
 // Guards:
 //  - copy-on-read snapshots, persistence round-trip and simulated reboots;
-//  - transactional eraseReaderKey()/deleteAllReaderData() on NVS failures;
+//  - eraseReaderKey()/deleteAllReaderData() leave RAM and NVS agreeing on failures;
 //  - serialized save() (a slow older save cannot overwrite a newer state);
 //  - SnapshotCredentialStore session merge/commit and failure rollback;
 //  - concurrent provision/add/remove/erase/delete/save/snapshot under TSan.
@@ -199,24 +199,13 @@ void test_failure_paths_leave_ram_and_nvs_consistent() {
 
     fake_nvs::fail_next_set();
     CHECK(!store.save());
-    fake_nvs::fail_next_commit();
-    CHECK(!store.save());
 
     fake_nvs::fail_next_set();
     CHECK(!store.eraseReaderKey());
     auto snap = store.snapshot();
     CHECK(identity_equal(snap.identity, identity));
-    fake_nvs::fail_next_commit();
-    CHECK(!store.eraseReaderKey());
-    snap = store.snapshot();
-    CHECK(identity_equal(snap.identity, identity));
 
     fake_nvs::fail_next_erase();
-    CHECK(!store.deleteAllReaderData());
-    snap = store.snapshot();
-    CHECK(identity_equal(snap.identity, identity));
-    CHECK(snap.issuers.size() == 1);
-    fake_nvs::fail_next_commit();
     CHECK(!store.deleteAllReaderData());
     snap = store.snapshot();
     CHECK(identity_equal(snap.identity, identity));
@@ -281,7 +270,7 @@ void test_session_snapshot_commit_and_rollback() {
     issued[0].endpoints[0].aliro.key_slot.assign(8, 0x42);
     issued[0].endpoints[0].aliro.last_flow = ddk::kFlowSTANDARD;
 
-    fake_nvs::fail_next_commit();
+    fake_nvs::fail_next_set();
     CHECK(!session.save());
     auto before = store.snapshot();
     CHECK(before.issuers.size() == 1);

@@ -39,7 +39,7 @@
 		ethConfig,
 		nfcFastPollingEnabled = $bindable(false),
 		overrideStrappingRestriction = $bindable(),
-		nfcConnected = false,
+		nfcConnected = undefined,
 		loading = false
 	}: Props = $props();
 
@@ -63,6 +63,55 @@
 		}
 		return null;
 	});
+
+	function changeNfcPreset(preset: number) {
+		nfcPinsPreset = preset;
+		if (preset !== 255 && nfcPresets?.presets?.[preset]) {
+			const presetData = nfcPresets.presets[preset];
+			nfcGpioPins = [
+				presetData.gpioPins[0],
+				presetData.gpioPins[1],
+				presetData.gpioPins[2],
+				presetData.gpioPins[3]
+			];
+			if (presetData.type === 1) {
+				nfcIrqPin = presetData.irqPin;
+				nfcVenPin = presetData.venPin;
+			}
+		}
+	}
+
+	function changeReaderType(value: number) {
+		nfcReaderType = value;
+		nfcPinsPreset = 255;
+	}
+
+	function changeEthPreset(preset: number) {
+		ethActivePreset = preset;
+		const presetData = preset !== 255 ? ethConfig?.boardPresets?.[preset] : null;
+		if (!presetData) return;
+		ethPhyType = presetData.ethChip.phy_type;
+		if (presetData.spi_conf) {
+			ethSpiConfig = [
+				presetData.spi_conf.spi_freq_mhz,
+				presetData.spi_conf.pin_cs,
+				presetData.spi_conf.pin_irq,
+				presetData.spi_conf.pin_rst,
+				presetData.spi_conf.pin_sck,
+				presetData.spi_conf.pin_miso,
+				presetData.spi_conf.pin_mosi
+			];
+		}
+		if (presetData.rmii_conf) {
+			ethRmiiConfig = [
+				presetData.rmii_conf.phy_addr,
+				presetData.rmii_conf.pin_mcd,
+				presetData.rmii_conf.pin_mdio,
+				presetData.rmii_conf.pin_power,
+				presetData.rmii_conf.pin_rmii_clock
+			];
+		}
+	}
 </script>
 
 <div class="space-y-4">
@@ -72,14 +121,12 @@
 
 	<!-- GPIO Allocation -->
 	<div class="subpanel">
-		<div class="flex items-center justify-between">
-			<p class="panel-title text-sm">GPIO Allocation</p>
-		</div>
-		<label class="mt-3 flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-bad/25 bg-badsoft px-3 py-2.5">
+		<h2 class="panel-title text-sm">GPIO Allocation</h2>
+		<label class="mt-3 flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-warn/30 bg-warnsoft px-3 py-2.5">
 			<div>
 				<p class="text-sm font-medium">Override strapping pins restriction</p>
 				<p class="text-xs text-muted">
-					CAUTION! Using one of the strapping pins can disrupt normal operation if not handled with care.
+					Caution: using a strapping pin can disrupt normal boot or operation if not handled with care.
 				</p>
 			</div>
 			<input
@@ -94,20 +141,22 @@
 	<!-- NFC Reader -->
 	<div class="subpanel space-y-3">
 		<div class="flex items-center justify-between gap-2">
-			<p class="panel-title text-sm">NFC Reader</p>
-			{#if nfcConnected !== undefined && !isCaptivePortal && !nfcDisabled}
-				<div class="flex items-center gap-2">
-					<span class="relative flex h-2.5 w-2.5">
-						{#if nfcConnected}
+			<h2 class="panel-title text-sm">NFC Reader</h2>
+			{#if !isCaptivePortal && !nfcDisabled}
+				<div class="flex items-center gap-2" role="status">
+					{#if nfcConnected === undefined}
+						<span class="size-2.5 rounded-full bg-base-300"></span>
+						<span class="text-xs font-medium text-muted">Checking…</span>
+					{:else if nfcConnected}
+						<span class="relative flex h-2.5 w-2.5">
 							<span class="absolute inline-flex h-full w-full animate-ping rounded-full bg-ok opacity-60"></span>
 							<span class="relative inline-flex h-2.5 w-2.5 rounded-full bg-ok"></span>
-						{:else}
-							<span class="relative inline-flex h-2.5 w-2.5 rounded-full bg-bad"></span>
-						{/if}
-					</span>
-					<span class="text-xs font-medium {nfcConnected ? 'text-ok' : 'text-bad'}">
-						{nfcConnected ? 'Connected' : 'Disconnected'}
-					</span>
+						</span>
+						<span class="text-xs font-medium text-ok">Connected</span>
+					{:else}
+						<span class="size-2.5 rounded-full bg-bad"></span>
+						<span class="text-xs font-medium text-bad">Disconnected</span>
+					{/if}
 				</div>
 			{/if}
 		</div>
@@ -116,7 +165,8 @@
 			<label class="field-label" for="nfcReaderType">Reader Type</label>
 			<select
 				id="nfcReaderType"
-				bind:value={nfcReaderType}
+				value={nfcReaderType}
+				onchange={(e) => changeReaderType(Number(e.currentTarget.value))}
 				class="select"
 				disabled={loading}
 			>
@@ -138,7 +188,8 @@
 				<label class="field-label" for="nfcPreset">Preset</label>
 				<select
 					id="nfcPreset"
-					bind:value={nfcPinsPreset}
+					value={nfcPinsPreset}
+					onchange={(e) => changeNfcPreset(Number(e.currentTarget.value))}
 					class="select"
 					disabled={loading}
 				>
@@ -249,12 +300,12 @@
 
 	<!-- Ethernet Configuration -->
 	<div class="subpanel space-y-3">
-		<p class="panel-title text-sm">Ethernet Configuration</p>
+		<h2 class="panel-title text-sm">Ethernet Configuration</h2>
 
 		<label class="switch-row bg-base-200">
 			<div>
 				<p class="switch-row-title">Enable Ethernet</p>
-				<p class="switch-row-sub">Use wired Ethernet instead of WiFi</p>
+				<p class="switch-row-sub">Use wired Ethernet instead of Wi-Fi</p>
 			</div>
 			<input
 				type="checkbox"
@@ -269,7 +320,8 @@
 				<label class="field-label" for="ethPreset">Board Preset</label>
 				<select
 					id="ethPreset"
-					bind:value={ethActivePreset}
+					value={ethActivePreset}
+					onchange={(e) => changeEthPreset(Number(e.currentTarget.value))}
 					class="select"
 					disabled={loading}
 				>
@@ -300,7 +352,7 @@
 
 			{#if currentEthChip()?.emac}
 				<div class="rounded-lg border border-line bg-base-200 p-3">
-					<p class="mb-2 text-xs font-semibold text-muted">RMII Configuration</p>
+					<h3 class="mb-2 text-xs font-semibold text-muted">RMII Configuration</h3>
 					<div class="grid grid-cols-2 gap-2 md:grid-cols-3">
 						<div class="field">
 							<label class="field-label" for="ethPhyAddr">PHY Address</label>
@@ -360,7 +412,7 @@
 				</div>
 			{:else}
 				<div class="rounded-lg border border-line bg-base-200 p-3">
-					<p class="mb-2 text-xs font-semibold text-muted">SPI Configuration</p>
+					<h3 class="mb-2 text-xs font-semibold text-muted">SPI Configuration</h3>
 					<div class="grid grid-cols-2 gap-2 md:grid-cols-4">
 						<div class="field">
 							<label class="field-label" for="ethSpiBus">SPI Bus</label>

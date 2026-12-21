@@ -259,6 +259,15 @@ public:
    */
   void processPendingLinkDrop();
 
+  /**
+   * @brief Worker-only: drop any held connection immediately.
+   *
+   * Used by forget so a persistent link to the forgotten lock is closed even
+   * when no later session will run, and so a subsequent pairing cannot reuse
+   * the old lock's connection.
+   */
+  void dropHeldLink();
+
 private:
   class Impl;
   std::unique_ptr<Impl> m_impl;

@@ -33,10 +33,29 @@ export const systemInfo : SystemInfo = $state({
   backlog_max_size: 0
 });
 
+let sysinfoReady = $state(false);
+let metricsReady = $state(false);
+
+/** True once the first sysinfo frame (device identity) has arrived over WebSocket. */
+export function isSysinfoReady() {
+  return sysinfoReady;
+}
+
+/** True once the first metrics frame (uptime, heap, RSSI, MQTT/NFC) has arrived. */
+export function isMetricsReady() {
+  return metricsReady;
+}
+
 /**
  * Update system information from API response
  */
 export function updateSystemInfo(newInfo : Partial<SystemInfo>) {
+  if ('deviceName' in newInfo || 'version' in newInfo) {
+    sysinfoReady = true;
+  }
+  if ('uptime' in newInfo || 'free_heap' in newInfo || 'mqtt_connected' in newInfo || 'nfc_connected' in newInfo) {
+    metricsReady = true;
+  }
   Object.assign(systemInfo, newInfo);
 }
 

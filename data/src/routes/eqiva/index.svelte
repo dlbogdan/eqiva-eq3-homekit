@@ -1,6 +1,7 @@
 <script lang="ts">
 	import EqivaBoltTest from '$lib/components/EqivaBoltTest.svelte';
 	import EqivaPairing from '$lib/components/EqivaPairing.svelte';
+	import EqivaLinkSettings from '$lib/components/EqivaLinkSettings.svelte';
 	import ResetLockCard from '$lib/components/ResetLockCard.svelte';
 </script>
 
@@ -15,6 +16,7 @@
 	<div class="grid items-start gap-4 lg:grid-cols-2">
 		<div class="flex flex-col gap-4">
 			<EqivaBoltTest />
+			<EqivaLinkSettings />
 		</div>
 		<div class="flex flex-col gap-4">
 			<EqivaPairing />

@@ -4,11 +4,14 @@
 	import type { ApiResponse, Either, OTAStatus } from '$lib/types/api';
 	import { type WebSocketState } from '$lib/stores/websocket.svelte';
 	import { systemInfo } from '$lib/stores/system.svelte';
+	import { confirm } from '$lib/stores/confirm.svelte';
 	import { getChipModelString } from '$lib/utils/chipModel';
 	import Icon from './Icon.svelte';
 
 	let firmwareFile = $state<File | null>(null);
 	let littlefsFile = $state<File | null>(null);
+	let firmwareError = $state('');
+	let littlefsError = $state('');
 	let uploading = $state(false);
 	let currentUploadType = $state('');
 	let sequentialUpload = $state(false);
@@ -26,6 +29,7 @@
 		upload_type: ''
 	});
 	const chipModel = $derived(systemInfo.chip_model || 0);
+	const currentVersion = $derived(otaStatus.current_version || systemInfo.version || 'Unknown');
 
 	let otaLogs = $state<{ type: string; message: string; timestamp: string }[]>([]);
 	let firmwareInput = $state<HTMLInputElement | null>(null);
@@ -50,18 +54,19 @@
 	const canUploadLittleFS = $derived(Boolean(littlefsFile && !isDisabled));
 	const canUploadBoth = $derived(Boolean(firmwareFile && littlefsFile && !isDisabled));
 
+	const activeUploadType = $derived(otaStatus.upload_type || currentUploadType);
 	const currentUploadStep = $derived(
-		otaStatus.upload_type === 'firmware'
+		activeUploadType === 'firmware'
 			? 'Firmware'
-			: otaStatus.upload_type === 'littlefs'
+			: activeUploadType === 'littlefs'
 				? 'LittleFS'
 				: 'Upload'
 	);
 	const uploadStepText = $derived(
 		sequentialUpload
-			? otaStatus.upload_type === 'firmware'
+			? activeUploadType === 'firmware'
 				? 'Step 1/2: Uploading Firmware...'
-				: otaStatus.upload_type === 'littlefs'
+				: activeUploadType === 'littlefs'
 					? 'Step 2/2: Uploading LittleFS...'
 					: ''
 			: ''
@@ -109,10 +114,12 @@
 	function onFirmwareSelected(event: Event) {
 		const file = (event.target as HTMLInputElement).files?.[0];
 		if (!file) return;
-		if (file.name.endsWith('.bin')) {
+		if (file.name.toLowerCase().endsWith('.bin')) {
 			firmwareFile = file;
+			firmwareError = '';
 			addLog('info', `Selected firmware: ${file.name} (${formatBytes(file.size)})`);
 		} else {
+			firmwareError = 'Please select a .bin firmware file.';
 			addLog('error', 'Please select a .bin firmware file');
 			clearFirmwareInput();
 		}
@@ -121,10 +128,12 @@
 	function onLittlefsSelected(event: Event) {
 		const file = (event.target as HTMLInputElement).files?.[0];
 		if (!file) return;
-		if (file.name.endsWith('.bin')) {
+		if (file.name.toLowerCase().endsWith('.bin')) {
 			littlefsFile = file;
+			littlefsError = '';
 			addLog('info', `Selected LittleFS: ${file.name} (${formatBytes(file.size)})`);
 		} else {
+			littlefsError = 'Please select a .bin filesystem image.';
 			addLog('error', 'Please select a .bin LittleFS file');
 			clearLittlefsInput();
 		}
@@ -138,23 +147,35 @@
 	}
 	function clearFirmwareFile() {
 		firmwareFile = null;
+		firmwareError = '';
 		clearFirmwareInput();
 		addLog('info', 'Firmware file cleared');
 	}
 	function clearLittlefsFile() {
 		littlefsFile = null;
+		littlefsError = '';
 		clearLittlefsInput();
 		addLog('info', 'LittleFS file cleared');
 	}
 
-	async function uploadFirmware(skipReboot = false) {
+	async function uploadFirmware(skipReboot = false, ask = true) {
 		if (!firmwareFile) {
+			firmwareError = 'Please select a firmware file first.';
 			addLog('error', 'Please select a firmware file first');
 			return false;
 		}
 		if (isDisabled) {
 			addLog('error', 'Upload already in progress');
 			return false;
+		}
+		if (!skipReboot && ask) {
+			const ok = await confirm({
+				title: 'Upload firmware?',
+				message: `Upload “${firmwareFile.name}” (${formatBytes(firmwareFile.size)})? The board restarts when the upload finishes.`,
+				confirmLabel: 'Upload & restart',
+				danger: true
+			});
+			if (!ok) return false;
 		}
 		uploading = true;
 		currentUploadType = 'firmware';
@@ -173,14 +194,15 @@
 				if (!skipReboot) clearFirmwareFile();
 				return true;
 			} else {
-				addLog('error', result.error || 'Firmware upload failed');
+				const message = result.error || 'Firmware upload failed';
+				firmwareError = message;
+				addLog('error', message);
 				return false;
 			}
 		} catch (error) {
-			addLog(
-				'error',
-				`Firmware upload failed: ${error instanceof Error ? error.message : String(error)}`
-			);
+			const message = error instanceof Error ? error.message : String(error);
+			firmwareError = `Firmware upload failed: ${message}`;
+			addLog('error', firmwareError);
 			return false;
 		} finally {
 			if (!skipReboot) {
@@ -190,14 +212,24 @@
 		}
 	}
 
-	async function uploadLittleFS(ignoreDisabled = false, skipReboot = true) {
+	async function uploadLittleFS(ignoreDisabled = false, skipReboot = true, ask = true) {
 		if (!littlefsFile) {
+			littlefsError = 'Please select a LittleFS file first.';
 			addLog('error', 'Please select a LittleFS file first');
 			return false;
 		}
 		if (isDisabled && !ignoreDisabled) {
 			addLog('error', 'Upload already in progress');
 			return false;
+		}
+		if (!skipReboot && ask) {
+			const ok = await confirm({
+				title: 'Upload filesystem?',
+				message: `Upload “${littlefsFile.name}” (${formatBytes(littlefsFile.size)})? The board restarts when the upload finishes.`,
+				confirmLabel: 'Upload & restart',
+				danger: true
+			});
+			if (!ok) return false;
 		}
 		uploading = true;
 		currentUploadType = 'littlefs';
@@ -215,14 +247,15 @@
 				clearLittlefsFile();
 				return true;
 			} else {
-				addLog('error', result.error || 'LittleFS upload failed');
+				const message = result.error || 'LittleFS upload failed';
+				littlefsError = message;
+				addLog('error', message);
 				return false;
 			}
 		} catch (error) {
-			addLog(
-				'error',
-				`LittleFS upload failed: ${error instanceof Error ? error.message : String(error)}`
-			);
+			const message = error instanceof Error ? error.message : String(error);
+			littlefsError = `LittleFS upload failed: ${message}`;
+			addLog('error', littlefsError);
 			return false;
 		} finally {
 			uploading = false;
@@ -239,22 +272,27 @@
 			addLog('error', 'Upload already in progress');
 			return;
 		}
+		const ok = await confirm({
+			title: 'Upload both files?',
+			message: `Upload “${firmwareFile.name}” and “${littlefsFile.name}”? The board restarts when done.`,
+			confirmLabel: 'Upload both',
+			danger: true
+		});
+		if (!ok) return;
 		sequentialUpload = true;
 		addLog('info', 'Starting sequential upload: firmware first, then LittleFS');
 		try {
-			const firmwareSuccess = await uploadFirmware(true);
+			const firmwareSuccess = await uploadFirmware(true, false);
 			if (!firmwareSuccess) throw new Error('Firmware upload failed');
 			await new Promise((resolve) => setTimeout(resolve, 1000));
-			const littlefsSuccess = await uploadLittleFS(true, false);
+			const littlefsSuccess = await uploadLittleFS(true, false, false);
 			if (!littlefsSuccess) throw new Error('LittleFS upload failed');
 			addLog('success', 'Both uploads completed successfully! Device will reboot now.');
 			clearFirmwareFile();
 			clearLittlefsFile();
 		} catch (error) {
-			addLog(
-				'error',
-				`Sequential upload failed: ${error instanceof Error ? error.message : String(error)}`
-			);
+			const message = error instanceof Error ? error.message : String(error);
+			addLog('error', `Sequential upload failed: ${message}`);
 		} finally {
 			uploading = false;
 			currentUploadType = '';
@@ -303,19 +341,19 @@
 			</div>
 			<div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
 				<div class="subpanel">
-					<div class="mb-1 text-[11px] text-muted">Current Version</div>
-					<div class="text-sm font-medium">{otaStatus.current_version || 'Unknown'}</div>
+					<div class="mb-1 text-[11.5px] text-muted">Current Version</div>
+					<div class="text-sm font-medium">{currentVersion}</div>
 				</div>
 				<div class="subpanel">
-					<div class="mb-1 text-[11px] text-muted">Chip Model</div>
+					<div class="mb-1 text-[11.5px] text-muted">Chip Model</div>
 					<div class="text-sm font-medium">{getChipModelString(chipModel)}</div>
 				</div>
 				<div class="subpanel">
-					<div class="mb-1 text-[11px] text-muted">Running Partition</div>
+					<div class="mb-1 text-[11.5px] text-muted">Running Partition</div>
 					<div class="text-sm font-medium">{otaStatus.running_partition || 'Unknown'}</div>
 				</div>
 				<div class="subpanel">
-					<div class="mb-1 text-[11px] text-muted">Update Partition</div>
+					<div class="mb-1 text-[11.5px] text-muted">Update Partition</div>
 					<div class="text-sm font-medium">{otaStatus.next_update_partition || 'Unknown'}</div>
 				</div>
 			</div>
@@ -326,7 +364,7 @@
 			<div class="panel panel-pad space-y-4">
 				<div>
 					<h2 class="panel-title">Firmware</h2>
-					<p class="panel-sub">Upload compiled firmware binary</p>
+					<p class="panel-sub">Compiled firmware binary; board restarts after upload.</p>
 				</div>
 				<div class="field">
 					<label class="field-label" for="firmware-input">Firmware File (.bin)</label>
@@ -338,8 +376,14 @@
 						onchange={onFirmwareSelected}
 						disabled={isDisabled}
 						class="input file:text-xs"
+						aria-invalid={firmwareError ? 'true' : undefined}
+						aria-describedby={firmwareError ? 'firmware-error' : 'firmware-help'}
 					/>
-					<span class="field-help">Select compiled firmware binary (.bin)</span>
+					{#if firmwareError}
+						<span id="firmware-error" class="field-help text-bad" role="alert">{firmwareError}</span>
+					{:else}
+						<span id="firmware-help" class="field-help">Select compiled firmware binary (.bin).</span>
+					{/if}
 				</div>
 				{#if firmwareFile}
 					<div class="subpanel flex items-center justify-between gap-2">
@@ -362,7 +406,7 @@
 					type="button"
 					onclick={() => uploadFirmware()}
 					disabled={!canUploadFirmware}
-					class="btn btn-sm btn-primary btn-block"
+					class="btn btn-sm btn-block {firmwareFile && littlefsFile ? 'btn-outline' : 'btn-primary'}"
 				>
 					{#if uploading && currentUploadType === 'firmware'}
 						<span class="loading-spinner loading-xs"></span>
@@ -376,7 +420,7 @@
 			<div class="panel panel-pad space-y-4">
 				<div>
 					<h2 class="panel-title">Filesystem</h2>
-					<p class="panel-sub">Upload filesystem binary</p>
+					<p class="panel-sub">Upload a LittleFS image; the board restarts after upload.</p>
 				</div>
 				<div class="field">
 					<label class="field-label" for="littlefs-input">LittleFS File (.bin)</label>
@@ -388,8 +432,14 @@
 						onchange={onLittlefsSelected}
 						disabled={isDisabled}
 						class="input file:text-xs"
+						aria-invalid={littlefsError ? 'true' : undefined}
+						aria-describedby={littlefsError ? 'littlefs-error' : 'littlefs-help'}
 					/>
-					<span class="field-help">Select filesystem binary (.bin)</span>
+					{#if littlefsError}
+						<span id="littlefs-error" class="field-help text-bad" role="alert">{littlefsError}</span>
+					{:else}
+						<span id="littlefs-help" class="field-help">Select filesystem binary (.bin).</span>
+					{/if}
 				</div>
 				{#if littlefsFile}
 					<div class="subpanel flex items-center justify-between gap-2">
@@ -410,9 +460,9 @@
 				{/if}
 				<button
 					type="button"
-					onclick={() => uploadLittleFS()}
+					onclick={() => uploadLittleFS(false, false, true)}
 					disabled={!canUploadLittleFS}
-					class="btn btn-sm btn-primary btn-block"
+					class="btn btn-sm btn-block {firmwareFile && littlefsFile ? 'btn-outline' : 'btn-primary'}"
 				>
 					{#if uploading && currentUploadType === 'littlefs'}
 						<span class="loading-spinner loading-xs"></span>
@@ -438,7 +488,7 @@
 
 		<!-- Progress Bar -->
 		{#if isDisabled}
-			<div class="panel panel-pad space-y-2">
+			<div class="panel panel-pad space-y-2" role="status" aria-live="polite">
 				<div class="flex justify-between text-sm">
 					<span class="font-medium">{currentUploadStep} Progress</span>
 					<span>{Math.round(progressPercent)}%</span>
@@ -452,9 +502,9 @@
 
 		<!-- Error Alert -->
 		{#if otaStatus.error}
-			<div class="alert alert-error">
+			<div class="alert alert-error" role="alert">
 				<div>
-					<h3 class="font-semibold">Upload Error</h3>
+					<h2 class="font-semibold">Upload Error</h2>
 					<div class="text-xs">{otaStatus.error}</div>
 				</div>
 			</div>
@@ -479,7 +529,7 @@
 									>
 										{log.message}
 									</div>
-									<div class="mt-1 text-[11px] text-muted">{log.timestamp}</div>
+									<div class="mt-1 text-[11.5px] text-muted">{log.timestamp}</div>
 								</div>
 								<span
 									class="badge shrink-0"

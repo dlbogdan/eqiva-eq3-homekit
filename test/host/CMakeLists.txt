@@ -110,6 +110,14 @@ target_include_directories(ble_tx_power_test PRIVATE
 target_compile_options(ble_tx_power_test PRIVATE -Wall -Wextra)
 add_test(NAME ble_tx_power_test COMMAND ble_tx_power_test)
 
+# Unified device name sanitization and MQTT default-identity rename helpers.
+add_executable(device_name_test
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/device_name_test.cpp)
+target_include_directories(device_name_test PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../main/include)
+target_compile_options(device_name_test PRIVATE -Wall -Wextra)
+add_test(NAME device_name_test COMMAND device_name_test)
+
 # Basic-auth digest matching (L8): length check then constant-time compare.
 add_executable(basic_auth_test
   ${CMAKE_CURRENT_SOURCE_DIR}/src/basic_auth_test.cpp)

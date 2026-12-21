@@ -1,22 +1,41 @@
 <script lang="ts">
 	import '@/app.css';
 	import { onMount, onDestroy } from 'svelte';
-	import { getLoadingState, systemInfo, updateSystemInfo } from '$lib/stores/system.svelte.js';
-	import { initTheme, logoSrc } from '$lib/stores/theme.svelte.js';
+	import { blockNavigation } from 'sv-router';
+	import { getLoadingState, isSysinfoReady, systemInfo, updateSystemInfo } from '$lib/stores/system.svelte.js';
+	import { initTheme } from '$lib/stores/theme.svelte.js';
 	import { setupHandoff } from '$lib/stores/setupHandoff.svelte';
+	import { dirtyGuard, setPageDirty } from '$lib/stores/dirtyGuard.svelte';
+	import { confirm } from '$lib/stores/confirm.svelte';
+	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import SetupHandoff from '$lib/components/SetupHandoff.svelte';
 	import ws, { type WebSocketEvent } from '$lib/services/ws.js';
 	import Logo from '$lib/assets/favicon.png';
 	import NavigationMenu from '$lib/components/NavigationMenu.svelte';
 	import Notification from '$lib/components/Notification.svelte';
 	import Icon from '$lib/components/Icon.svelte';
-	import { websocketState } from '$lib/stores/websocket.svelte';
+	import { connectionClass, connectionLabel, websocketState } from '$lib/stores/websocket.svelte';
 	import type { LogEntry } from '$lib/types/api';
 	import { logIdIncrement, logs } from '$lib/stores/logs.svelte';
 	import { route } from 'sv-router/generated';
 
+	const pageTitles: Record<string, string> = {
+		'/': 'Overview',
+		'/eqiva': 'Lock',
+		'/keypad': 'Keypad',
+		'/homekit': 'Apple Home',
+		'/mqtt': 'MQTT',
+		'/hardware': 'Peripherals',
+		'/triggers': 'Indicators & Triggers',
+		'/system': 'Settings',
+		'/ota': 'Updates',
+		'/logs': 'Logs'
+	};
+
 	let { children } = $props();
 	let drawerOpen = $state(false);
+	let menuButton = $state<HTMLButtonElement | null>(null);
+	let drawerEl = $state<HTMLElement | null>(null);
 	let unsubscribeMessages: (() => void) | null = null;
 
 	// The stripped surface: no navigation, no WebSocket. It serves the captive portal
@@ -26,6 +45,69 @@
 	const isSetupSurface = $derived(
 		route.pathname.startsWith('/captive-portal') || setupHandoff.phase !== 'idle'
 	);
+
+	const pageTitle = $derived(pageTitles[route.pathname] ?? 'Overview');
+	const deviceLabel = $derived(systemInfo.deviceName || 'HomeKey-ESP32');
+	const showDeviceSkeleton = $derived(
+		!isSysinfoReady() &&
+			(websocketState.state === 'connecting' || websocketState.state === 'reconnecting')
+	);
+	const connLabel = $derived(connectionLabel());
+	const connClass = $derived(connectionClass());
+
+	// Confirm before leaving a config form with unsaved changes (links, back/forward,
+	// reload and tab close). blockNavigation returns false to cancel the navigation.
+	$effect(() => {
+		if (!dirtyGuard.dirty || isSetupSurface) return;
+		return blockNavigation({
+			beforeUnload: () => false,
+			async onNavigate() {
+				return await confirm({
+					title: 'Discard unsaved changes?',
+					message: 'This page has changes that have not been saved. Leaving now will discard them.',
+					confirmLabel: 'Discard changes',
+					cancelLabel: 'Stay on page',
+					danger: true
+				});
+			}
+		});
+	});
+
+	// Modal drawer: move focus in, trap Tab, close on Escape, restore focus on close.
+	$effect(() => {
+		if (!drawerOpen) return;
+		const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+		const main = document.getElementById('main-content');
+		if (main) main.inert = true;
+		queueMicrotask(() => drawerEl?.querySelector<HTMLElement>('a, button')?.focus());
+		const onKeydown = (event: KeyboardEvent) => {
+			if (event.key === 'Escape') {
+				event.preventDefault();
+				drawerOpen = false;
+				return;
+			}
+			if (event.key !== 'Tab' || !drawerEl) return;
+			const focusable = Array.from(
+				drawerEl.querySelectorAll<HTMLElement>('a[href], button:not([disabled])')
+			).filter((el) => el.offsetParent !== null);
+			if (focusable.length === 0) return;
+			const first = focusable[0];
+			const last = focusable[focusable.length - 1];
+			if (event.shiftKey && document.activeElement === first) {
+				event.preventDefault();
+				last.focus();
+			} else if (!event.shiftKey && document.activeElement === last) {
+				event.preventDefault();
+				first.focus();
+			}
+		};
+		document.addEventListener('keydown', onKeydown);
+		return () => {
+			document.removeEventListener('keydown', onKeydown);
+			if (main) main.inert = false;
+			(previous === menuButton ? menuButton : previous)?.focus?.();
+		};
+	});
 
 	/** Validate and append a single log entry from the WebSocket stream. */
 	function pushLog(data: any) {
@@ -73,6 +155,7 @@
 	});
 
 	onDestroy(() => {
+		setPageDirty(false);
 		if (unsubscribeMessages) {
 			unsubscribeMessages();
 		}
@@ -80,9 +163,8 @@
 </script>
 
 <svelte:head>
-	<link rel="icon" href={logoSrc()} type="image/svg+xml" />
 	<link rel="apple-touch-icon" href={Logo} />
-	<title>HomeKey-ESP32</title>
+	<title>{isSetupSurface ? 'Device Configuration' : pageTitle} · {isSetupSurface ? 'HomeKey-ESP32' : deviceLabel}</title>
 </svelte:head>
 
 {#if isSetupSurface}
@@ -100,63 +182,49 @@
 		{@render children()}
 	{/if}
 {:else}
+	<a href="#main-content" class="skip-link">Skip to main content</a>
+
 	<!-- Normal App Layout -->
 	<div class="flex h-dvh overflow-hidden bg-base-100">
 		<!-- Desktop sidebar -->
 		<aside class="hidden w-60 shrink-0 border-r border-line lg:flex lg:flex-col">
-			<NavigationMenu id="main-navigation" />
+			<NavigationMenu />
 		</aside>
 
 		<div class="flex min-w-0 flex-1 flex-col">
 			<!-- Mobile Navbar -->
 			<header class="flex items-center justify-between gap-3 border-b border-line bg-base-200 px-4 py-3 lg:hidden">
 				<button
+					bind:this={menuButton}
 					type="button"
 					class="btn btn-ghost btn-sm btn-square"
 					onclick={() => (drawerOpen = true)}
 					aria-label="Menu"
 					aria-expanded={drawerOpen}
+					aria-controls="mobile-navigation"
 				>
 					<Icon name="menu" size={20} />
 				</button>
 				<div class="flex min-w-0 flex-1 items-center justify-between gap-2">
 					<span class="truncate text-sm font-bold">
-						{#if !systemInfo.deviceName}
+						{#if showDeviceSkeleton}
 							<span class="skeleton h-5 w-28"></span>
 						{:else}
-							{systemInfo.deviceName}
+							{deviceLabel}
 						{/if}
 					</span>
 					<div class="flex shrink-0 items-center gap-1.5">
-						<span
-							class="size-2 rounded-full {websocketState.connected
-								? 'bg-ok'
-								: websocketState.state === 'reconnecting'
-									? 'bg-warn'
-									: 'bg-bad'}"
-						></span>
-						<span
-							class="text-[11px] {websocketState.connected
-								? 'text-ok'
-								: websocketState.state === 'reconnecting'
-									? 'text-warn'
-									: 'text-bad'}"
-						>
-							{websocketState.state === 'open'
-								? 'Online'
-								: websocketState.state === 'reconnecting'
-									? 'Reconnecting'
-									: 'Offline'}
-						</span>
+						<span class="size-2 rounded-full {connClass.split(' ')[0]}"></span>
+						<span class="text-[11.5px] {connClass.split(' ')[1]}">{connLabel}</span>
 					</div>
 				</div>
 			</header>
 
 			<!-- Content -->
-			<main id="main-content" class="min-h-0 flex-1 overflow-y-auto">
+			<main id="main-content" tabindex="-1" class="min-h-0 flex-1 overflow-y-auto">
 				{#if getLoadingState()}
 					<div class="flex h-full items-center justify-center">
-						<span class="loading-spinner loading-lg" aria-label="Loading"></span>
+						<span class="loading-spinner loading-lg" role="status" aria-label="Loading"></span>
 					</div>
 				{:else}
 					{@render children()}
@@ -171,15 +239,25 @@
 			<button
 				type="button"
 				class="absolute inset-0 bg-black/45"
+				tabindex="-1"
 				onclick={() => (drawerOpen = false)}
 				aria-label="Close sidebar"
 			></button>
-			<aside class="absolute left-0 top-0 h-full w-64 max-w-[85vw] border-r border-line shadow-xl">
-				<NavigationMenu onClose={() => (drawerOpen = false)} id="mobile-navigation" />
-			</aside>
+			<div
+				bind:this={drawerEl}
+				id="mobile-navigation"
+				role="dialog"
+				aria-modal="true"
+				aria-label="Navigation menu"
+				tabindex="-1"
+				class="absolute left-0 top-0 h-full w-64 max-w-[85vw] border-r border-line bg-base-200 shadow-xl"
+			>
+				<NavigationMenu onClose={() => (drawerOpen = false)} />
+			</div>
 		</div>
 	{/if}
 
-	<!-- Global Notifications -->
+	<!-- Global Notifications and confirmations -->
 	<Notification />
+	<ConfirmDialog />
 {/if}

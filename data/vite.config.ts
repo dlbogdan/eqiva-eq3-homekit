@@ -22,9 +22,7 @@ export default defineConfig(({ mode }) => {
       tailwindcss(),
       ...(isDev ? [devtoolsJson()] : []),
       compression({
-        algorithms: [
-          'gzip'
-        ],
+        algorithms: [['gzip', { level: 9 }]],
         deleteOriginalAssets: true
       })
     ],
@@ -36,6 +34,10 @@ export default defineConfig(({ mode }) => {
       },
     },
     build: {
+      // One JS bundle + one CSS file instead of five parallel module requests: the
+      // board's single httpd task serves assets slowly under load, and iOS Safari
+      // treats a reset/aborted module fetch as a page-load failure. jsQR stays lazy.
+      modulePreload: false,
       cssMinify: 'lightningcss',
       minify: 'oxc',
       target: 'es2020',
@@ -45,25 +47,12 @@ export default defineConfig(({ mode }) => {
             minSize: 10000,
             groups: [
               {
-                // jsQR has to stay out of the eagerly-loaded vendor chunk: it is
-                // ~46 kB gzipped, the heaviest dependency here, and only the EQIVA
-                // pairing photo flow reaches it - via the dynamic import in
-                // qrDecode.ts. Without a group of its own the vendor group below
-                // swallows the module back into the static chunk and every page
-                // pays for it, whatever the import site does.
+                // jsQR is ~46 kB gzipped and only the EQIVA pairing photo flow needs
+                // it (dynamic import in qrDecode.ts), so keep it in its own lazy
+                // chunk; everything else ships as one initial bundle.
                 name: 'jsqr',
                 test: /node_modules\/jsqr\//,
                 priority: 3,
-              },
-              {
-                name: 'vendor',
-                test: /node_modules/,
-                priority: 2,
-              },
-              {
-                name: 'components',
-                test: /src\/lib\/components/,
-                priority: 1,
               }
             ],
           },

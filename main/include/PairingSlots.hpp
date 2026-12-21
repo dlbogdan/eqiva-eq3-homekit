@@ -41,7 +41,8 @@ enum class StageSlot {
 };
 
 // Chosen slot for a candidate aimed at `address`, out of `maxSlots` slots.
-inline StageSlot pickStageSlot(const std::vector<SlotFacts> &records, size_t maxSlots,
+template <typename Records>
+inline StageSlot pickStageSlot(const Records &records, size_t maxSlots,
                                const std::array<uint8_t, 6> &address, size_t &slotOut) {
   for (size_t index = 0; index < records.size() && index < maxSlots; ++index) {
     const SlotFacts &record = records[index];
@@ -63,7 +64,8 @@ inline StageSlot pickStageSlot(const std::vector<SlotFacts> &records, size_t max
 // Records the candidate replaces once the lock confirms it: the other *confirmed*
 // credentials for the same address. Pending duplicates are not listed - the
 // recovery path still needs them to prove their key to the lock.
-inline std::vector<size_t> supersededOnCommit(const std::vector<SlotFacts> &records, size_t committedSlot,
+template <typename Records>
+inline std::vector<size_t> supersededOnCommit(const Records &records, size_t committedSlot,
                                               const std::array<uint8_t, 6> &address) {
   std::vector<size_t> superseded;
   for (size_t index = 0; index < records.size(); ++index) {

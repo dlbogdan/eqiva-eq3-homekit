@@ -190,23 +190,31 @@ private:
   static const char *TAG;
   static constexpr const char *kNamespace = "eqiva_locks";
 
+  // One fixed-size NVS blob is the whole commit unit: ESP-IDF NVS writes each
+  // nvs_set_blob() immediately (nvs_commit() is a no-op for the normal handle),
+  // so the old per-slot writes could not be rolled back after a mid-sequence
+  // failure. The single blob is ~316 bytes and replaces cnt + r0..r3.
+  struct StoreState {
+    uint32_t magic = 0;
+    uint32_t version = 0;
+    uint32_t count = 0;
+    LockRecord records[kMaxLocks]{};
+  };
+
   bool openIfNeeded();
-  void abortTransactionLocked();
   bool loadLocked();
-  // NVS transaction staging: set/erase operations mutate the handle's working
-  // state; a single commit at the end of a public mutation makes it durable.
-  bool stageCountLocked();
-  bool stageRecordLocked(size_t index);
-  bool commitLocked();
+  bool loadLegacyLocked();
+  bool persistLocked(StoreState &state);
+  static void resetState(StoreState &state);
+  static void compactState(StoreState &state);
+  static void normalizeState(StoreState &state);
   // Slot state in the shape the pairing-slot policy reasons about (PairingSlots.hpp);
   // taken under m_mutex, so the decision and the write see the same store.
-  std::vector<eqiva::store::SlotFacts> slotFactsLocked() const;
-  bool compactLocked();
+  static std::array<eqiva::store::SlotFacts, kMaxLocks> slotFacts(const StoreState &state);
 
   mutable SemaphoreHandle_t m_mutex = nullptr;
   nvs_handle_t m_handle = 0;
   bool m_opened = false;
-  size_t m_count = 0;
-  std::array<LockRecord, kMaxLocks> m_records{};
+  StoreState m_state{};
   Settings m_settings{};
 };

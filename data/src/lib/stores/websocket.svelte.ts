@@ -31,3 +31,13 @@ export const websocketState : WebSocketState = $state({
 export function updateWebsocketState(newState : Partial<WebSocketState>) {
   Object.assign(websocketState, newState);
 }
+
+export function connectionLabel() {
+  const state = websocketState.state;
+  return state === 'open' ? 'Online' : state === 'reconnecting' ? 'Reconnecting' : state === 'connecting' ? 'Connecting' : 'Offline';
+}
+
+export function connectionClass() {
+  const state = websocketState.state;
+  return state === 'open' ? 'bg-ok text-ok' : state === 'reconnecting' || state === 'connecting' ? 'bg-warn text-warn' : 'bg-bad text-bad';
+}

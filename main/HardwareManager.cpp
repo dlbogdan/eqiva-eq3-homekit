@@ -76,6 +76,15 @@ espConfig::actions_config_t HardwareManager::actionsConfig() const {
   return m_configManager.snapshot<espConfig::actions_config_t>();
 }
 
+GPIOAllocator::GPIOLease HardwareManager::copyLease(PinFunctions fn) const {
+  std::lock_guard<std::mutex> lock(m_pinMutex);
+  auto it = pinAllocations.find(fn);
+  if (it == pinAllocations.end() || !it->second.has_value()) {
+    return GPIOAllocator::GPIOLease{};
+  }
+  return it->second.value();
+}
+
 HardwareManager::HardwareManager(ConfigManager& configManager)
     : m_configManager(configManager),
       m_hwEventTaskHandle(nullptr),
@@ -158,22 +167,27 @@ HardwareManager::HardwareManager(ConfigManager& configManager)
       return;
     }
 
-    auto& alloc_entry = pinAllocations.at(meta->func);
     gpio_mode_t mode = meta->default_mode;
     bool level = false;
+    bool had_old_lease = false;
+    {
+      std::lock_guard<std::mutex> lock(m_pinMutex);
+      auto& alloc_entry = pinAllocations.at(meta->func);
+      if (live(alloc_entry)) {
+        const auto& lease = alloc_entry.value();
+        mode = lease.get_mode();
+        level = lease.get_level();
+        had_old_lease = true;
 
-    if (live(alloc_entry)) {
-      auto& lease = alloc_entry.value();
-      mode = lease.get_mode();
-      level = lease.get_level();
-
-      if (meta->func == PinFunctions::ALT_ACTION_INIT) {
-        // We don't uninstall the ISR as it might be used by the Ethernet driver
-        // and HardwareManager doesn't have access to misc_config_t to check
-        gpio_isr_handler_remove(lease.get_pin());
+        if (meta->func == PinFunctions::ALT_ACTION_INIT) {
+          // We don't uninstall the ISR as it might be used by the Ethernet driver
+          // and HardwareManager doesn't have access to misc_config_t to check
+          gpio_isr_handler_remove(lease.get_pin());
+        }
+        alloc_entry = std::unexpected<GPIOAllocator::GPIOAllocatorError>(GPIOAllocator::INVALID_GPIO_NUM);
       }
-
-      alloc_entry = std::unexpected<GPIOAllocator::GPIOAllocatorError>(GPIOAllocator::INVALID_GPIO_NUM);
+    }
+    if (had_old_lease) {
       gpio_pulldown_en(gpio_num_t(s.oldValue));
     }
 
@@ -207,7 +221,10 @@ HardwareManager::HardwareManager(ConfigManager& configManager)
         gpio_isr_handler_add(gpio_num_t(s.newValue), initiator_isr_handler, (void*)this);
       }
 
-      alloc_entry = std::move(new_lease);
+      {
+        std::lock_guard<std::mutex> lock(m_pinMutex);
+        pinAllocations.at(meta->func) = std::move(new_lease);
+      }
       ESP_LOGI(TAG, "Acquired pin %d for %s", s.newValue, meta->tag);
     } else {
       ESP_LOGE(TAG, "Failed to acquire pin %d, error: %d", s.newValue, new_lease.error());
@@ -265,25 +282,38 @@ void HardwareManager::begin() {
     const espConfig::actions_config_t cfg = actionsConfig();
 
     // --- Initialize GPIO Pins ---
-    if(live(pinAllocations.at(SUCCESS))){
-      pinAllocations.at(SUCCESS).value().set_level(!cfg.nfcSuccessHL);
+    {
+      auto lease = copyLease(SUCCESS);
+      if (lease.valid()) lease.set_level(!cfg.nfcSuccessHL);
     }
-    if(live(pinAllocations.at(FAIL))){
-      pinAllocations.at(FAIL).value().set_level(!cfg.nfcFailHL);
+    {
+      auto lease = copyLease(FAIL);
+      if (lease.valid()) lease.set_level(!cfg.nfcFailHL);
     }
-    if(live(pinAllocations.at(TAG_EVENT))){
-      pinAllocations.at(TAG_EVENT).value().set_level(!cfg.tagEventHL);
+    {
+      auto lease = copyLease(TAG_EVENT);
+      if (lease.valid()) lease.set_level(!cfg.tagEventHL);
     }
-    if(live(pinAllocations.at(ALT_ACTION_LED))){
-      pinAllocations.at(ALT_ACTION_LED).value().set_level(0);
+    {
+      auto lease = copyLease(ALT_ACTION_LED);
+      if (lease.valid()) lease.set_level(0);
     }
-    if(live(pinAllocations.at(ALT_ACTION_INIT))){
-      gpio_num_t init_pin = pinAllocations.at(ALT_ACTION_INIT).value().get_pin();
-      pinAllocations.at(ALT_ACTION_INIT).value().set_pullup(true);
+    bool have_init_pin = false;
+    gpio_num_t init_pin = GPIO_NUM_NC;
+    {
+      auto lease = copyLease(ALT_ACTION_INIT);
+      if (lease.valid()) {
+        have_init_pin = true;
+        init_pin = lease.get_pin();
+        lease.set_pullup(true);
+      }
+    }
+    if (have_init_pin) {
       m_initiatorQueue = xQueueCreate(1, sizeof(uint8_t));
       if (m_initiatorQueue == nullptr || !ensureInitiatorTask()) {
         ESP_LOGE(TAG, "ALT_ACTION_INIT pin %d disabled: could not create initiator task/queue", init_pin);
         // Roll back ownership so the pin is not stranded as claimed with no handler.
+        std::lock_guard<std::mutex> lock(m_pinMutex);
         pinAllocations.at(ALT_ACTION_INIT) =
             std::unexpected<GPIOAllocator::GPIOAllocatorError>(GPIOAllocator::INVALID_GPIO_NUM);
       } else {
@@ -297,7 +327,8 @@ void HardwareManager::begin() {
     }
 
     // --- Initialize NeoPixel ---
-    if (live(pinAllocations.at(PIXEL))) {
+    auto pixel_lease = copyLease(PIXEL);
+    if (pixel_lease.valid()) {
         size_t pixelTypeIndex = cfg.neoPixelType;
         if (pixelTypeIndex >= pixelTypeMap.size()) {
             ESP_LOGW(TAG, "Invalid NeoPixel type index (%d), defaulting to GRB.", pixelTypeIndex);
@@ -483,37 +514,44 @@ void HardwareManager::handleTimer(void* arg){
   switch (t) {
     case TimerSources::GPIO_S: {
       const auto cfg = i->actionsConfig();
-      if(live(i->pinAllocations.at(SUCCESS))) i->pinAllocations.at(SUCCESS).value().set_level(!cfg.nfcSuccessHL);
+      auto lease = i->copyLease(SUCCESS);
+      if (lease.valid()) lease.set_level(!cfg.nfcSuccessHL);
       ESP_LOGD(TAG, "GPIO_S");
       break;
     }
     case TimerSources::GPIO_F: {
       const auto cfg = i->actionsConfig();
-      if(live(i->pinAllocations.at(FAIL))) i->pinAllocations.at(FAIL).value().set_level(!cfg.nfcFailHL);
+      auto lease = i->copyLease(FAIL);
+      if (lease.valid()) lease.set_level(!cfg.nfcFailHL);
       ESP_LOGD(TAG, "GPIO_F");
       break;
     }
     case TimerSources::TAG_EVENT: {
       const auto cfg = i->actionsConfig();
-      if(live(i->pinAllocations.at(TAG_EVENT))) i->pinAllocations.at(TAG_EVENT).value().set_level(!cfg.tagEventHL);
+      auto lease = i->copyLease(TAG_EVENT);
+      if (lease.valid()) lease.set_level(!cfg.tagEventHL);
       ESP_LOGD(TAG, "TAG_EVENT");
       break;
     }
     case TimerSources::PIXEL_S:
     case TimerSources::PIXEL_F:
     case TimerSources::PIXEL_TAG_EVENT:
-      i->m_pixel->off();
+      if (i->m_pixel) i->m_pixel->off();
       ESP_LOGD(TAG, "PIXEL");
       break;
     case TimerSources::ALT_GPIO: {
       const auto cfg = i->actionsConfig();
-      if(live(i->pinAllocations.at(ALT_ACTION))) i->pinAllocations.at(ALT_ACTION).value().set_level(!cfg.hkAltActionGpioState);
+      auto lease = i->copyLease(ALT_ACTION);
+      if (lease.valid()) lease.set_level(!cfg.hkAltActionGpioState);
       ESP_LOGD(TAG, "ALT_GPIO");
       break;
     }
     case TimerSources::ALT_GPIO_INIT:
       i->m_altActionArmed.store(false);
-      if(live(i->pinAllocations.at(ALT_ACTION_LED))) i->pinAllocations.at(ALT_ACTION_LED).value().set_level(0);
+      {
+        auto lease = i->copyLease(ALT_ACTION_LED);
+        if (lease.valid()) lease.set_level(0);
+      }
       ESP_LOGD(TAG, "ALT_GPIO_INIT");
       break;
   }
@@ -565,12 +603,16 @@ void HardwareManager::initiator_task() {
             if (!m_altActionArmed.exchange(true)) {
                 const espConfig::actions_config_t cfg = actionsConfig();
                 ESP_LOGI(TAG, "Alt action armed for %dms", cfg.hkAltActionInitTimeout);
-                if(live(pinAllocations.at(ALT_ACTION_LED))) pinAllocations.at(ALT_ACTION_LED).value().set_level(1);
+                {
+                    auto lease = copyLease(ALT_ACTION_LED);
+                    if (lease.valid()) lease.set_level(1);
+                }
 
                 if (!startTimerOnce(m_altActionInitTimer, cfg.hkAltActionInitTimeout * 1000ULL,
                                     "altActionInitTimer")) {
                     m_altActionArmed.store(false);
-                    if(live(pinAllocations.at(ALT_ACTION_LED))) pinAllocations.at(ALT_ACTION_LED).value().set_level(0);
+                    auto lease = copyLease(ALT_ACTION_LED);
+                    if (lease.valid()) lease.set_level(0);
                 }
             }
         }
@@ -590,19 +632,19 @@ void HardwareManager::applyLockState(int receivedState) {
     }
 
     ESP_LOGI(TAG, "Setting lock output for state: %d", receivedState);
-    auto &action = pinAllocations.at(ACTION);
-    if(live(action)){
-      gpio_hold_dis(action->get_pin());
+    auto action = copyLease(ACTION);
+    if (action.valid()) {
+      gpio_hold_dis(action.get_pin());
     } else {
       ESP_LOGW(TAG, "GPIOLease not held for action pin; skipping lock output");
       return;
     }
     if (receivedState == LockManager::LOCKED) {
-        action->set_level(cfg.gpioActionLockState);
+        action.set_level(cfg.gpioActionLockState);
     } else if (receivedState == LockManager::UNLOCKED) {
-        action->set_level(cfg.gpioActionUnlockState);
+        action.set_level(cfg.gpioActionUnlockState);
     }
-    gpio_hold_en(action->get_pin());
+    gpio_hold_en(action.get_pin());
     EventLockState s{
       .currentState = static_cast<uint8_t>(receivedState),
       .targetState = LockManager::UNKNOWN,
@@ -624,10 +666,11 @@ void HardwareManager::applyLockState(int receivedState) {
 void HardwareManager::triggerAltAction() {
   if (m_altActionArmed.load()) {
       AppEventLoop::publish(HW_EVENT, HW_ALT_ACTION, nullptr, 0);
-      if (live(pinAllocations.at(ALT_ACTION))) {
+      auto alt = copyLease(ALT_ACTION);
+      if (alt.valid()) {
           const espConfig::actions_config_t cfg = actionsConfig();
           ESP_LOGI(TAG, "Triggering alt action on pin %d for %dms", cfg.hkAltActionPin, cfg.hkAltActionTimeout);
-          pinAllocations.at(ALT_ACTION)->set_level(cfg.hkAltActionGpioState);
+          alt.set_level(cfg.hkAltActionGpioState);
           startTimerOnce(m_altActionTimer, cfg.hkAltActionTimeout * 1000ULL, "altActionTimer");
       }
   }
@@ -689,7 +732,7 @@ void HardwareManager::hwEventTask() {
 void HardwareManager::runFeedbackSequence(HwEventType feedback) {
     const espConfig::actions_config_t cfg = actionsConfig();
     switch (feedback) {
-        case HwEventType::FEEDBACK_SUCCESS:
+        case HwEventType::FEEDBACK_SUCCESS: {
             ESP_LOGD(TAG, "Executing SUCCESS feedback sequence.");
             if(m_gpioSuccessTimer && esp_timer_is_active(m_gpioSuccessTimer)) esp_timer_stop(m_gpioSuccessTimer);
             if(m_pixelSuccessTimer && esp_timer_is_active(m_pixelSuccessTimer)) esp_timer_stop(m_pixelSuccessTimer);
@@ -699,8 +742,8 @@ void HardwareManager::runFeedbackSequence(HwEventType feedback) {
 
                 startTimerOnce(m_pixelSuccessTimer, cfg.neopixelSuccessTime * 1000ULL, "pixelSuccessTimer");
             }
-            if (live(pinAllocations.at(SUCCESS))) {
-                auto& success_lease = pinAllocations.at(SUCCESS).value();
+            auto success_lease = copyLease(SUCCESS);
+            if (success_lease.valid()) {
                 // Shared LED (e.g. HomeSpan status pin): the arbiter
                 // drives the flash and restores the blink afterwards.
                 if (!SharedLed::preempt_pin(static_cast<int>(success_lease.get_pin()),
@@ -711,8 +754,9 @@ void HardwareManager::runFeedbackSequence(HwEventType feedback) {
                 }
             }
             break;
+        }
 
-        case HwEventType::FEEDBACK_FAILURE:
+        case HwEventType::FEEDBACK_FAILURE: {
             ESP_LOGD(TAG, "Executing FAILURE feedback sequence.");
             if(m_gpioFailTimer && esp_timer_is_active(m_gpioFailTimer)) esp_timer_stop(m_gpioFailTimer);
             if(m_pixelFailTimer && esp_timer_is_active(m_pixelFailTimer)) esp_timer_stop(m_pixelFailTimer);
@@ -722,8 +766,8 @@ void HardwareManager::runFeedbackSequence(HwEventType feedback) {
 
                 startTimerOnce(m_pixelFailTimer, cfg.neopixelFailTime * 1000ULL, "pixelFailTimer");
             }
-            if (live(pinAllocations.at(FAIL))) {
-                auto& fail_lease = pinAllocations.at(FAIL).value();
+            auto fail_lease = copyLease(FAIL);
+            if (fail_lease.valid()) {
                 if (!SharedLed::preempt_pin(static_cast<int>(fail_lease.get_pin()),
                                             cfg.nfcFailHL,
                                             cfg.nfcFailTime)) {
@@ -732,7 +776,8 @@ void HardwareManager::runFeedbackSequence(HwEventType feedback) {
                 }
             }
             break;
-        case HwEventType::FEEDBACK_TAG_EVENT:
+        }
+        case HwEventType::FEEDBACK_TAG_EVENT: {
             ESP_LOGD(TAG, "Executing TAG_EVENT feedback sequence.");
             if(m_tagEventTimer && esp_timer_is_active(m_tagEventTimer)) esp_timer_stop(m_tagEventTimer);
             if(m_pixelTagEventTimer && esp_timer_is_active(m_pixelTagEventTimer)) esp_timer_stop(m_pixelTagEventTimer);
@@ -742,16 +787,17 @@ void HardwareManager::runFeedbackSequence(HwEventType feedback) {
 
                 startTimerOnce(m_pixelTagEventTimer, cfg.neopixelTagEventTime * 1000ULL, "pixelTagEventTimer");
             }
-            if (live(pinAllocations.at(TAG_EVENT))) {
-                auto& tag_lease = pinAllocations.at(TAG_EVENT).value();
+            auto tag_lease = copyLease(TAG_EVENT);
+            if (tag_lease.valid()) {
                 if (!SharedLed::preempt_pin(static_cast<int>(tag_lease.get_pin()),
                                             cfg.tagEventHL,
                                             cfg.tagEventTimeout)) {
                     tag_lease.set_level(cfg.tagEventHL);
-                            startTimerOnce(m_tagEventTimer, cfg.tagEventTimeout * 1000ULL, "tagEventTimer");
-                        }
-                    }
-                    break;
+                    startTimerOnce(m_tagEventTimer, cfg.tagEventTimeout * 1000ULL, "tagEventTimer");
+                }
+            }
+            break;
+        }
         case HwEventType::LOCK_STATE:
             break;
     }

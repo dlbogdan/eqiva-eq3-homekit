@@ -12,7 +12,7 @@ The driver supports both SPI-based Ethernet modules (e.g., W5500, DM9051, KSZ885
 
 *   **Bring-Up:** Validates the configuration, leases all required GPIO pins via the `GPIOAllocator`, and starts the Arduino `ETH` peripheral with the preset or custom parameters.
 *   **Event Handling:** Registers the Arduino Ethernet event handler and mirrors every lifecycle event (start, link, IP assignment, loss, stop) onto the application event bus as `ETH_APP_EVENT`.
-*   **Hostname Management:** Sets the Ethernet hostname (`ESP32_XXXXXX`, derived from the MAC) when the interface starts.
+*   **Hostname Management:** Sets the Ethernet hostname from the unified device name (spaces and unsupported characters replaced with hyphens) when the interface starts.
 *   **SPI Bus Sharing:** When Ethernet shares `SPI2_HOST` with an NFC reader, validates that SCK/MISO/MOSI exactly match the NFC reader's bus pins before proceeding, preventing silent bus conflicts.
 
 ### Architecture
@@ -50,7 +50,7 @@ The driver publishes lifecycle events on the application event loop under the `E
 
 | Event ID | Payload | Description |
 |----------|---------|-------------|
-| `ETH_STARTED` | none | Interface started; hostname set from the MAC. |
+| `ETH_STARTED` | none | Interface started; hostname set from the unified device name. |
 | `ETH_GOT_IP` | IP string (`char[16]`) | DHCP lease acquired; payload is the assigned address. |
 | `ETH_LOST_IP` | none | IP address lost. |
 | `ETH_DISCONNECTED` | none | Link lost. |

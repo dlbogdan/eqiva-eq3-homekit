@@ -1,5 +1,6 @@
 #include "fmt/ranges.h"
 #include "config.hpp"
+#include "DeviceIdentity.hpp"
 #include "MqttManager.hpp"
 #include "LockManager.hpp"
 #include "EqivaController.hpp"
@@ -31,9 +32,14 @@ MqttManager::MqttManager(const ConfigManager& configManager, LockManager& lockMa
     : m_mqttConfig(configManager.snapshot<espConfig::mqttConfig_t>()),
       m_mqttSslConfig(configManager.getMqttSslConfig()),
       m_client(nullptr),
-      device_name(configManager.snapshot<espConfig::misc_config_t>().deviceName),
       m_sslConfigured(false), m_lockManager(lockManager)
 {
+  const auto misc = configManager.snapshot<espConfig::misc_config_t>();
+  if (!device_identity::normalizeDisplayName(misc.deviceName, &device_display_name)) {
+    device_display_name = default_device_name();
+  }
+  device_hostname =
+      device_identity::identifierOrFallback(device_display_name, default_device_identifier());
 }
 
 /**
@@ -42,11 +48,7 @@ MqttManager::MqttManager(const ConfigManager& configManager, LockManager& lockMa
  * Ensures the MQTT client is cleanly stopped and its resources freed, then removes subscriptions for lock state, alternate action, and NFC events from the shared EventBus.
  */
 MqttManager::~MqttManager() {
-   if (m_client) {
-       esp_mqtt_client_stop(m_client);
-       esp_mqtt_client_destroy(m_client);
-       m_client = nullptr;
-   }
+    end();
 }
 
 /**
@@ -56,13 +58,29 @@ MqttManager::~MqttManager() {
  * then removes all EventBus subscriptions registered by this instance.
  */
 void MqttManager::end() {
-    if (m_client) {
+    esp_mqtt_client_handle_t client = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_clientMutex);
+        if (!m_client) {
+            return;
+        }
         ESP_LOGI(TAG, "Stopping MQTT client...");
-        esp_mqtt_client_stop(m_client);
-        esp_mqtt_client_destroy(m_client);
+        m_suspended.store(true, std::memory_order_release);
+        client = m_client;
         m_client = nullptr;
         m_status.setConnected(false);
-        ESP_LOGI(TAG, "MQTT client stopped");
+    }
+    waitForPublishDrain();
+    if (esp_mqtt_client_stop(client) != ESP_OK) {
+        ESP_LOGW(TAG, "MQTT client stop returned an error");
+    }
+    esp_mqtt_client_destroy(client);
+    ESP_LOGI(TAG, "MQTT client stopped");
+}
+
+void MqttManager::waitForPublishDrain() {
+    while (m_publishInFlight.load(std::memory_order_acquire) != 0) {
+        vTaskDelay(pdMS_TO_TICKS(1));
     }
 }
 
@@ -74,20 +92,35 @@ void MqttManager::end() {
 // the client and its event handler, and onConnected() re-publishes presence,
 // discovery and the verified position.
 bool MqttManager::pauseForOta() {
-    if (!m_client || m_suspended.load()) {
-        return false;
+    esp_mqtt_client_handle_t client = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_clientMutex);
+        if (!m_client || m_suspended.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        ESP_LOGI(TAG, "Pausing MQTT client for OTA upload (8bit free=%u largest=%u)",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+        // Detach and block new publishers before any stop/destroy work.
+        m_suspended.store(true, std::memory_order_release);
+        client = m_client;
+        m_client = nullptr;
+        m_status.setConnected(false);
     }
-    ESP_LOGI(TAG, "Pausing MQTT client for OTA upload (8bit free=%u largest=%u)",
-             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
-             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
-    if (esp_mqtt_client_stop(m_client) != ESP_OK) {
+    waitForPublishDrain();
+    if (esp_mqtt_client_stop(client) != ESP_OK) {
         ESP_LOGW(TAG, "MQTT client could not be stopped for OTA upload");
+        {
+            std::lock_guard<std::mutex> lock(m_clientMutex);
+            if (!m_client) {
+                m_client = client;
+                m_suspended.store(false, std::memory_order_release);
+                client = nullptr;
+            }
+        }
         return false;
     }
-    esp_mqtt_client_destroy(m_client);
-    m_client = nullptr;
-    m_suspended.store(true);
-    m_status.setConnected(false);
+    esp_mqtt_client_destroy(client);
     // Let the idle task reap the stopped MQTT task's stack before the caller
     // allocates the upload task.
     vTaskDelay(pdMS_TO_TICKS(50));
@@ -98,7 +131,8 @@ bool MqttManager::pauseForOta() {
 }
 
 bool MqttManager::resumeAfterOta() {
-    if (!m_suspended.load()) {
+    std::lock_guard<std::mutex> lock(m_clientMutex);
+    if (!m_suspended.load(std::memory_order_relaxed)) {
         return true;
     }
     if (!m_client) {
@@ -107,8 +141,11 @@ bool MqttManager::resumeAfterOta() {
             ESP_LOGE(TAG, "Failed to restart MQTT client after OTA upload; will retry");
             return false;
         }
+    } else {
+        // startClient() clears this on success; a client that is already
+        // present just needs publishing re-enabled.
+        m_suspended.store(false, std::memory_order_release);
     }
-    m_suspended.store(false);
     return true;
 }
 
@@ -189,6 +226,7 @@ bool MqttManager::begin(std::string deviceID) {
       }
     });
     this->deviceID = deviceID;
+    std::lock_guard<std::mutex> lock(m_clientMutex);
     return startClient();
 }
 
@@ -196,6 +234,10 @@ bool MqttManager::begin(std::string deviceID) {
 // EventBus subscriptions are installed once in begin(); pausing/destroying and
 // resuming the client around an OTA must not add duplicate subscriptions.
 bool MqttManager::startClient() {
+    if (m_client) {
+        m_suspended.store(false, std::memory_order_release);
+        return true;
+    }
     esp_mqtt_client_config_t mqtt_cfg = {};
     mqtt_cfg.broker.address.hostname = m_mqttConfig.mqttBroker.c_str();
     mqtt_cfg.broker.address.port = m_mqttConfig.mqttPort;
@@ -230,19 +272,29 @@ bool MqttManager::startClient() {
     // resuming after an OTA fit more easily).
     mqtt_cfg.task.stack_size = 5120;
 
-    m_client = esp_mqtt_client_init(&mqtt_cfg);
-    if (!m_client) {
+    esp_mqtt_client_handle_t client = esp_mqtt_client_init(&mqtt_cfg);
+    if (!client) {
         ESP_LOGE(TAG, "Failed to initialize MQTT client");
         return false;
     }
-    
-    esp_mqtt_client_register_event(m_client, MQTT_EVENT_ANY, mqttEventHandler, this);
-    esp_err_t start_result = esp_mqtt_client_start(m_client);
-    
+    esp_err_t reg_result = esp_mqtt_client_register_event(client, MQTT_EVENT_ANY, mqttEventHandler, this);
+    if (reg_result != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to register MQTT event handler: %s", esp_err_to_name(reg_result));
+        esp_mqtt_client_destroy(client);
+        return false;
+    }
+    m_client = client;
+    // Allow callbacks and initial publishes before start returns; the mutex
+    // held by the caller keeps them serialized until this function exits.
+    m_suspended.store(false, std::memory_order_release);
+    esp_err_t start_result = esp_mqtt_client_start(client);
+
     if (start_result != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start MQTT client: %s", esp_err_to_name(start_result));
-        esp_mqtt_client_destroy(m_client);
         m_client = nullptr;
+        m_suspended.store(true, std::memory_order_release);
+        waitForPublishDrain();
+        esp_mqtt_client_destroy(client);
         return false;
     }
 
@@ -261,14 +313,23 @@ bool MqttManager::startClient() {
  * @param retain If true, the broker will retain the message as the last known value for the topic.
  */
 void MqttManager::publish(const std::string& topic, const std::string& payload, int qos, bool retain) {
-    if (m_suspended.load(std::memory_order_relaxed)) {
-        return;
+    esp_mqtt_client_handle_t client = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_clientMutex);
+        if (m_suspended.load(std::memory_order_relaxed)) {
+            return;
+        }
+        client = m_client;
+        if (!client) {
+            ESP_LOGW(TAG, "Cannot publish, MQTT client not initialized.");
+            return;
+        }
+        // The lifecycle path waits for this count to reach zero before it
+        // touches the handle, so the API call below stays outside the lock.
+        m_publishInFlight.fetch_add(1, std::memory_order_acq_rel);
     }
-    if (!m_client) {
-        ESP_LOGW(TAG, "Cannot publish, MQTT client not initialized.");
-        return;
-    }
-    esp_mqtt_client_publish(m_client, topic.c_str(), payload.c_str(), payload.length(), qos, retain);
+    esp_mqtt_client_publish(client, topic.c_str(), payload.c_str(), payload.length(), qos, retain);
+    m_publishInFlight.fetch_sub(1, std::memory_order_acq_rel);
     // Counted because "is the bridge still talking?" is otherwise unanswerable without
     // standing at a broker: a QoS 0 publish produces no event and leaves no trace on the
     // board. A window in which this does not move, while the lock layer reads the bolt,
@@ -284,10 +345,6 @@ void MqttManager::publishJson(const std::string& topic, JsonBuilder& payload, in
     if (m_suspended.load(std::memory_order_relaxed)) {
         return;
     }
-    if (!m_client) {
-        ESP_LOGW(TAG, "Cannot publish, MQTT client not initialized.");
-        return;
-    }
     JsonGuard guard = payload.extractGuard();
     char* raw = guard ? cJSON_PrintUnformatted(guard.get()) : nullptr;
     guard.reset();
@@ -295,7 +352,23 @@ void MqttManager::publishJson(const std::string& topic, JsonBuilder& payload, in
         ESP_LOGW(TAG, "Cannot publish %s, JSON payload unavailable", topic.c_str());
         return;
     }
-    esp_mqtt_client_publish(m_client, topic.c_str(), raw, static_cast<int>(strlen(raw)), qos, retain);
+    esp_mqtt_client_handle_t client = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_clientMutex);
+        if (m_suspended.load(std::memory_order_relaxed)) {
+            cJSON_free(raw);
+            return;
+        }
+        client = m_client;
+        if (!client) {
+            ESP_LOGW(TAG, "Cannot publish, MQTT client not initialized.");
+            cJSON_free(raw);
+            return;
+        }
+        m_publishInFlight.fetch_add(1, std::memory_order_acq_rel);
+    }
+    esp_mqtt_client_publish(client, topic.c_str(), raw, static_cast<int>(strlen(raw)), qos, retain);
+    m_publishInFlight.fetch_sub(1, std::memory_order_acq_rel);
     cJSON_free(raw);
     m_publishCount.fetch_add(1, std::memory_order_relaxed);
 }
@@ -331,6 +404,9 @@ void MqttManager::mqttEventHandler(void* handler_args, esp_event_base_t base, in
  * @param event_data Pointer to an `esp_mqtt_event_t`-compatible structure containing the MQTT event, topic, and payload.
  */
 void MqttManager::onMqttEvent(esp_event_base_t base, int32_t event_id, void* event_data) {
+    if (m_suspended.load(std::memory_order_acquire)) {
+        return;
+    }
     esp_mqtt_event_handle_t event = (esp_mqtt_event_handle_t)event_data;
 
     ESP_LOGD(TAG, "MQTT Event received: %d", event->event_id);
@@ -340,7 +416,9 @@ void MqttManager::onMqttEvent(esp_event_base_t base, int32_t event_id, void* eve
             ESP_LOGI(TAG, "MQTT_EVENT_CONNECTED: Connection established successfully");
             m_status.setConnected(true);
             publishMqttStatus(true, MqttErrorCode::NONE);
-            onConnected();
+            if (event->client) {
+                onConnected(event->client);
+            }
             break;
         case MQTT_EVENT_DISCONNECTED:
             ESP_LOGW(TAG, "MQTT_EVENT_DISCONNECTED: Client disconnected from broker");
@@ -434,22 +512,22 @@ void MqttManager::onMqttEvent(esp_event_base_t base, int32_t event_id, void* eve
  *
  * The retained presence message is published to the configured LWT topic with QoS 1. Subscriptions include lock state/command topics and the battery level command topic; the custom lock state command topic is subscribed only when custom states are enabled. If Home Assistant discovery is enabled in configuration, discovery payloads are published.
  */
-void MqttManager::onConnected() {
+void MqttManager::onConnected(esp_mqtt_client_handle_t client) {
     m_status.setConnected(true);
 
     publish(m_mqttConfig.lwtTopic, "online", 1, true);
 
     int ret;
-    ret = esp_mqtt_client_subscribe(m_client, m_mqttConfig.lockStateCmd.c_str(), 0);
+    ret = esp_mqtt_client_subscribe(client, m_mqttConfig.lockStateCmd.c_str(), 0);
     if (ret < 0) ESP_LOGW(TAG, "Failed to subscribe to lockStateCmd");
-    ret = esp_mqtt_client_subscribe(m_client, m_mqttConfig.lockCStateCmd.c_str(), 0);
+    ret = esp_mqtt_client_subscribe(client, m_mqttConfig.lockCStateCmd.c_str(), 0);
     if (ret < 0) ESP_LOGW(TAG, "Failed to subscribe to lockCStateCmd");
-    ret = esp_mqtt_client_subscribe(m_client, m_mqttConfig.lockTStateCmd.c_str(), 0);
+    ret = esp_mqtt_client_subscribe(client, m_mqttConfig.lockTStateCmd.c_str(), 0);
     if (ret < 0) ESP_LOGW(TAG, "Failed to subscribe to lockTStateCmd");
-    ret = esp_mqtt_client_subscribe(m_client, m_mqttConfig.btrLvlCmdTopic.c_str(), 0);
+    ret = esp_mqtt_client_subscribe(client, m_mqttConfig.btrLvlCmdTopic.c_str(), 0);
     if (ret < 0) ESP_LOGW(TAG, "Failed to subscribe to btrLvlCmdTopic");
     if (m_mqttConfig.lockEnableCustomState) {
-        ret = esp_mqtt_client_subscribe(m_client, m_mqttConfig.lockCustomStateCmd.c_str(), 0);
+        ret = esp_mqtt_client_subscribe(client, m_mqttConfig.lockCustomStateCmd.c_str(), 0);
         if (ret < 0) ESP_LOGW(TAG, "Failed to subscribe to lockCustomStateCmd");
     }
 
@@ -649,7 +727,7 @@ void MqttManager::onData(const std::string& topic, const std::string& data, bool
     auto to_u8 = [](const std::string &str, uint8_t& out) -> bool {
       const char* begin = str.c_str(); char* end = nullptr;
       unsigned long v = strtoul(begin, &end, 10);
-      if(end == begin || v < 0 || v > 255) return false;
+      if (end == begin || *end != '\0' || v > 255) return false;
       out = static_cast<uint8_t>(v); return true;
     };
     EventLockState s{
@@ -688,6 +766,11 @@ void MqttManager::onData(const std::string& topic, const std::string& data, bool
         requestTarget(LockManager::UNLOCKED);
       } else if (stateOf(3) == v) { // C_LOCKING
         requestTarget(LockManager::LOCKED);
+      } else if (position_is_measured &&
+                 (stateOf(2) == v || stateOf(0) == v || stateOf(4) == v || stateOf(5) == v)) {
+        ESP_LOGW(TAG, "Refusing custom state '%s' for a measured lock: the bolt is what answers",
+                 data.c_str());
+        return;
       } else if (stateOf(2) == v) { // C_UNLOCKED
         s.currentState = LockManager::UNLOCKED;
         s.targetState = LockManager::UNLOCKED;
@@ -838,11 +921,11 @@ void MqttManager::publishHassDiscovery() {
     }
     device.addItem("identifiers", JsonGuard(identifiers.release()));
     
-    device.addString("name", device_name.c_str());
+    device.addString("name", device_display_name.c_str());
     device.addString("manufacturer", "rednblkx");
     device.addString("model", "HomeKey-ESP32");
     device.addString("sw_version", esp_app_get_description()->version);
-    device.addString("configuration_url", fmt::format("http://{}.local", macStr).c_str());
+    device.addString("configuration_url", fmt::format("http://{}.local", device_hostname).c_str());
     device.addString("serial_number", macStr.c_str());
 
     std::string lockedStr = std::to_string(LockManager::LOCKED);

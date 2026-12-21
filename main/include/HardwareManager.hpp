@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <expected>
 #include <map>
+#include <mutex>
 #include "GPIOAllocator.hpp"
 
 class ConfigManager;
@@ -173,6 +174,10 @@ private:
     }
 
     std::map<PinFunctions, std::expected<GPIOAllocator::GPIOLease, GPIOAllocator::GPIOAllocatorError>> pinAllocations;
+    // Guards pinAllocations replacement vs timer/hw/initiator tasks. A copied
+    // GPIOLease keeps the shared PinControl alive without heap allocation.
+    mutable std::mutex m_pinMutex;
+    GPIOAllocator::GPIOLease copyLease(PinFunctions fn) const;
 
     // True when the entry holds a usable pin. acquire() succeeds for the
     // 255 "no pin" sentinel with an empty lease, so has_value() alone is not

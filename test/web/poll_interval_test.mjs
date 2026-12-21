@@ -104,7 +104,7 @@ try {
 assert(thrown === 'pollIntervalSec must be 0-65535', 'the board\'s reason is shown, never replaced');
 
 // ------------------------------------------------------------- the page itself
-const page = fs.readFileSync(path.join(SRC, 'lib/components/EqivaPairing.svelte'), 'utf8');
+const page = fs.readFileSync(path.join(SRC, 'lib/components/EqivaLinkSettings.svelte'), 'utf8');
 assert(page.includes('judgePollInterval(intervalText'), 'the page asks the tested decision, it does not re-derive one');
 assert(page.includes('eqivaPollInterval('), 'the page saves through the service, not a hand-rolled fetch');
 assert(page.includes('{#if status?.registered}'), 'the interval belongs to a registered lock: nothing to poll otherwise');
@@ -119,7 +119,8 @@ assert(/disabled=\{[^}]*shownInterval === interval\.seconds[^}]*\}/.test(page),
 for (const gone of ['Lock registered', 'stays up until that page is opened', 'justRegistered']) {
   assert(!page.includes(gone), `the redundant card stays deleted: ${gone}`);
 }
-assert(page.includes('Registered. The lock assigned user id'),
+const pairingPage = fs.readFileSync(path.join(SRC, 'lib/components/EqivaPairing.svelte'), 'utf8');
+assert(pairingPage.includes('Registered. The lock assigned user id'),
   'the registration verdict is still reported, in the pairing card, from the job that produced it');
 console.log('lock page: the standing hand-over card is gone, the verdict is not');
 

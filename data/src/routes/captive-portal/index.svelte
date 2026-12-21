@@ -1,11 +1,12 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
 	import { route } from 'sv-router/generated';
-	import qrcode from 'qrcode-generator';
 	import { saveCaptivePortalConfig, scanWiFi } from '$lib/services/api';
 	import type { CaptivePortalConfig, WiFiNetwork, EthConfig, NfcGpioPinsPreset } from '$lib/types/api';
 	import HardwareConfig from '$lib/components/HardwareConfig.svelte';
-	    import { diff } from '$lib/utils/objDiff';
+	import PasswordInput from '$lib/components/PasswordInput.svelte';
+	import Tabs from '$lib/components/Tabs.svelte';
+	import Icon from '$lib/components/Icon.svelte';
+	import { diff } from '$lib/utils/objDiff';
 
 	const colorOptions = [
 		{ value: 0, label: 'Tan', class: 'bg-[#ddd5cc] text-[#3E2723]' },
@@ -65,7 +66,7 @@
 	let networks = $state<WiFiNetwork[]>([]);
 	let scanning = $state(false);
 	let showNetworkList = $state(false);
-	let activeTab = $state<'wifi' | 'hardware' | 'network'>('wifi');
+	let activeTab = $state<'wifi' | 'hardware'>('wifi');
 	// svelte-ignore state_referenced_locally
 	let saveMessage = $state(saved ? 'Configuration saved successfully.' : '');
 
@@ -104,22 +105,22 @@
 		// WiFi is only required if Ethernet is not enabled
 		if (!config.ethernetEnabled) {
 			if (!config.wifiSsid || config.wifiSsid.length === 0) {
-				return 'WiFi SSID is required (or enable Ethernet)';
+				return 'Wi-Fi SSID is required (or enable Ethernet)';
 			}
 			if (config.wifiSsid.length > 32) {
-				return 'WiFi SSID must be 32 characters or less';
+				return 'Wi-Fi SSID must be 32 characters or less';
 			}
 			if (config.wifiPassword.length > 64) {
-				return 'WiFi password must be 64 characters or less';
+				return 'Wi-Fi password must be 64 characters or less';
 			}
 		} else {
 			// If WiFi is provided even with Ethernet, validate it
 			if (config.wifiSsid && config.wifiSsid.length > 0) {
 				if (config.wifiSsid.length > 32) {
-					return 'WiFi SSID must be 32 characters or less';
+					return 'Wi-Fi SSID must be 32 characters or less';
 				}
 				if (config.wifiPassword.length > 64) {
-					return 'WiFi password must be 64 characters or less';
+					return 'Wi-Fi password must be 64 characters or less';
 				}
 			}
 		}
@@ -128,80 +129,6 @@
 		}
 		return null;
 	}
-
-	function handleNfcPresetChange(preset: number) {
-		config.nfcPinsPreset = preset;
-		if (preset !== 255 && nfcPresets) {
-			const presetData = nfcPresets.presets[preset];
-			if (presetData) {
-				config.nfcGpioPins = [presetData.gpioPins[0], presetData.gpioPins[1], presetData.gpioPins[2], presetData.gpioPins[3]];
-				// IRQ/VEN are only meaningful for the PN7161 reader
-				if (presetData.type === 1) {
-					config.nfcIrqPin = presetData.irqPin;
-					config.nfcVenPin = presetData.venPin;
-				}
-			}
-		}
-	}
-
-	function handleEthPresetChange(preset: number) {
-		config.ethActivePreset = preset;
-		if (preset !== 255 && ethConfig?.boardPresets) {
-			const presetData = ethConfig.boardPresets[preset];
-			if (presetData) {
-				config.ethPhyType = presetData.ethChip.phy_type;
-				if (presetData.spi_conf) {
-					config.ethSpiConfig = [
-						presetData.spi_conf.spi_freq_mhz,
-						presetData.spi_conf.pin_cs,
-						presetData.spi_conf.pin_irq,
-						presetData.spi_conf.pin_rst,
-						presetData.spi_conf.pin_sck,
-						presetData.spi_conf.pin_miso,
-						presetData.spi_conf.pin_mosi,
-					];
-					config.ethRmiiConfig = config.ethRmiiConfig || [0, -1, -1, -1, 0];
-				}
-				if (presetData.rmii_conf) {
-					config.ethRmiiConfig = [
-						presetData.rmii_conf.phy_addr,
-						presetData.rmii_conf.pin_mcd,
-						presetData.rmii_conf.pin_mdio,
-						presetData.rmii_conf.pin_power,
-						presetData.rmii_conf.pin_rmii_clock,
-					];
-					config.ethSpiConfig = config.ethSpiConfig || [20, -1, -1, -1, -1, -1, -1];
-				}
-			}
-		}
-	}
-
-	// Watch ethActivePreset changes and apply preset config
-	$effect(() => {
-		const preset = config.ethActivePreset;
-		if (preset !== undefined) {
-			handleEthPresetChange(preset);
-		}
-	});
-
-	// Watch nfcPinsPreset changes and apply/restore pins
-	$effect(() => {
-		const preset = config.nfcPinsPreset;
-		if (preset !== undefined) {
-			handleNfcPresetChange(preset);
-		}
-	});
-
-	// Watch nfcReaderType and reset preset to custom (255)
-	// svelte-ignore state_referenced_locally
-	let prevNfcReaderType = $state(config?.nfcReaderType);
-	$effect(() => {
-		const current = config.nfcReaderType;
-		if (current !== prevNfcReaderType) {
-			prevNfcReaderType = current;
-			config.nfcPinsPreset = 255;
-		}
-	});
 
 	async function handleScan() {
 		scanning = true;
@@ -212,10 +139,10 @@
 				networks = result.data ?? [];
 				showNetworkList = true;
 			} else {
-				error = 'error' in result ? result.error : 'Failed to scan WiFi networks';
+				error = 'error' in result ? result.error : 'Failed to scan Wi-Fi networks';
 			}
 		} catch (err) {
-			error = err instanceof Error ? err.message : 'Failed to scan WiFi networks';
+			error = err instanceof Error ? err.message : 'Failed to scan Wi-Fi networks';
 		} finally {
 			scanning = false;
 		}
@@ -280,19 +207,21 @@
 
 <div class="panel panel-pad">
 	{#if saved && continueUrl}
-		<h2 class="panel-title text-lg">Wi-Fi setup complete.</h2>
+		<h1 class="panel-title text-lg">Wi-Fi setup complete.</h1>
 		<p class="mt-2 text-sm text-muted">
 			The board is on your network at <span class="font-mono select-all">http://{acquiredIP}/</span>.
 			{saveMessage}
 		</p>
 		<!-- An explicit target also bypasses sv-router when the portal was opened by IP. -->
-		<a class="link mt-3 inline-block text-sm" href={continueUrl} target="_blank" rel="noopener">Continue in Safari</a>
-		<p class="mt-2 text-sm text-muted">
+		<a class="btn btn-primary mt-4 w-full" href={continueUrl} target="_blank" rel="noopener">
+			Continue in Safari
+		</a>
+		<p class="mt-3 text-center text-xs text-muted">
 			Open it in <span class="font-semibold">Safari</span>. Registering a lock needs
 			the phone camera, which this window cannot open.
 		</p>
 	{:else if saved}
-		<h2 class="panel-title text-lg">Configuration saved.</h2>
+		<h1 class="panel-title text-lg">Configuration saved.</h1>
 		<p class="mt-2 text-sm">{saveMessage}</p>
 		<!-- No address, so there is nothing to be handed to: the board keeps its
 		     access point up rather than leaving the person with neither. -->
@@ -302,9 +231,9 @@
 			network name and password, then try again.
 		</p>
 	{:else}
-		<h2 class="text-center text-xl font-bold">Configure Your Device</h2>
+		<h1 class="text-center text-xl font-bold">Configure Your Device</h1>
 		<p class="mb-3 mt-1 text-center text-sm text-muted">
-			Enter your WiFi credentials and device settings to get started.
+			Enter Wi-Fi credentials and device settings to begin.
 		</p>
 		<!-- Wi-Fi only, on purpose. Pairing needs the phone's camera, and iOS
 		     presents this page inside a Captive Network Assistant window that
@@ -318,41 +247,34 @@
 		</p>
 		<form onsubmit={handleSubmit} class="space-y-4">
 			<!-- Tabs -->
-			<div class="tabs" role="tablist" aria-label="Setup sections">
-				<button
-					type="button"
-					role="tab"
-					aria-selected={activeTab === 'wifi'}
-					class="tab {activeTab === 'wifi' ? 'tab-active' : ''}"
-					onclick={() => activeTab = 'wifi'}
-				>
-					WiFi &amp; HomeKit
-				</button>
-				<button
-					type="button"
-					role="tab"
-					aria-selected={activeTab === 'hardware'}
-					class="tab {activeTab === 'hardware' ? 'tab-active' : ''}"
-					onclick={() => activeTab = 'hardware'}
-				>
-					Hardware
-				</button>
-			</div>
+			<Tabs
+				tabs={[
+					{ id: 'wifi', label: 'Wi-Fi & HomeKit' },
+					{ id: 'hardware', label: 'Hardware' }
+				]}
+				bind:active={activeTab}
+				label="Setup sections"
+				idPrefix="setup"
+			/>
 
 			<!-- WiFi Tab -->
 			{#if activeTab === 'wifi'}
-				<div class="space-y-4">
+				<div id="setup-panel-wifi" role="tabpanel" aria-labelledby="setup-tab-wifi" class="space-y-4">
 					<div class="field">
-						<label class="field-label" for="wifiSsid">WiFi Network Name (SSID)</label>
+						<label class="field-label" for="wifiSsid">Wi-Fi Network Name (SSID)</label>
 						<div class="flex gap-2">
 							<input
 								type="text"
 								id="wifiSsid"
 								bind:value={config.wifiSsid}
-								placeholder="Enter or select your WiFi name"
+								placeholder="Enter or select your Wi-Fi name"
 								class="input flex-1"
 								maxlength="32"
 								disabled={loading}
+								autocomplete="off"
+								autocapitalize="none"
+								autocorrect="off"
+								spellcheck="false"
 							/>
 							<button
 								type="button"
@@ -365,16 +287,14 @@
 								{#if scanning}
 									<span class="loading-spinner loading-sm"></span>
 								{:else}
-									<svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
-										<path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-									</svg>
+									<Icon name="wifi" size={16} />
 								{/if}
 							</button>
 						</div>
 						{#if showNetworkList && networks.length > 0}
 							<div class="mt-2 max-h-48 overflow-y-auto rounded-lg border border-line bg-base-200">
 								<div class="border-b border-line bg-base-300/50 px-3 py-2 text-xs font-medium text-muted">
-									Found {networks.length} network{networks.length === 1 ? '' : 's'} - Click to select
+									Found {networks.length} network{networks.length === 1 ? '' : 's'} — tap to select
 								</div>
 								{#each networks as network (network.ssid)}
 									<button
@@ -383,15 +303,13 @@
 										onclick={() => selectNetwork(network.ssid)}
 									>
 										<div class="flex min-w-0 items-center gap-2">
-											<svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
-												<path stroke-linecap="round" stroke-linejoin="round" d="M8.111 16.404a5.5 5.5 0 017.778 0M12 20h.01m-7.08-7.071c3.904-3.905 10.236-3.905 14.141 0M1.394 9.393c5.857-5.857 15.355-5.857 21.213 0" />
-											</svg>
+											<Icon name="wifi" size={16} class="shrink-0 text-muted" />
 											<span class="truncate">{network.ssid}</span>
 											{#if network.auth === 'OPEN'}
 												<span class="badge">Open</span>
 											{/if}
 										</div>
-										<div class="flex shrink-0 items-center gap-1 text-[11px] text-muted">
+										<div class="flex shrink-0 items-center gap-1 text-xs text-muted">
 											{#if network.rssi > -50}
 												<span class="text-ok">●●●●</span>
 											{:else if network.rssi > -60}
@@ -414,36 +332,35 @@
 								</button>
 							</div>
 						{:else if showNetworkList && networks.length === 0}
-							<div class="alert alert-warning mt-2 text-xs">
-								<span>No networks found</span>
+							<div class="alert alert-warning mt-2 text-xs" role="status">
+								<span>No networks found nearby. Try scanning again.</span>
 							</div>
 						{/if}
 					</div>
 
 					<div class="field">
-						<label class="field-label" for="wifiPassword">WiFi Password</label>
-						<input
-							type="password"
+						<label class="field-label" for="wifiPassword">Wi-Fi Password</label>
+						<PasswordInput
 							id="wifiPassword"
 							bind:value={config.wifiPassword}
-							placeholder="Enter your WiFi password"
-							class="input"
-							maxlength="64"
+							placeholder="Enter your Wi-Fi password"
+							maxlength={64}
 							disabled={loading}
+							autocomplete="off"
 						/>
 					</div>
 
 					<div class="field">
-						<label class="field-label" for="accessPointPassword">AP New Password</label>
-						<input
-							type="password"
+						<label class="field-label" for="accessPointPassword">New Setup AP Password</label>
+						<PasswordInput
 							id="accessPointPassword"
 							bind:value={config.accessPointPassword}
-							placeholder="Enter new AP password (optional)"
-							class="input"
-							maxlength="64"
+							placeholder="Optional, 8–63 characters"
+							maxlength={63}
 							disabled={loading}
+							autocomplete="new-password"
 						/>
+						<span class="field-help">Blank keeps the current AP password.</span>
 					</div>
 
 					<div class="field">
@@ -452,21 +369,25 @@
 							type="text"
 							id="setupCode"
 							bind:value={config.setupCode}
-							placeholder="8-digit code"
+							placeholder="46637726"
 							class="input font-mono tracking-wider"
 							maxlength="8"
+							inputmode="numeric"
+							pattern={'[0-9]{8}'}
+							autocomplete="off"
 							disabled={loading}
+							title="Exactly 8 digits"
 						/>
-						<span class="field-help">Exactly 8 digits required</span>
+						<span class="field-help">8 digits; Apple Home shows it as 466-37-726.</span>
 					</div>
 
-					<div class="field">
-						<label class="field-label" for="hkColor">HomeKey Finish Color</label>
-						<input type="hidden" id="hkColor" value={config.hk_key_color} />
+					<div class="field" role="group" aria-labelledby="hkColor">
+						<span class="field-label" id="hkColor">HomeKey Finish Color</span>
 						<div class="grid grid-cols-2 gap-2">
 							{#each colorOptions as color}
 								<button
 									type="button"
+									aria-pressed={config.hk_key_color === color.value}
 									class="btn border-transparent {config.hk_key_color === color.value ? 'ring-2 ring-primary ring-offset-2 ring-offset-base-200' : ''} {color.class}"
 									onclick={() => config.hk_key_color = color.value}
 									disabled={loading}
@@ -481,6 +402,7 @@
 
 			<!-- Hardware Tab -->
 			{#if activeTab === 'hardware'}
+				<div id="setup-panel-hardware" role="tabpanel" aria-labelledby="setup-tab-hardware" class="space-y-4">
 				<HardwareConfig
 					bind:nfcGpioPins={config.nfcGpioPins}
 					bind:nfcPinsPreset={config.nfcPinsPreset}
@@ -499,11 +421,12 @@
 					bind:nfcFastPollingEnabled={config.nfcFastPollingEnabled}
 					bind:overrideStrappingRestriction={config.overrideStrappingRestriction}
 				/>
+				</div>
 			{/if}
 
 			<!-- Error Message -->
 			{#if error}
-				<div class="alert alert-error text-xs">
+				<div class="alert alert-error text-xs" role="alert">
 					<span>{error}</span>
 				</div>
 			{/if}

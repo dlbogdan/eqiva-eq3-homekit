@@ -5,13 +5,16 @@ let notificationId = 0;
 class NotificationStore {
   notifications : Notification[] = $state([]);
 
-  add(type : NotificationType, message : string, timeout : number = 5000) {
+  add(type : NotificationType, message : string, timeout? : number) {
     const id = (++notificationId).toString();
-    const notification : Notification = { id, type, message, timeout };
+    const minimum = type === 'error' ? 12000 : type === 'warning' ? 8000 : 5000;
+    const fallback = Math.max(minimum, Math.min(15000, message.length * 80));
+    const duration = timeout ?? fallback;
+    const notification : Notification = { id, type, message, timeout: duration };
     this.notifications.push(notification);
 
-    if (timeout > 0) {
-      setTimeout(() => this.remove(id), timeout);
+    if (duration > 0) {
+      setTimeout(() => this.remove(id), duration);
     }
   }
 

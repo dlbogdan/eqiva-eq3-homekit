@@ -17,17 +17,16 @@
 	}
 
 	function getIcon(type: NotificationType): string {
-		return type === 'success' ? 'check' : type === 'error' || type === 'warning' ? 'alert' : 'overview';
+		return type === 'success' ? 'check' : type === 'info' ? 'info' : 'alert';
 	}
 </script>
 
-<div class="toast" role="region" aria-live="polite" aria-label="Notifications">
+<div class="toast" role="region" aria-label="Notifications">
 	{#each notifications.notifications as notification (notification.id)}
 		<div
 			class="alert {getAlertClass(notification.type)} shadow-lg"
-			role="alert"
+			role={notification.type === 'error' || notification.type === 'warning' ? 'alert' : 'status'}
 			aria-atomic="true"
-			aria-live="assertive"
 		>
 			<Icon name={getIcon(notification.type)} size={16} class="mt-0.5 shrink-0" />
 			<span class="min-w-0 flex-1">{notification.message}</span>

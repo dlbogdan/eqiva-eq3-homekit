@@ -58,7 +58,7 @@ std::unique_ptr<NfcManager::AuthSession> NfcManager::buildAuthSession() {
   auth->store = std::make_unique<SnapshotCredentialStore>(
       m_readerDataManager, std::move(snapshot));
   ddk::SessionConfig config;
-  config.target_flow = authFlow;
+  config.target_flow = authFlow.load(std::memory_order_relaxed);
   // Constructing the Session runs mbedTLS P-256 ephemeral key generation
   // (~50 ms on ESP32) -- the cost precompute moves off the tap path.
   auth->session = std::make_unique<ddk::Session>(
@@ -137,15 +137,9 @@ NfcManager::NfcManager(NvsCredentialStore& readerDataManager,
     if(ec) { ESP_LOGE(TAG, "Failed to deserialize HomeKit event: %s", ec.message().c_str()); return; }
     switch(hk_event.type) {
       case ACCESSDATA_CHANGED: {
-        const auto readerGid = readerDataManager.identitySnapshot().group_identifier;
-        if (readerGid.size() == 8) {
-            std::copy(ECP_HEAD, ECP_HEAD + 8, m_ecpData.begin());
-            memcpy(m_ecpData.data() + 8, readerGid.data(), 8);
-            Utils::crc16a(m_ecpData.data(), 16, m_ecpData.data() + 16);
-        } else {
-            std::fill(m_ecpData.begin(), m_ecpData.end(), 0);
-        }
-        
+        // The polling task owns m_ecpData and applies this before its next
+        // updateECP()/poll; never rewrite the array from the event task while
+        // the reader may be transmitting it.
         m_reconfigRequested.store(true, std::memory_order_release);
         invalidateAuthCache();
       }
@@ -153,7 +147,7 @@ NfcManager::NfcManager(NvsCredentialStore& readerDataManager,
       case DEBUG_AUTH_FLOW: {
         EventValueChanged s = alpaca::deserialize<EventValueChanged>(hk_event.data, ec);
         if(!ec){
-          authFlow = ddk::Flow(s.newValue);
+          authFlow.store(ddk::Flow(s.newValue), std::memory_order_release);
           // Cached sessions bake target_flow into their SessionConfig at
           // construction, so drop any built for the previous flow.
           invalidateAuthCache();
@@ -171,6 +165,17 @@ NfcManager::NfcManager(NvsCredentialStore& readerDataManager,
 
 NfcManager::~NfcManager() = default;
 
+void NfcManager::refreshEcpData() {
+    const auto readerGid = m_readerDataManager.identitySnapshot().group_identifier;
+    if (readerGid.size() == 8) {
+        std::copy(ECP_HEAD, ECP_HEAD + 8, m_ecpData.begin());
+        memcpy(m_ecpData.data() + 8, readerGid.data(), 8);
+        Utils::crc16a(m_ecpData.data(), 16, m_ecpData.data() + 16);
+    } else {
+        std::fill(m_ecpData.begin(), m_ecpData.end(), 0);
+    }
+}
+
 /**
  * @brief Initialize the selected NFC reader and start the NFC polling task.
  *
@@ -180,13 +185,7 @@ NfcManager::~NfcManager() = default;
  * @return `true` if the NFC polling task was started, `false` otherwise.
  */
 bool NfcManager::begin() {
-    const auto readerGid = m_readerDataManager.identitySnapshot().group_identifier;
-    if (readerGid.size() == 8) {
-        memcpy(m_ecpData.data() + 8, readerGid.data(), 8);
-        Utils::crc16a(m_ecpData.data(), 16, m_ecpData.data() + 16);
-    } else if(readerGid.size() == 0) {
-        std::fill(m_ecpData.begin(), m_ecpData.end(), 0);
-    }
+    refreshEcpData();
     if (m_nfcReaderType == NFC_NONE) {
         // Deliberately not an error and deliberately no polling task: a board
         // with no reader should boot quietly instead of retrying a bus that is
@@ -302,6 +301,7 @@ void NfcManager::pollingTask() {
     while (true) {
         if (m_reconfigRequested.exchange(false, std::memory_order_acq_rel)) {
           ESP_LOGI(TAG, "ECP Frame update requested...");
+          refreshEcpData();
           if (m_reader) {
               if (!m_reader->updateECP()) {
                   ESP_LOGE(TAG, "ECP update failed; performing full reader re-initialization.");

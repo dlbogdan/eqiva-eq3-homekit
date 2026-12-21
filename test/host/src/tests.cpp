@@ -578,7 +578,7 @@ void testPairingSlotPolicy() {
   CHECK(supersededOnCommit(both, 2, lockB).empty());
 
   // A first registration replaces nothing.
-  CHECK(supersededOnCommit({SlotFacts{true, true, lockA, true}}, 0, lockA).empty());
+  CHECK(supersededOnCommit(std::vector<SlotFacts>{SlotFacts{true, true, lockA, true}}, 0, lockA).empty());
 }
 
 void testSetupFinishGate() {

@@ -3,6 +3,7 @@
 #include "MbedtlsHelpers.hpp"
 #include "cJSON.h"
 #include "config.hpp"
+#include "DeviceIdentity.hpp"
 #include "BleTxPower.hpp"
 #include <cmath>
 #include <cstddef>
@@ -591,6 +592,11 @@ bool ConfigManager::saveConfigToNvs(const char *key, const ConfigView& view) {
     buf = serialize<espConfig::https_certs_t>(view);
   }
 
+  if (buf.empty()) {
+    ESP_LOGE(TAG, "Config '%s' serialization produced no data; NVS save aborted.", key);
+    return false;
+  }
+
   esp_err_t set_err = nvs_set_blob(m_nvsHandle, key, buf.data(), buf.size());
 
   if (set_err != ESP_OK) {
@@ -798,24 +804,36 @@ void ConfigManager::deserialize(msgpack_object obj, std::string type, ConfigView
   }
 }
 
-// Write callback for the fixed serialize buffer: mirrors msgpack_sbuffer_write
-// but never reallocates. On overflow it reports failure so the caller can
-// abort the save instead of persisting a truncated blob.
-struct FixedSbuffer {
-  msgpack_sbuffer sbuf;
-  bool overflowed = false;
+// Two-pass writer for config serialization: the first pass counts the exact
+// MessagePack size, then one vector of that size is allocated and filled by a
+// second pass. This replaces the old fixed 2048-byte stack buffer (which could
+// not fit TLS certificates) and avoids geometric reallocation on the tight
+// classic-ESP32 heap.
+struct ConfigPackWriter {
+  uint8_t* data = nullptr;
+  size_t capacity = 0;
+  size_t size = 0;
+  bool count_only = true;
+  bool overflow = false;
 };
 
-static int fixed_sbuffer_write(void* data, const char* buf, size_t len) {
-  auto* state = static_cast<FixedSbuffer*>(data);
-  msgpack_sbuffer* sbuf = &state->sbuf;
+static int config_pack_write(void* ctx, const char* buf, size_t len) {
+  auto* writer = static_cast<ConfigPackWriter*>(ctx);
   if (!buf) return 0;
-  if (sbuf->size + len > sbuf->alloc) {
-    state->overflowed = true; // caller aborts; never reallocates
+  if (writer->count_only) {
+    if (writer->size > SIZE_MAX - len) {
+      writer->overflow = true;
+      return -1;
+    }
+    writer->size += len;
+    return 0;
+  }
+  if (len > writer->capacity - writer->size) {
+    writer->overflow = true;
     return -1;
   }
-  memcpy(sbuf->data + sbuf->size, buf, len);
-  sbuf->size += len;
+  memcpy(writer->data + writer->size, buf, len);
+  writer->size += len;
   return 0;
 }
 
@@ -831,15 +849,6 @@ template <typename ConfigType>
  * @return std::vector<uint8_t> Byte vector containing the MessagePack-encoded configuration.
  */
 std::vector<uint8_t> ConfigManager::serialize(const ConfigView& view) {
-  static constexpr size_t kSerializeBufSize = 2048;
-  uint8_t serialize_buf[kSerializeBufSize];
-
-  FixedSbuffer state;
-  state.sbuf.size = 0;
-  state.sbuf.alloc = kSerializeBufSize;
-  state.sbuf.data = reinterpret_cast<char*>(serialize_buf);
-  msgpack_packer pk;
-  msgpack_packer_init(&pk, &state, fixed_sbuffer_write);
   FieldRange primary{}, secondary{};
   if constexpr (std::is_same_v<espConfig::misc_config_t, ConfigType>){
     primary = sectionRange("misc");
@@ -855,111 +864,128 @@ std::vector<uint8_t> ConfigManager::serialize(const ConfigView& view) {
     primary = sectionRange("https");
   }
   const size_t mapSize = (primary.last - primary.first) + (secondary.last - secondary.first);
-  msgpack_pack_map(&pk, mapSize); // Pack the map size
 
-  for (auto section : {primary, secondary}) {
-    for (const ConfigField* it = section.first; it != section.last; ++it) {
-      const ConfigField& f = *it;
-      const size_t keyLen = strlen(f.name);
-      msgpack_pack_str(&pk, keyLen); // Pack the key (string) size
-      msgpack_pack_str_body(&pk, f.name, keyLen); // Pack the key (string) body
+  auto packInto = [&](ConfigPackWriter& state) {
+    msgpack_packer pk;
+    msgpack_packer_init(&pk, &state, config_pack_write);
+    msgpack_pack_map(&pk, mapSize); // Pack the map size
 
-      switch (f.type) {
-      case FieldType::Str: {
-        const auto* s = fieldPtr<std::string>(view, f);
-        msgpack_pack_str(&pk, s->size());
-        msgpack_pack_str_body(&pk, s->data(), s->size());
-        break;
-      }
-      case FieldType::Bool:
-        if (*fieldPtr<bool>(view, f)) {
-          msgpack_pack_true(&pk);
-        } else {
-          msgpack_pack_false(&pk);
+    for (auto section : {primary, secondary}) {
+      for (const ConfigField* it = section.first; it != section.last; ++it) {
+        const ConfigField& f = *it;
+        const size_t keyLen = strlen(f.name);
+        msgpack_pack_str(&pk, keyLen); // Pack the key (string) size
+        msgpack_pack_str_body(&pk, f.name, keyLen); // Pack the key (string) body
+
+        switch (f.type) {
+        case FieldType::Str: {
+          const auto* str = fieldPtr<std::string>(view, f);
+          msgpack_pack_str(&pk, str->size());
+          msgpack_pack_str_body(&pk, str->data(), str->size());
+          break;
         }
-        break;
-      case FieldType::U8:
-        msgpack_pack_unsigned_char(&pk, *fieldPtr<uint8_t>(view, f));
-        break;
-      case FieldType::U16:
-        msgpack_pack_unsigned_short(&pk, *fieldPtr<uint16_t>(view, f));
-        break;
-      case FieldType::I8:
-        msgpack_pack_int(&pk, *fieldPtr<int8_t>(view, f));
-        break;
-      case FieldType::Arr3:
-      case FieldType::Arr4:
-      case FieldType::Arr5:
-      case FieldType::Arr7: {
-        const uint8_t* data = nullptr;
-        size_t n = 0;
-        if (f.type == FieldType::Arr3) { data = fieldPtr<std::array<uint8_t,3>>(view, f)->data(); n = 3; }
-        else if (f.type == FieldType::Arr4) { data = fieldPtr<std::array<uint8_t,4>>(view, f)->data(); n = 4; }
-        else if (f.type == FieldType::Arr5) { data = fieldPtr<std::array<uint8_t,5>>(view, f)->data(); n = 5; }
-        else { data = fieldPtr<std::array<uint8_t,7>>(view, f)->data(); n = 7; }
-        msgpack_pack_array(&pk, n);
-        for (size_t i = 0; i < n; ++i) {
-          msgpack_pack_unsigned_char(&pk, data[i]);
+        case FieldType::Bool:
+          if (*fieldPtr<bool>(view, f)) {
+            msgpack_pack_true(&pk);
+          } else {
+            msgpack_pack_false(&pk);
+          }
+          break;
+        case FieldType::U8:
+          msgpack_pack_unsigned_char(&pk, *fieldPtr<uint8_t>(view, f));
+          break;
+        case FieldType::U16:
+          msgpack_pack_unsigned_short(&pk, *fieldPtr<uint16_t>(view, f));
+          break;
+        case FieldType::I8:
+          msgpack_pack_int(&pk, *fieldPtr<int8_t>(view, f));
+          break;
+        case FieldType::Arr3:
+        case FieldType::Arr4:
+        case FieldType::Arr5:
+        case FieldType::Arr7: {
+          const uint8_t* data = nullptr;
+          size_t n = 0;
+          if (f.type == FieldType::Arr3) { data = fieldPtr<std::array<uint8_t,3>>(view, f)->data(); n = 3; }
+          else if (f.type == FieldType::Arr4) { data = fieldPtr<std::array<uint8_t,4>>(view, f)->data(); n = 4; }
+          else if (f.type == FieldType::Arr5) { data = fieldPtr<std::array<uint8_t,5>>(view, f)->data(); n = 5; }
+          else { data = fieldPtr<std::array<uint8_t,7>>(view, f)->data(); n = 7; }
+          msgpack_pack_array(&pk, n);
+          for (size_t i = 0; i < n; ++i) {
+            msgpack_pack_unsigned_char(&pk, data[i]);
+          }
+          break;
         }
-        break;
-      }
-      case FieldType::ColorMap: {
-        const auto* m = fieldPtr<std::map<espConfig::actions_config_t::colorMap, uint8_t>>(view, f);
-        msgpack_pack_array(&pk, m->size());
-        for (const auto& map_pair : *m) {
-          msgpack_pack_array(&pk, 2);
-          msgpack_pack_unsigned_char(&pk, static_cast<uint8_t>(map_pair.first));
-          msgpack_pack_unsigned_char(&pk, map_pair.second);
+        case FieldType::ColorMap: {
+          const auto* m = fieldPtr<std::map<espConfig::actions_config_t::colorMap, uint8_t>>(view, f);
+          msgpack_pack_array(&pk, m->size());
+          for (const auto& map_pair : *m) {
+            msgpack_pack_array(&pk, 2);
+            msgpack_pack_unsigned_char(&pk, static_cast<uint8_t>(map_pair.first));
+            msgpack_pack_unsigned_char(&pk, map_pair.second);
+          }
+          break;
         }
-        break;
-      }
-      case FieldType::StrMap: {
-        const auto* m = fieldPtr<std::map<std::string, uint8_t>>(view, f);
-        msgpack_pack_map(&pk, m->size());
-        for (const auto& map_pair : *m) {
-          msgpack_pack_str(&pk, map_pair.first.size());
-          msgpack_pack_str_body(&pk, map_pair.first.data(), map_pair.first.size());
-          msgpack_pack_unsigned_char(&pk, map_pair.second);
+        case FieldType::StrMap: {
+          const auto* m = fieldPtr<std::map<std::string, uint8_t>>(view, f);
+          msgpack_pack_map(&pk, m->size());
+          for (const auto& map_pair : *m) {
+            msgpack_pack_str(&pk, map_pair.first.size());
+            msgpack_pack_str_body(&pk, map_pair.first.data(), map_pair.first.size());
+            msgpack_pack_unsigned_char(&pk, map_pair.second);
+          }
+          break;
         }
-        break;
-      }
-      case FieldType::U8Arr6:
-      case FieldType::U8Arr2: {
-        // Encoded as an array of [name, value] pairs, matching the legacy
-        // [string, value] map encoding so NVS blobs stay compatible.
-        const uint8_t* vals = nullptr;
-        const char* const* names = nullptr;
-        size_t n = 0;
-        if (f.type == FieldType::U8Arr6) {
-          vals = fieldPtr<std::array<uint8_t,6>>(view, f)->data();
-          names = espConfig::mqttConfig_t::customLockStateNames;
-          n = 6;
-        } else {
-          vals = fieldPtr<std::array<uint8_t,2>>(view, f)->data();
-          names = espConfig::mqttConfig_t::customLockActionNames;
-          n = 2;
+        case FieldType::U8Arr6:
+        case FieldType::U8Arr2: {
+          // Encoded as an array of [name, value] pairs, matching the legacy
+          // [string, value] map encoding so NVS blobs stay compatible.
+          const uint8_t* vals = nullptr;
+          const char* const* names = nullptr;
+          size_t n = 0;
+          if (f.type == FieldType::U8Arr6) {
+            vals = fieldPtr<std::array<uint8_t,6>>(view, f)->data();
+            names = espConfig::mqttConfig_t::customLockStateNames;
+            n = 6;
+          } else {
+            vals = fieldPtr<std::array<uint8_t,2>>(view, f)->data();
+            names = espConfig::mqttConfig_t::customLockActionNames;
+            n = 2;
+          }
+          msgpack_pack_array(&pk, n);
+          for (size_t i = 0; i < n; ++i) {
+            msgpack_pack_array(&pk, 2);
+            const size_t nl = strlen(names[i]);
+            msgpack_pack_str(&pk, nl);
+            msgpack_pack_str_body(&pk, names[i], nl);
+            msgpack_pack_unsigned_char(&pk, vals[i]);
+          }
+          break;
         }
-        msgpack_pack_array(&pk, n);
-        for (size_t i = 0; i < n; ++i) {
-          msgpack_pack_array(&pk, 2);
-          const size_t nl = strlen(names[i]);
-          msgpack_pack_str(&pk, nl);
-          msgpack_pack_str_body(&pk, names[i], nl);
-          msgpack_pack_unsigned_char(&pk, vals[i]);
         }
-        break;
-      }
       }
     }
+  };
+
+  ConfigPackWriter measure;
+  measure.count_only = true;
+  packInto(measure);
+  if (measure.overflow || measure.size == 0) {
+    ESP_LOGE(TAG, "Config serialization failed (overflow=%d size=%u); NVS save aborted.",
+             measure.overflow ? 1 : 0, static_cast<unsigned>(measure.size));
+    return {};
   }
 
-  std::vector<uint8_t> serialized_data;
-  if (state.overflowed) {
-    ESP_LOGE(TAG, "Config serialize overflow (> %zu bytes); NVS save aborted.", kSerializeBufSize);
-  } else if (state.sbuf.size > 0) {
-    serialized_data.assign(reinterpret_cast<uint8_t*>(state.sbuf.data), reinterpret_cast<uint8_t*>(state.sbuf.data) + state.sbuf.size);
-  } else {
-    ESP_LOGE(TAG, "Config serialization produced an empty blob; NVS save aborted.");
+  std::vector<uint8_t> serialized_data(measure.size);
+  ConfigPackWriter writer;
+  writer.count_only = false;
+  writer.data = serialized_data.data();
+  writer.capacity = serialized_data.size();
+  packInto(writer);
+  if (writer.overflow || writer.size != measure.size) {
+    ESP_LOGE(TAG, "Config serialization write mismatch (wrote %u of %u); NVS save aborted.",
+             static_cast<unsigned>(writer.size), static_cast<unsigned>(measure.size));
+    return {};
   }
   return serialized_data;
 }
@@ -1009,7 +1035,18 @@ bool ConfigManager::applyJson(const std::string& json_string, ConfigView& view) 
       switch (entry->type) {
       case FieldType::Str:
         if (cJSON_IsString(it)) {
-          fieldPtr<std::string>(view, *entry)->assign(it->valuestring);
+          const std::string value = it->valuestring ? it->valuestring : "";
+          if (strcmp(section, "misc") == 0 && strcmp(keyStr, "deviceName") == 0) {
+            std::string normalized;
+            if (!device_identity::normalizeDisplayName(value, &normalized)) {
+              ESP_LOGW(TAG, "Validation failed for '%s': name must be 1-64 printable characters.", keyStr);
+              valid = false;
+              break;
+            }
+            fieldPtr<std::string>(view, *entry)->assign(normalized);
+          } else {
+            fieldPtr<std::string>(view, *entry)->assign(value);
+          }
         } else {
           ESP_LOGW(TAG, "Validation failed for '%s': type mismatch, expected string.", keyStr);
           valid = false;
@@ -1804,22 +1841,25 @@ bool ConfigManager::saveCertificate(espConfig::CertType certType, const std::str
 
     const char* typeStr = "";
     bool isHttps = false;
+    const bool isMqttSsl = certType == espConfig::CertType::MQTT_CA ||
+                           certType == espConfig::CertType::MQTT_CLIENT ||
+                           certType == espConfig::CertType::MQTT_PRIVATE_KEY;
+    if (isMqttSsl) {
+        ensureMqttSslLoaded();
+    }
     const espConfig::mqtt_ssl_t oldSsl = m_mqttSslConfig;
     const espConfig::https_certs_t oldHttps = m_httpsCertsConfig;
 
     switch(certType) {
         case espConfig::CertType::MQTT_CA:
-            ensureMqttSslLoaded();
             m_mqttSslConfig.caCert = stored;
             typeStr = "CA certificate";
             break;
         case espConfig::CertType::MQTT_CLIENT:
-            ensureMqttSslLoaded();
             m_mqttSslConfig.clientCert = stored;
             typeStr = "Client certificate";
             break;
         case espConfig::CertType::MQTT_PRIVATE_KEY:
-            ensureMqttSslLoaded();
             m_mqttSslConfig.clientKey = stored;
             typeStr = "Private key";
             break;
@@ -1863,22 +1903,25 @@ bool ConfigManager::deleteCertificate(espConfig::CertType certType) {
 
     const char* typeStr = "";
     bool isHttps = false;
+    const bool isMqttSsl = certType == espConfig::CertType::MQTT_CA ||
+                           certType == espConfig::CertType::MQTT_CLIENT ||
+                           certType == espConfig::CertType::MQTT_PRIVATE_KEY;
+    if (isMqttSsl) {
+        ensureMqttSslLoaded();
+    }
     const espConfig::mqtt_ssl_t oldSsl = m_mqttSslConfig;
     const espConfig::https_certs_t oldHttps = m_httpsCertsConfig;
 
     switch(certType) {
         case espConfig::CertType::MQTT_CA:
-            ensureMqttSslLoaded();
             m_mqttSslConfig.caCert.clear();
             typeStr = "CA";
             break;
         case espConfig::CertType::MQTT_CLIENT:
-            ensureMqttSslLoaded();
             m_mqttSslConfig.clientCert.clear();
             typeStr = "Client";
             break;
         case espConfig::CertType::MQTT_PRIVATE_KEY:
-            ensureMqttSslLoaded();
             m_mqttSslConfig.clientKey.clear();
             typeStr = "Private Key";
             break;

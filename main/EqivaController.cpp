@@ -1057,6 +1057,11 @@ bool EqivaController::forgetLocks() {
 }
 
 bool EqivaController::performForgetLocks() {
+  // Drop any held persistent connection before forgetting the credential: the
+  // forgotten lock must not stay connected (battery drain, vendor app blocked),
+  // and a later pairing must not reuse this link for another lock address.
+  m_runner.dropHeldLink();
+
   const size_t attempted = m_store.lockCount();
   bool removed = true;
   // remove() compacts the store, so the records shift under a walking index:
@@ -1065,6 +1070,11 @@ bool EqivaController::performForgetLocks() {
     removed = m_store.remove(0) && removed;
   }
   m_credentialSuspect.store(false);
+  m_calibration = {};
+  m_calNeeded.store(false);
+  m_calReason.store(static_cast<int>(eqivaPolicy::CalibrationReason::None));
+  m_calUnknownReads.store(0);
+  m_batteryLow.store(false);
   // A request nobody can any longer satisfy would otherwise keep the lock layer,
   // and the Home app, waiting for a bolt this board holds no credential for.
   const auto request = m_requests.snapshot();

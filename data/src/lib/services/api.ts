@@ -20,6 +20,25 @@ export async function rebootDevice() {
   }
 }
 
+export async function factoryReset() {
+  try {
+    const response = await fetch('/factory_reset', {
+      method: 'POST',
+      cache: 'no-store'
+    });
+
+    const result: ApiResponse = await response.json();
+    if (!response.ok || !result.success) {
+      notifications.addError('error' in result ? result.error : 'Factory reset failed');
+      return;
+    }
+    notifications.addSuccess(result.message);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unknown error occurred';
+    notifications.addError(`Failed to send request: ${message}`);
+  }
+}
+
 export async function resetPairings() {
   try {
     const response = await fetch(`/reset_hk_pair`, {

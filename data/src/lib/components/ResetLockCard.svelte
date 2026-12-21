@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { eqivaForget, getEqivaStatus } from '$lib/services/eqiva';
 	import { notifications } from '$lib/stores/notifications.svelte.js';
+	import { confirm } from '$lib/stores/confirm.svelte';
 
 	/**
 	 * Erase the stored EQIVA lock credential from the board.
@@ -41,15 +42,16 @@
 				status.pendingPairing && !status.credentialConfirmed
 					? '\n\nA pairing is in progress: part of it may already be stored in the lock.'
 					: '';
-			if (
-				!confirm(
-					`Forget ${which}?\n\n` +
-						`The credential is erased from this board's flash and cannot be recovered here: the lock must be registered again from its Key Card.\n\n` +
-						`The lock is not told anything. It keeps the user slot it gave us until a user is deleted in the vendor app, and it has few slots to give.\n\n` +
-						`Nothing is sent over Bluetooth and the bolt does not move.` +
-						warning
-				)
-			) {
+			const ok = await confirm({
+				title: `Forget ${which}?`,
+				message:
+					`Erasing ${which} from this board cannot be undone here: register again from its Key Card.\n\n` +
+					`The lock keeps the user slot until removed in the vendor app. Nothing is sent over Bluetooth and the bolt does not move.` +
+					warning,
+				confirmLabel: 'Forget lock',
+				danger: true
+			});
+			if (!ok) {
 				return;
 			}
 			try {
@@ -58,6 +60,7 @@
 					notifications.addSuccess(
 						`${which} forgotten. Register it again from its Key Card.`
 					);
+					window.dispatchEvent(new Event('eqiva:refresh'));
 				} else {
 					notifications.addError(
 						'The board erased nothing: it still reports a stored credential.'
@@ -76,11 +79,10 @@
 
 <div class="panel danger-panel panel-pad flex flex-col gap-3">
 	<div>
-		<h3 class="panel-title">Reset Lock</h3>
+		<h2 class="panel-title">Forget lock</h2>
 		<p class="panel-sub">
-			Erase the Bluetooth credential this board stored for the lock, so it can be paired
-			again from its Key Card. The lock itself is not touched and keeps the user slot it
-			gave us until a user is deleted in the vendor app.
+			Erase the stored Bluetooth credential so the lock can be paired again from its Key
+			Card. The lock keeps the user slot until a user is deleted in the vendor app.
 		</p>
 	</div>
 	<div>
@@ -88,7 +90,7 @@
 			{#if resettingLock}
 				<span class="loading-spinner loading-xs"></span>
 			{/if}
-			Reset Lock
+			Forget lock
 		</button>
 	</div>
 </div>

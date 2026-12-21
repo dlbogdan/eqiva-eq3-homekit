@@ -1,15 +1,27 @@
 <script lang="ts">
-	import { rebootDevice, resetWifi, saveConfig, startConfigAP } from '$lib/services/api';
+	import { factoryReset, rebootDevice, resetWifi, saveConfig, startConfigAP } from '$lib/services/api';
 	import { CertificateType, type MiscConfig } from '$lib/types/api';
+	import { deviceIdentifier, MAX_DEVICE_NAME_LENGTH, trimDeviceName } from '$lib/utils/deviceName';
 	import { diff } from '$lib/utils/objDiff';
 	import { notifications } from '$lib/stores/notifications.svelte.js';
+	import { confirm } from '$lib/stores/confirm.svelte';
+	import { setPageDirty } from '$lib/stores/dirtyGuard.svelte';
 	import CertManager from '$lib/components/CertManager.svelte';
+	import PasswordInput from './PasswordInput.svelte';
+	import RouteError from './RouteError.svelte';
 	import SaveBar from './SaveBar.svelte';
+	import Tabs from './Tabs.svelte';
 
 	let {
 		misc = null,
 		error = null
 	}: { misc?: MiscConfig | null; error?: string | null } = $props();
+
+	const tabs = [
+		{ id: 'network', label: 'Network' },
+		{ id: 'security', label: 'Security' },
+		{ id: 'maintenance', label: 'Maintenance' }
+	] as const;
 
 	let activeTab = $state<'network' | 'security' | 'maintenance'>('network');
 	let busyAction = $state('');
@@ -23,6 +35,13 @@
 		Boolean(misc) &&
 			Object.keys(diff($state.snapshot(baseline), $state.snapshot(config))).length > 0
 	);
+	const derivedIdentifier = $derived(deviceIdentifier(config.deviceName ?? ''));
+	const friendlyDisplayName = $derived(trimDeviceName(config.deviceName ?? ''));
+
+	$effect(() => {
+		setPageDirty(dirty);
+		return () => setPageDirty(false);
+	});
 
 	async function saveConfigForm(e: Event) {
 		e.preventDefault();
@@ -44,11 +63,72 @@
 		config = $state.snapshot(baseline);
 	}
 
-	async function runAction(name: string, action: () => Promise<void>) {
+	async function startAP() {
 		if (busyAction) return;
-		busyAction = name;
+		const ok = await confirm({
+			title: 'Start setup access point?',
+			message: 'This raises the setup access point and drops the current Wi-Fi connection.',
+			confirmLabel: 'Start AP'
+		});
+		if (!ok) return;
+		busyAction = 'ap';
 		try {
-			await action();
+			await startConfigAP();
+		} finally {
+			busyAction = '';
+		}
+	}
+
+	async function forgetWifi() {
+		if (busyAction) return;
+		const ok = await confirm({
+			title: 'Reset Wi-Fi?',
+			message: 'Erases stored Wi-Fi credentials and starts the setup AP.',
+			confirmLabel: 'Reset Wi-Fi',
+			danger: true
+		});
+		if (!ok) return;
+		busyAction = 'wifi';
+		try {
+			await resetWifi();
+		} finally {
+			busyAction = '';
+		}
+	}
+
+	async function eraseToFactoryDefaults() {
+		if (busyAction) return;
+		const ok = await confirm({
+			title: 'Reset to factory defaults?',
+			message: dirty
+				? 'This erases all saved settings, Wi-Fi credentials, Apple Home pairings, certificates, lock registration and access codes, including your unsaved changes, then restarts into setup mode. This cannot be undone.'
+				: 'This erases all saved settings, Wi-Fi credentials, Apple Home pairings, certificates, lock registration and access codes, then restarts into setup mode. This cannot be undone.',
+			confirmLabel: 'Erase and restart',
+			danger: true
+		});
+		if (!ok) return;
+		busyAction = 'factory';
+		try {
+			await factoryReset();
+		} finally {
+			busyAction = '';
+		}
+	}
+
+	async function reboot() {
+		if (busyAction) return;
+		const ok = await confirm({
+			title: 'Reboot device?',
+			message: dirty
+				? 'This restarts the board and discards your unsaved changes.'
+				: 'This restarts the board. The web interface reconnects automatically.',
+			confirmLabel: 'Reboot',
+			danger: dirty
+		});
+		if (!ok) return;
+		busyAction = 'reboot';
+		try {
+			await rebootDevice();
 		} finally {
 			busyAction = '';
 		}
@@ -64,54 +144,80 @@
 	</div>
 
 	{#if !misc && error}
-		<div class="alert alert-error"><span>Error: {error}</span></div>
+		<RouteError {error} />
 	{:else if misc}
 		<form onsubmit={saveConfigForm} class="space-y-4">
-			<div class="tabs" role="tablist" aria-label="Settings sections">
-				<button
-					type="button"
-					role="tab"
-					aria-selected={activeTab === 'network'}
-					class="tab {activeTab === 'network' ? 'tab-active' : ''}"
-					onclick={() => (activeTab = 'network')}
-				>
-					Network
-				</button>
-				<button
-					type="button"
-					role="tab"
-					aria-selected={activeTab === 'security'}
-					class="tab {activeTab === 'security' ? 'tab-active' : ''}"
-					onclick={() => (activeTab = 'security')}
-				>
-					Security
-				</button>
-				<button
-					type="button"
-					role="tab"
-					aria-selected={activeTab === 'maintenance'}
-					class="tab {activeTab === 'maintenance' ? 'tab-active' : ''}"
-					onclick={() => (activeTab = 'maintenance')}
-				>
-					Maintenance
-				</button>
-			</div>
+			<Tabs {tabs} bind:active={activeTab} label="Settings sections" idPrefix="settings" />
 
 			{#if activeTab === 'network'}
-				<div class="space-y-4">
+				<div
+					id="settings-panel-network"
+					role="tabpanel"
+					aria-labelledby="settings-tab-network"
+					class="space-y-4"
+				>
+					<div class="panel panel-pad space-y-4">
+						<div>
+							<h2 class="panel-title">Device Name</h2>
+							<p class="panel-sub">
+								One name for Apple Home, the web interface, Home Assistant, and hostname.
+							</p>
+						</div>
+
+						<div class="field max-w-md">
+							<label class="field-label" for="device-name">Device Name</label>
+							<input
+								id="device-name"
+								type="text"
+								bind:value={config.deviceName}
+								placeholder="Front Door"
+								maxlength={MAX_DEVICE_NAME_LENGTH}
+								class="input"
+								autocapitalize="words"
+								required
+							/>
+							<span class="field-help">
+								Spaces are allowed. The hostname replaces spaces and other unsupported
+								characters with hyphens automatically; MQTT client ID and topics stay stable.
+							</span>
+						</div>
+
+						{#if derivedIdentifier}
+							<div class="grid gap-2 sm:grid-cols-2">
+								<div class="subpanel">
+									<div class="text-[11.5px] text-muted">Hostname</div>
+									<div class="mt-1 font-mono text-sm break-all">{derivedIdentifier}.local</div>
+								</div>
+								<div class="subpanel">
+									<div class="text-[11.5px] text-muted">Apple Home / Home Assistant</div>
+									<div class="mt-1 text-sm break-all">{friendlyDisplayName || '—'}</div>
+								</div>
+							</div>
+						{:else}
+							<p class="field-help">
+								No letters or digits remain for a hostname; the device's MAC-based default name is
+								used instead.
+							</p>
+						{/if}
+
+						<p class="field-help">
+							MQTT client ID and topics do not change when the device name changes.
+						</p>
+					</div>
+
 					<div class="panel panel-pad space-y-4">
 						<div>
 							<h2 class="panel-title">Wi-Fi Loss Recovery</h2>
 							<p class="panel-sub">
-								Raise the device's own access point when its network stays away, then reboot back onto
-								the stored credentials once that portal has been idle. Does nothing on an Ethernet device.
+								Raise the setup AP when the network is gone, then reboot onto stored credentials
+								once the portal is idle. Ignored on Ethernet.
 							</p>
 						</div>
 
 						<label class="switch-row">
 							<div>
 								<p class="switch-row-title">Enable Wi-Fi loss recovery</p>
-								<p class="switch-row-sub">Raise the access point when the uplink stays down.</p>
+								<p class="switch-row-sub">Raise the AP when the uplink stays down.</p>
 							</div>
 							<input type="checkbox" class="switch" bind:checked={config.apOnWifiLossEnabled} />
 						</label>
@@ -141,47 +247,38 @@
 							</div>
 						</div>
 						<p class="field-help">
-							The grace period is continuous downtime, so a router that comes back inside it never puts
-							the lock into portal mode. Either value of 0 switches its half off: no portal, or a portal
-							that stays open until the device is reset.
+							Grace period is continuous downtime. Set either value to 0 to disable it: 0 grace
+							means no portal; 0 timeout keeps the portal open until reset.
 						</p>
 					</div>
 
 					<div class="panel panel-pad flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
 						<div>
 							<h2 class="panel-title">Wi-Fi actions</h2>
-							<p class="panel-sub">Start the configuration access point or erase the stored Wi-Fi credentials.</p>
+							<p class="panel-sub">Start the setup access point or erase stored Wi-Fi credentials.</p>
 						</div>
 						<div class="flex flex-wrap gap-2">
 							<button
 								type="button"
 								class="btn btn-sm"
 								disabled={busyAction !== ''}
-								onclick={() =>
-									runAction('ap', async () => {
-										if (
-											confirm(
-												'This will start the configuration AP, please confirm.\n\nNote that the WiFi connection will be dropped.'
-											)
-										) {
-											await startConfigAP();
-										}
-									})}
+								onclick={startAP}
 							>
+								{#if busyAction === 'ap'}
+									<span class="loading-spinner loading-xs"></span>
+								{/if}
 								Start AP
 							</button>
 							<button
 								type="button"
 								class="btn btn-sm btn-danger"
 								disabled={busyAction !== ''}
-								onclick={() =>
-									runAction('wifi', async () => {
-										if (confirm('This will reset the WiFi credentials, please confirm.')) {
-											await resetWifi();
-										}
-									})}
+								onclick={forgetWifi}
 							>
-								Reset WiFi
+								{#if busyAction === 'wifi'}
+									<span class="loading-spinner loading-xs"></span>
+								{/if}
+								Reset Wi-Fi
 							</button>
 						</div>
 					</div>
@@ -189,11 +286,16 @@
 			{/if}
 
 			{#if activeTab === 'security'}
-				<div class="space-y-4">
+				<div
+					id="settings-panel-security"
+					role="tabpanel"
+					aria-labelledby="settings-tab-security"
+					class="space-y-4"
+				>
 					<div class="panel panel-pad space-y-4">
 						<div>
 							<h2 class="panel-title">Web Authentication</h2>
-							<p class="panel-sub">Configure web interface authentication settings.</p>
+							<p class="panel-sub">Require login to open the web interface.</p>
 						</div>
 
 						<label class="switch-row">
@@ -214,16 +316,19 @@
 										bind:value={config.webUsername}
 										placeholder="admin"
 										class="input"
+										autocomplete="username"
+										autocapitalize="none"
+										autocorrect="off"
+										spellcheck="false"
 									/>
 								</div>
 								<div class="field">
 									<label class="field-label" for="web-pass">Password</label>
-									<input
+									<PasswordInput
 										id="web-pass"
-										type="password"
 										bind:value={config.webPassword}
 										placeholder="••••••••"
-										class="input"
+										autocomplete="new-password"
 									/>
 								</div>
 							</div>
@@ -233,13 +338,13 @@
 					<div class="panel panel-pad space-y-4">
 						<div>
 							<h2 class="panel-title">HTTPS Encryption</h2>
-							<p class="panel-sub">Secure the web interface with SSL/TLS encryption.</p>
+							<p class="panel-sub">Protect the web interface with HTTPS.</p>
 						</div>
 
 						<label class="switch-row">
 							<div>
 								<p class="switch-row-title">Enable HTTPS</p>
-								<p class="switch-row-sub">Access the web interface securely via HTTPS (Port 443)</p>
+								<p class="switch-row-sub">Serve the web interface over HTTPS (port 443)</p>
 							</div>
 							<input type="checkbox" class="switch" bind:checked={config.webHttpsEnabled} />
 						</label>
@@ -252,6 +357,9 @@
 									<p class="text-xs text-muted">HTTPS settings require a device reboot to take effect.</p>
 								</div>
 							</div>
+							<p class="field-help">
+								Certificate uploads apply immediately.
+							</p>
 							<CertManager
 								certType={CertificateType.HTTPS_SERVER_CERT}
 								keyType={CertificateType.HTTPS_PRIVATE_KEY}
@@ -265,48 +373,79 @@
 						<div>
 							<h2 class="panel-title">HomeSpan OTA Password</h2>
 							<p class="panel-sub">
+								For HomeSpan's device configuration mode. See the
 								<a
 									class="link"
 									href="https://github.com/HomeSpan/HomeSpan/blob/master/docs/UserGuide.md#device-configuration-mode"
+									target="_blank"
+									rel="noopener"
 								>
 									HomeSpan User Guide
-								</a>
+								</a>.
 							</p>
 						</div>
 						<div class="field max-w-sm">
 							<label class="field-label" for="ota-passwd">OTA Password</label>
-							<input id="ota-passwd" type="password" bind:value={config.otaPasswd} class="input" />
+							<PasswordInput
+								id="ota-passwd"
+								bind:value={config.otaPasswd}
+								autocomplete="new-password"
+							/>
 						</div>
 					</div>
 				</div>
 			{/if}
 
 			{#if activeTab === 'maintenance'}
-				<div class="panel panel-pad flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-					<div>
-						<h2 class="panel-title">Reboot device</h2>
-						<p class="panel-sub">Restart the board. The web interface reconnects automatically.</p>
+				<div
+					id="settings-panel-maintenance"
+					role="tabpanel"
+					aria-labelledby="settings-tab-maintenance"
+					class="space-y-4"
+				>
+					<div class="panel panel-pad flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+						<div>
+							<h2 class="panel-title">Reboot device</h2>
+							<p class="panel-sub">Restart the board. This page reconnects automatically.</p>
+						</div>
+						<button
+							type="button"
+							class="btn btn-sm shrink-0"
+							disabled={busyAction !== ''}
+							onclick={reboot}
+						>
+							{#if busyAction === 'reboot'}
+								<span class="loading-spinner loading-xs"></span>
+							{/if}
+							Reboot
+						</button>
 					</div>
-					<button
-						type="button"
-						class="btn btn-sm shrink-0"
-						disabled={busyAction !== ''}
-						onclick={() =>
-							runAction('reboot', async () => {
-								if (confirm('This will restart the device, please confirm.')) {
-									await rebootDevice();
-								}
-							})}
-					>
-						{#if busyAction === 'reboot'}
-							<span class="loading-spinner loading-xs"></span>
-						{/if}
-						Reboot
-					</button>
+
+					<div class="panel danger-panel panel-pad flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+						<div>
+							<h2 class="panel-title">Factory defaults</h2>
+							<p class="panel-sub">
+								Erase all saved settings, Wi-Fi credentials, Apple Home pairings, certificates,
+								lock registration and access codes, then restart into setup mode. Firmware and
+								the web interface stay installed.
+							</p>
+						</div>
+						<button
+							type="button"
+							class="btn btn-danger btn-sm shrink-0"
+							disabled={busyAction !== ''}
+							onclick={eraseToFactoryDefaults}
+						>
+							{#if busyAction === 'factory'}
+								<span class="loading-spinner loading-xs"></span>
+							{/if}
+							Factory defaults
+						</button>
+					</div>
 				</div>
 			{/if}
 
-			{#if activeTab !== 'maintenance'}
+			{#if activeTab !== 'maintenance' || dirty}
 				<SaveBar {dirty} onReset={resetForm} note="Saving restarts the device to apply system settings." />
 			{/if}
 		</form>

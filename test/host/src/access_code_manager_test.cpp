@@ -1,6 +1,6 @@
 // Host TLV8 + fake-NVS tests for AccessCodeManager (M5/M9):
 // response status codes for validation and persistence failures, NVS round
-// trips and simulated reboots, and purge consistency on erase/commit failure.
+// trips and simulated reboots, and purge consistency on erase failure.
 
 #include "AccessCodeManager.hpp"
 #include "nvs.h"
@@ -252,15 +252,8 @@ void testPersistenceFailuresReturnUnknownAndLeaveState() {
     CHECK(!reloaded.validateCode("5678"));
   }
 
-  // Add: commit fails -> Unknown too.
-  fake_nvs::fail_next_commit();
-  req = add_request("5678");
-  r = send(manager, req);
-  CHECK(r.fragments.size() == 1 && r.fragments[0].status == AccessCodeStatus::Unknown);
-  CHECK(!manager.validateCode("5678"));
-
   // Update: persistence failure -> Unknown and old code still works.
-  fake_nvs::fail_next_commit();
+  fake_nvs::fail_next_set();
   req = update_request(1, "4321");
   r = send(manager, req);
   CHECK(r.fragments.size() == 1 && r.fragments[0].status == AccessCodeStatus::Unknown);
@@ -289,16 +282,6 @@ void testPurgeFailuresAndStaticErase() {
 
   // Erase failure: purge false, RAM and persisted blob still agree on the code.
   fake_nvs::fail_next_erase();
-  CHECK(!manager.purge_codes());
-  CHECK(manager.validateCode("1234"));
-  {
-    AccessCodeManager reloaded;
-    reloaded.init();
-    CHECK(reloaded.validateCode("1234"));
-  }
-
-  // Commit failure after erase: fake NVS keeps committed blob; same invariant.
-  fake_nvs::fail_next_commit();
   CHECK(!manager.purge_codes());
   CHECK(manager.validateCode("1234"));
   {

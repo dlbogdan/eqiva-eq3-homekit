@@ -6,6 +6,7 @@
 #include "keyboard_button.h"
 #include "config.hpp"
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -74,6 +75,9 @@ private:
     uint8_t keymap_cols = 0;
 
     keypad::Entry code_entry{16};
+    // Guards code_entry and entry_timer between kbd_task (key presses) and the
+    // esp_timer task (entry timeout).
+    std::mutex m_codeMutex;
     esp_timer_handle_t entry_timer = nullptr;
     std::function<void(const std::string&)> on_code_entered;
     std::function<void()> on_db_pressed;
@@ -81,6 +85,7 @@ private:
     static const char keymap_5x3[5][3];
     static const char keymap_4x4[4][4];
 
+    void clear_buffer_locked(bool stop_timer);
     void clear_buffer();
     void handle_key_press(char key);
 

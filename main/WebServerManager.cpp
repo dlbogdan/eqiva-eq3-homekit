@@ -13,6 +13,7 @@
 #include "fmt/ranges.h"
 #include "WebServerManager.hpp"
 #include "ConfigManager.hpp"
+#include "DeviceIdentity.hpp"
 #include "EqivaController.hpp"
 #include "eqiva/key_card.hpp"
 #include "HomeKitLock.hpp"
@@ -46,6 +47,7 @@
 #include "loggable.hpp"
 #include "mbedtls/sha256.h"
 #include "nvs.h"
+#include "nvs_flash.h"
 #include "portmacro.h"
 #include "sodium/randombytes.h"
 #include "sodium/utils.h"
@@ -130,6 +132,13 @@ static void waitForHttpResponseDrain(size_t freeBeforeBytes) {
       break;
     }
   }
+}
+
+static esp_err_t sendFsBusy(httpd_req_t *req) {
+  httpd_resp_set_status(req, "503 Service Unavailable");
+  httpd_resp_set_type(req, "text/plain");
+  httpd_resp_sendstr(req, "Web filesystem is busy; retry shortly");
+  return ESP_FAIL;
 }
 
 static bool json_append_raw(char *buf, size_t cap, size_t &used, const char *s) {
@@ -405,10 +414,21 @@ inline std::optional<std::string> check_pin_reassignment(uint8_t incoming_pin,
       consumer = GPIOAllocator::PinConsumer::Nfc;
       ignore_consumer = GPIOAllocator::PinConsumer::Nfc;
       role = GPIOAllocator::PinRole::NfcIrq;
+      output_capable = false;
     } else if (key == "nfcVenPin") {
       consumer = GPIOAllocator::PinConsumer::Nfc;
       ignore_consumer = GPIOAllocator::PinConsumer::Nfc;
       role = GPIOAllocator::PinRole::NfcVen;
+    } else if (key == "ethRmiiConfig") {
+      consumer = GPIOAllocator::PinConsumer::Eth;
+      role = GPIOAllocator::PinRole::GpioOut;
+    } else if (key == "keypadRowPins") {
+      consumer = GPIOAllocator::PinConsumer::Hardware;
+      role = GPIOAllocator::PinRole::GpioOut;
+    } else if (key == "keypadColumnPins") {
+      consumer = GPIOAllocator::PinConsumer::Hardware;
+      role = GPIOAllocator::PinRole::GpioIn;
+      output_capable = false;
     } else if (key == "ethSpiConfig") {
       consumer = GPIOAllocator::PinConsumer::Eth;
       switch (array_index) {
@@ -600,6 +620,65 @@ esp_err_t WebServerManager::sendJsonError(httpd_req_t *req, const std::string &m
 
 std::string ownerConflictMsg(int pin, const std::string &key, const std::string &owner) {
   return std::to_string(pin) + " for \"" + key + "\" already owned by \"" + owner + "\".";
+}
+
+bool WebServerManager::rejectIfBusy(httpd_req_t *req) const {
+  if (otaInProgress()) {
+    sendJsonError(req, "Cannot restart or change configuration while an update is in progress.",
+                  "409 Conflict");
+    return true;
+  }
+  if (saveInProgress()) {
+    sendJsonError(req, "Cannot restart or change configuration while a save is in progress.",
+                  "409 Conflict");
+    return true;
+  }
+  return false;
+}
+
+bool WebServerManager::acquireFsRead() {
+  if (m_fsMaintenance.load(std::memory_order_acquire)) {
+    return false;
+  }
+  m_fsReaders.fetch_add(1, std::memory_order_acq_rel);
+  if (m_fsMaintenance.load(std::memory_order_acquire)) {
+    m_fsReaders.fetch_sub(1, std::memory_order_acq_rel);
+    return false;
+  }
+  return true;
+}
+
+void WebServerManager::releaseFsRead() {
+  m_fsReaders.fetch_sub(1, std::memory_order_release);
+}
+
+bool WebServerManager::acquireFsMaintenance(uint32_t waitMs) {
+  m_fsMaintenance.store(true, std::memory_order_release);
+  for (uint32_t waited = 0; waited < waitMs; waited += 10) {
+    if (m_fsReaders.load(std::memory_order_acquire) == 0) {
+      return true;
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  if (m_fsReaders.load(std::memory_order_acquire) == 0) {
+    return true;
+  }
+  m_fsMaintenance.store(false, std::memory_order_release);
+  return false;
+}
+
+void WebServerManager::releaseFsMaintenance() {
+  m_fsMaintenance.store(false, std::memory_order_release);
+}
+
+WebServerManager::FsReadGuard::FsReadGuard(WebServerManager *m) : manager(m) {
+  held = manager != nullptr && manager->acquireFsRead();
+}
+
+WebServerManager::FsReadGuard::~FsReadGuard() {
+  if (held && manager != nullptr) {
+    manager->releaseFsRead();
+  }
 }
 
 bool WebServerManager::heapGuardOk(httpd_req_t *req, bool otherActive,
@@ -1014,6 +1093,7 @@ void WebServerManager::setupRoutes() {
 
       // Action endpoints
       {"/reboot_device", HTTP_POST, handleReboot, this},
+      {"/factory_reset", HTTP_POST, handleFactoryReset, this},
       {"/reset_hk_pair", HTTP_GET, handleHKReset, this},
       {"/reset_wifi_cred", HTTP_POST, handleWifiReset, this},
       {"/reset_wifi_cred", HTTP_GET, handleWifiReset, this},
@@ -1245,6 +1325,10 @@ esp_err_t WebServerManager::handleStaticFiles(httpd_req_t *req) {
   if(!instance->basicAuth(req)){
     return sendAuthFailure(req);
   }
+  FsReadGuard fsGuard(instance);
+  if (!fsGuard.ok()) {
+    return sendFsBusy(req);
+  }
   const char *last_slash = strrchr(req->uri, '/');
   const char *filename = last_slash ? last_slash + 1 : req->uri;
   std::string filepath = req->uri;
@@ -1363,6 +1447,10 @@ esp_err_t WebServerManager::handleRootOrHash(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "Set-Cookie", sessionCookie.c_str());
   }
 
+  FsReadGuard fsGuard(instance);
+  if (!fsGuard.ok()) {
+    return sendFsBusy(req);
+  }
   const size_t freeBeforeResponse =
       heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   File file = LittleFS.open("/index.html.gz", "r");
@@ -1587,6 +1675,9 @@ esp_err_t WebServerManager::handleSaveConfig(httpd_req_t *req) {
     httpd_resp_send_500(req);
     return ESP_OK;
   }
+  if (instance->rejectIfBusy(req)) {
+    return ESP_OK;
+  }
 
   char query[256], type_param[64];
   if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
@@ -1774,6 +1865,27 @@ bool WebServerManager::validateRequest(httpd_req_t *req, cJSON *currentData, cJS
       return false;
     }
 
+    if (keyStr == "deviceName") {
+      const std::string raw = incomingValue->valuestring ? incomingValue->valuestring : "";
+      std::string normalized;
+      if (!device_identity::normalizeDisplayName(raw, &normalized)) {
+        sendJsonError(req, "Device name must be 1-64 printable characters.");
+        return false;
+      }
+      if (!cJSON_SetValuestring(incomingValue, normalized.c_str())) {
+        sendJsonError(req, "Failed to normalize device name.");
+        return false;
+      }
+    }
+    // WPA2 passphrases are 8..63 characters; an invalid saved AP password
+    // would make softAP() fail later. Empty keeps the AP open.
+    if (keyStr == "accessPointPassword") {
+      const std::string password = incomingValue->valuestring;
+      if (!password.empty() && (password.size() < 8 || password.size() > 63)) {
+        sendJsonError(req, "Access point password must be empty or 8-63 characters.");
+        return false;
+      }
+    }
     // Setup code validation
     if (keyStr == "setupCode") {
       // Type check above already guarantees cJSON_IsString
@@ -1822,9 +1934,12 @@ bool WebServerManager::validateRequest(httpd_req_t *req, cJSON *currentData, cJS
 
       const uint8_t incomingPin = static_cast<uint8_t>(incomingValue->valueint);
 
-      // Fix: Should use || instead of && because output is a strict subset of input.
-      if (incomingPin != 255 && (!GPIO_IS_VALID_GPIO(incomingPin) ||
-                                 !GPIO_IS_VALID_OUTPUT_GPIO(incomingPin))) {
+      // Input roles may use input-only GPIOs (e.g. GPIO34-39 on classic ESP32).
+      const bool input_role = keyStr == "controlPin" || keyStr == "hkAltActionInitPin" ||
+                              keyStr == "nfcIrqPin";
+      if (incomingPin != 255 &&
+          (!GPIO_IS_VALID_GPIO(incomingPin) ||
+           (!input_role && !GPIO_IS_VALID_OUTPUT_GPIO(incomingPin)))) {
         std::string msg = std::to_string(incomingPin) +
                           " is not a valid GPIO Pin for \"" + keyStr + "\".";
         sendJsonError(req, msg);
@@ -1872,7 +1987,11 @@ bool WebServerManager::validateRequest(httpd_req_t *req, cJSON *currentData, cJS
       int idx = 0;
       cJSON_ArrayForEach(el, incomingValue) {
         if (cJSON_IsNumber(el)) {
-          if (idx == 0 && keyStr == "ethSpiConfig") { idx++; continue; }
+          if ((keyStr == "ethSpiConfig" && idx == 0) ||
+              (keyStr == "ethRmiiConfig" && (idx == 0 || idx == 4))) {
+            idx++;
+            continue;
+          }
 
           // Reject out-of-range values before truncating so a wrapped value
           // can't slip past the ownership lookup below.
@@ -1937,6 +2056,9 @@ esp_err_t WebServerManager::handleClearConfig(httpd_req_t *req) {
     httpd_resp_send_500(req);
     return ESP_FAIL;
   }
+  if (instance->rejectIfBusy(req)) {
+    return ESP_OK;
+  }
 
   char query[256], type_param[64];
   if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
@@ -1974,9 +2096,45 @@ esp_err_t WebServerManager::handleReboot(httpd_req_t *req) {
   if (instance && !instance->basicAuth(req)) {
     return sendAuthFailure(req);
   }
+  if (instance && instance->rejectIfBusy(req)) {
+    return ESP_OK;
+  }
   httpd_resp_set_type(req, "application/json");
   httpd_resp_sendstr(req, "{\"success\":\"true\",\"message\":\"Rebooting...\"}");
   vTaskDelay(pdMS_TO_TICKS(1000));
+  esp_restart();
+  return ESP_OK;
+}
+
+esp_err_t WebServerManager::handleFactoryReset(httpd_req_t *req) {
+  WebServerManager *instance = getInstance(req);
+  if (!instance) {
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+  if (!instance->basicAuth(req)) {
+    return sendAuthFailure(req);
+  }
+  if (instance->rejectIfBusy(req)) {
+    return ESP_OK;
+  }
+  ESP_LOGW(TAG, "Factory defaults requested from web interface; erasing NVS and restarting");
+  JsonBuilder response = JsonBuilder::object();
+  response.addBool("success", true);
+  response.addString("message", "Factory defaults restored. Device is restarting into setup mode.");
+  (void)sendJsonGuard(req, response.extractGuard());
+  // Let the browser receive the answer before the board disappears.
+  vTaskDelay(pdMS_TO_TICKS(1000));
+  // erasing the whole NVS partition clears every persisted user setting:
+  // ConfigManager sections, Wi-Fi credentials, HomeKit pairing/device id,
+  // certificates, reader data, access codes and EQIVA lock records. Firmware
+  // and the LittleFS web interface stay installed.
+  const esp_err_t err = nvs_flash_erase();
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "Factory reset could not erase NVS: %s", esp_err_to_name(err));
+  } else {
+    ESP_LOGW(TAG, "NVS erased for factory reset; restarting");
+  }
   esp_restart();
   return ESP_OK;
 }
@@ -1989,6 +2147,9 @@ esp_err_t WebServerManager::handleHKReset(httpd_req_t *req) {
   if (!instance) {
     httpd_resp_send_500(req);
     return ESP_FAIL;
+  }
+  if (instance->rejectIfBusy(req)) {
+    return ESP_OK;
   }
   JsonBuilder response = JsonBuilder::object();
   response.addBool("success", true);
@@ -2009,6 +2170,9 @@ esp_err_t WebServerManager::handleWifiReset(httpd_req_t *req) {
   WebServerManager* instance = getInstance(req);
   if(!instance->basicAuth(req)){
     return sendAuthFailure(req);
+  }
+  if (instance && instance->rejectIfBusy(req)) {
+    return ESP_OK;
   }
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   // HomeSpan reads WIFI/WIFIDATA at boot to choose between STA and the setup AP.
@@ -2040,6 +2204,9 @@ esp_err_t WebServerManager::handleStartConfigAP(httpd_req_t *req) {
   WebServerManager* instance = getInstance(req);
   if(!instance->basicAuth(req)){
     return sendAuthFailure(req);
+  }
+  if (instance && instance->rejectIfBusy(req)) {
+    return ESP_OK;
   }
   JsonBuilder response = JsonBuilder::object();
   response.addBool("success", true);
@@ -3200,7 +3367,16 @@ esp_err_t WebServerManager::handleWebSocket(httpd_req_t *req) {
     char sessionId[65] = {};
     size_t sessionIdLen = sizeof(sessionId);
     esp_err_t err = httpd_req_get_cookie_val(req, "sessionId", sessionId, &sessionIdLen);
-    if(!instance->basicAuth(req) && (err != ESP_OK || strncmp(sessionId, instance->m_sessionId.c_str(), sessionIdLen) != 0)){
+    bool cookieMatches = false;
+    if (err == ESP_OK) {
+      // Compare the actual string length; do not rely on IDF's val_size
+      // including (or excluding) the terminating NUL.
+      const size_t gotLen = strnlen(sessionId, sizeof(sessionId) - 1);
+      if (gotLen == instance->m_sessionId.size()) {
+        cookieMatches = sodium_memcmp(sessionId, instance->m_sessionId.data(), gotLen) == 0;
+      }
+    }
+    if (!instance->basicAuth(req) && !cookieMatches) {
       return sendAuthFailure(req);
     }
 
@@ -3560,8 +3736,12 @@ std::string WebServerManager::getDeviceMetrics() {
 std::string WebServerManager::getDeviceInfo() {
   JsonBuilder info = JsonBuilder::object();
   const auto miscConfig = m_configManager.snapshot<espConfig::misc_config_t>();
+  std::string displayName;
+  if (!device_identity::normalizeDisplayName(miscConfig.deviceName, &displayName)) {
+    displayName = default_device_name();
+  }
   info.addString("type", "sysinfo");
-  info.addString("deviceName", miscConfig.deviceName.c_str());
+  info.addString("deviceName", displayName.c_str());
   info.addString("version", esp_app_get_description()->version);
   info.addBool("eth_enabled", miscConfig.ethernetEnabled);
   info.addString("wifi_ssid", WiFi.SSID().c_str());
@@ -3713,6 +3893,10 @@ esp_err_t WebServerManager::handleWebAssets(httpd_req_t *req) {
   if (!instance->basicAuth(req)) {
     return sendAuthFailure(req);
   }
+  FsReadGuard fsGuard(instance);
+  if (!fsGuard.ok()) {
+    return sendFsBusy(req);
+  }
 
   // The names are collected first and sorted so the aggregate digest is the same
   // value on every board and every boot, independent of the order littlefs hands
@@ -3856,10 +4040,9 @@ esp_err_t WebServerManager::handleAssetUpload(httpd_req_t *req) {
   }
   out.close();
 
-  if (LittleFS.exists(target.c_str()) && !LittleFS.remove(target.c_str())) {
-    LittleFS.remove(temp.c_str());
-    return sendAssetError(req, "500 Internal Server Error", "could not replace the existing file");
-  }
+  // LittleFS rename replaces an existing destination in one commit; removing
+  // the old file first left a window where a crash or failed rename lost the
+  // working asset. On failure the old target stays in place.
   if (!LittleFS.rename(temp.c_str(), target.c_str())) {
     LittleFS.remove(temp.c_str());
     return sendAssetError(req, "500 Internal Server Error", "rename failed");
@@ -4043,6 +4226,7 @@ void WebServerManager::otaTask(void *pvParameters) {
   const size_t buffer_size = kOtaBufferSize;
   char *buffer = (char *)heap_caps_malloc(buffer_size, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
   bool littlefsUnmounted = false;
+  bool fsMaintenance = false;
   if (!buffer) {
     params->state.error = "Buffer allocation failed";
     ESP_LOGE(TAG, "OTA buffer allocation failed: 8bit free=%u largest=%u",
@@ -4074,6 +4258,11 @@ void WebServerManager::otaTask(void *pvParameters) {
       params->state.error = "Image too large";
       goto error;
     }
+    if (!instance->acquireFsMaintenance(5000)) {
+      params->state.error = "Web filesystem is busy serving assets; retry the upload";
+      goto error;
+    }
+    fsMaintenance = true;
     LittleFS.end();
     littlefsUnmounted = true;
     if (esp_partition_erase_range(params->state.littlefsPartition, 0, params->state.littlefsPartition->size) != ESP_OK) {
@@ -4152,6 +4341,10 @@ void WebServerManager::otaTask(void *pvParameters) {
       params->state.error = "LittleFS remount failed after OTA";
       goto error;
     }
+    if (fsMaintenance) {
+      instance->releaseFsMaintenance();
+      fsMaintenance = false;
+    }
   }
 
   {
@@ -4208,6 +4401,10 @@ error:
         params->state.error += "; LittleFS remount failed";
       }
     }
+  }
+  if (fsMaintenance) {
+    instance->releaseFsMaintenance();
+    fsMaintenance = false;
   }
   instance->broadcastOTAStatus(params->state);
   if (params->state.handle) esp_ota_abort(params->state.handle);

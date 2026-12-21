@@ -5,6 +5,7 @@
 #include "eventStructs.hpp"
 #include "mqtt_client.h"
 #include <atomic>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -132,7 +133,7 @@ private:
     // --- Event Handling ---
     static void mqttEventHandler(void* handler_args, esp_event_base_t base, int32_t event_id, void* event_data);
     void onMqttEvent(esp_event_base_t base, int32_t event_id, void* event_data);
-    void onConnected();
+    void onConnected(esp_mqtt_client_handle_t client);
     void onData(const std::string& topic, const std::string& data, bool retained);
 
     // --- Publishing Logic ---
@@ -176,7 +177,10 @@ private:
     void publishBatteryState(bool low);
     void publishMqttStatus(bool connected, MqttErrorCode errorCode, const std::string& errorMessage = "");
 
+    /** Caller must hold m_clientMutex. */
     bool startClient();
+    /** Wait until no publish call is still using a detached client handle. */
+    void waitForPublishDrain();
     // --- SSL/TLS Configuration ---
     bool configureSSL(esp_mqtt_client_config_t& mqtt_cfg);
     void logSSLError(const char* operation, esp_err_t error);
@@ -189,8 +193,16 @@ private:
     espConfig::mqttConfig_t m_mqttConfig;
     espConfig::mqtt_ssl_t m_mqttSslConfig;
     esp_mqtt_client_handle_t m_client;
+    // One small mutex guards the client pointer swap and publish refcount.
+    // Publish calls only hold it around the pointer/count, never across the
+    // esp-mqtt API call, so a blocking/flush path cannot deadlock lifecycle.
+    std::mutex m_clientMutex;
+    std::atomic<uint32_t> m_publishInFlight{0};
     std::atomic<bool> m_suspended{false};
-    std::string device_name;
+    // Friendly name advertised to Home Assistant; MQTT client ID and topics stay
+    // on the stable MAC-based identity so a device rename does not break them.
+    std::string device_display_name;
+    std::string device_hostname;
 
     // SSL/TLS related members
     bool m_sslConfigured;

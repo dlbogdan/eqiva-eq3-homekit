@@ -139,10 +139,13 @@ void KeypadManager::end() {
     }
     // Release only after the scanner has stopped touching the pins.
     leases_.clear();
-    if (entry_timer && esp_timer_is_active(entry_timer)) {
-        esp_timer_stop(entry_timer);
+    {
+        std::lock_guard<std::mutex> lock(m_codeMutex);
+        if (entry_timer && esp_timer_is_active(entry_timer)) {
+            esp_timer_stop(entry_timer);
+        }
+        code_entry.clear();
     }
-    code_entry.clear();
     out_gpios.clear();
     in_gpios.clear();
 }
@@ -157,51 +160,68 @@ void KeypadManager::registerDoorbellCallback(std::function<void()> callback) {
 
 // --- Private Methods ---
 
-void KeypadManager::clear_buffer() {
+void KeypadManager::clear_buffer_locked(bool stop_timer) {
     if (!code_entry.empty()) {
         ESP_LOGI(TAG, "Clearing code buffer.");
         code_entry.clear();
     }
-    esp_timer_stop(entry_timer);
+    if (stop_timer && entry_timer) {
+        esp_timer_stop(entry_timer);
+    }
+}
+
+void KeypadManager::clear_buffer() {
+    std::lock_guard<std::mutex> lock(m_codeMutex);
+    clear_buffer_locked(true);
 }
 
 void KeypadManager::handle_key_press(char key) {
     if (key == '\0') return; // Ignore unmapped keys
 
-    esp_timer_stop(entry_timer);
-    esp_timer_start_once(entry_timer, CODE_ENTRY_TIMEOUT_US);
+    bool doorbell = false;
+    std::string submitted;
+    {
+        std::lock_guard<std::mutex> lock(m_codeMutex);
+        if (entry_timer) {
+            esp_timer_stop(entry_timer);
+            esp_timer_start_once(entry_timer, CODE_ENTRY_TIMEOUT_US);
+        }
 
-    if (key == doorbell_key) {
+        if (key == doorbell_key) {
+            doorbell = true;
+        } else {
+            switch (key) {
+                case KEY_CLEAR:
+                    ESP_LOGI(TAG, "Clear key pressed.");
+                    clear_buffer_locked(true);
+                    break;
+
+                case KEY_ENTER:
+                    ESP_LOGI(TAG, "Enter key pressed.");
+                    submitted = code_entry.submit();
+                    clear_buffer_locked(true);
+                    break;
+
+                default: // A number was pressed
+                    if (!code_entry.append(key)) {
+                        ESP_LOGW(TAG, "Keypad code buffer full (%zu digits); ignoring key '%c'",
+                                 code_entry.maxLength(), key);
+                    } else {
+                        ESP_LOGD(TAG, "Key pressed: %c, Buffer: [%s]", key, code_entry.value().c_str());
+                    }
+                    break;
+            }
+        }
+    }
+
+    if (doorbell) {
         ESP_LOGI(TAG, "DB key pressed.");
         if (on_db_pressed)
             on_db_pressed();
         return;
     }
-
-    switch (key) {
-        case KEY_CLEAR:
-            ESP_LOGI(TAG, "Clear key pressed.");
-            clear_buffer();
-            break;
-
-        case KEY_ENTER: {
-            ESP_LOGI(TAG, "Enter key pressed.");
-            const std::string submitted = code_entry.submit();
-            if (!submitted.empty() && on_code_entered) {
-                on_code_entered(submitted);
-            }
-            clear_buffer(); // Clear buffer after submitting
-            break;
-        }
-
-        default: // A number was pressed
-            if (!code_entry.append(key)) {
-                ESP_LOGW(TAG, "Keypad code buffer full (%zu digits); ignoring key '%c'",
-                         code_entry.maxLength(), key);
-            } else {
-                ESP_LOGD(TAG, "Key pressed: %c, Buffer: [%s]", key, code_entry.value().c_str());
-            }
-            break;
+    if (!submitted.empty() && on_code_entered) {
+        on_code_entered(submitted);
     }
 }
 
@@ -210,7 +230,8 @@ void KeypadManager::handle_key_press(char key) {
 void KeypadManager::entry_timeout_callback(void *arg) {
     KeypadManager* instance = static_cast<KeypadManager*>(arg);
     if (instance) {
-        instance->clear_buffer();
+        std::lock_guard<std::mutex> lock(instance->m_codeMutex);
+        instance->clear_buffer_locked(false);
     }
 }
 

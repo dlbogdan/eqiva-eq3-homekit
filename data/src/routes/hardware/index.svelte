@@ -1,7 +1,7 @@
 <script lang="ts">
 	import AppHardware from '$lib/components/AppHardware.svelte';
 	import { route } from 'sv-router/generated';
-	import { systemInfo } from '$lib/stores/system.svelte.js';
+	import { isMetricsReady, systemInfo } from '$lib/stores/system.svelte.js';
 </script>
 
 <AppHardware
@@ -9,5 +9,5 @@
 	eth={route.meta.hardwareData?.eth}
 	nfcPresets={route.meta.hardwareData?.nfcPresets}
 	error={route.meta.hardwareData?.error}
-	nfcConnected={systemInfo.nfc_connected}
+	nfcConnected={isMetricsReady() ? systemInfo.nfc_connected : undefined}
 />

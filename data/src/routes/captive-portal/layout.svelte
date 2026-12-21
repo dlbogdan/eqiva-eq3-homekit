@@ -3,10 +3,6 @@
 	let { children } = $props();
 </script>
 
-<svelte:head>
-	<title>Device Configuration - HomeKey-ESP32</title>
-</svelte:head>
-
 <div class="flex min-h-dvh flex-col bg-base-100">
 	<header class="border-b border-line bg-base-200 px-4 py-4">
 		<div class="mx-auto flex max-w-md flex-col items-center gap-1">

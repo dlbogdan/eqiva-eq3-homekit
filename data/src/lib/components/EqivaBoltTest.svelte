@@ -6,6 +6,7 @@
 		getEqivaStatus,
 		type EqivaStatus
 	} from '$lib/services/eqiva';
+	import Icon from './Icon.svelte';
 
 	let { compact = false }: { compact?: boolean } = $props();
 
@@ -20,6 +21,18 @@
 	let busy = $state<'' | 'lock' | 'unlock' | 'read'>('');
 	let note = $state('');
 	let error = $state('');
+	let waitToken = 0;
+
+	function endWait(token: number) {
+		if (token === waitToken) busy = '';
+	}
+
+	function stopWaiting() {
+		waitToken++;
+		busy = '';
+		error = '';
+		note = 'Stopped waiting for the lock. The request may still finish on the board.';
+	}
 
 	// Two vocabularies, kept apart exactly as the board keeps them apart.
 	//
@@ -57,7 +70,7 @@
 		status?.lastJob?.error && status.lastJob.error !== 'ok' ? status.lastJob.error : ''
 	);
 
-	const verified = $derived(homeName(status?.verifiedState));
+	const verified = $derived(status ? homeName(status.verifiedState) : 'checking…');
 
 	// Whether the lock can see its own bolt. The board knows this two ways: it watched
 	// a position it had already reported go away (`position-lost`, which is what the
@@ -112,9 +125,9 @@
 	// *before* the command, so the card reported what the bolt had been doing rather
 	// than what it did. Instead: wait for a session to have run (`jobsRun` moved),
 	// and for that session to have left the bolt at rest.
-	async function awaitVerdict(prevJobs: number, want: number, seconds = 90) {
+	async function awaitVerdict(prevJobs: number, want: number, token: number, seconds = 90) {
 		const deadline = Date.now() + seconds * 1000;
-		while (Date.now() < deadline) {
+		while (Date.now() < deadline && token === waitToken) {
 			await new Promise((resolve) => setTimeout(resolve, 2000));
 			await refresh();
 			const job = status?.lastJob;
@@ -156,9 +169,9 @@
 	// id, rather than on the job counters, is what keeps a verdict on this card about the
 	// tap that produced it: a poll, or somebody else's ask, moves the counters just the
 	// same. A boot id that moves mid-request means the answer is lost, not late.
-	async function awaitRequest(seq: number, boot: number | undefined, seconds = 120) {
+	async function awaitRequest(seq: number, boot: number | undefined, token: number, seconds = 120) {
 		const deadline = Date.now() + seconds * 1000;
-		while (Date.now() < deadline) {
+		while (Date.now() < deadline && token === waitToken) {
 			await new Promise((resolve) => setTimeout(resolve, 2000));
 			await refresh();
 			if (boot !== undefined && status?.bootId !== undefined && status.bootId !== boot)
@@ -190,6 +203,7 @@
 	}
 
 	async function act(which: 'lock' | 'unlock') {
+		const token = ++waitToken;
 		busy = which;
 		note = `Sending ${which}…`;
 		error = '';
@@ -197,13 +211,15 @@
 		const sendsBefore = status?.counters.commandsSent ?? -1;
 		try {
 			const ack = await eqivaAction(which);
+			if (token !== waitToken) return;
 			if (!ack.queued) {
 				note = ack.message ?? `${which} was refused before it reached the worker`;
 				return;
 			}
 			if (ack.requestSeq) {
 				note = `${which} accepted as request #${ack.requestSeq}: the session runs on the board, then the bolt may take 5-15 s to start`;
-				const how = await awaitRequest(ack.requestSeq, ack.bootId ?? status?.bootId);
+				const how = await awaitRequest(ack.requestSeq, ack.bootId ?? status?.bootId, token);
+				if (token !== waitToken) return;
 				if (how === 'rebooted') {
 					note = `request #${ack.requestSeq}: the board restarted, so this boot has no answer for it`;
 				} else {
@@ -213,31 +229,36 @@
 				}
 			} else {
 				note = `${which} queued (no request id from this board): the session runs on the board, then the bolt may take 5-15 s to start`;
-				await awaitVerdict(prevJobs, which === 'lock' ? 1 : 0);
+				await awaitVerdict(prevJobs, which === 'lock' ? 1 : 0, token);
+				if (token !== waitToken) return;
 				note = verdict(which);
 			}
 		} catch (err) {
+			if (token !== waitToken) return;
 			error = explainEqivaError(err instanceof Error ? err.message : String(err));
 			note = '';
 		} finally {
-			busy = '';
+			endWait(token);
 		}
 	}
 
 	async function readState() {
+		const token = ++waitToken;
 		busy = 'read';
 		error = '';
 		note = 'Asking the lock where the bolt is…';
 		const prevJobs = status?.counters.jobsRun ?? 0;
 		try {
 			await eqivaAction('status');
-			await awaitVerdict(prevJobs, -1, 30);
+			await awaitVerdict(prevJobs, -1, token, 30);
+			if (token !== waitToken) return;
 			note = `Lock reports ${verified}${lastJob ? ` (wire: ${wireName(lastJob.lockStatus)})` : ''}`;
 		} catch (err) {
+			if (token !== waitToken) return;
 			error = explainEqivaError(err instanceof Error ? err.message : String(err));
 			note = '';
 		} finally {
-			busy = '';
+			endWait(token);
 		}
 	}
 
@@ -246,7 +267,14 @@
 		const timer = setInterval(() => {
 			if (!busy) void refresh();
 		}, 5000);
-		return () => clearInterval(timer);
+		const onExternalRefresh = () => {
+			if (!busy) void refresh();
+		};
+		window.addEventListener('eqiva:refresh', onExternalRefresh);
+		return () => {
+			clearInterval(timer);
+			window.removeEventListener('eqiva:refresh', onExternalRefresh);
+		};
 	});
 </script>
 
@@ -258,8 +286,10 @@
 		</div>
 		{#if status?.linkUp}
 			<span class="badge badge-success">Link up</span>
-		{:else}
+		{:else if status}
 			<span class="badge">Link down</span>
+		{:else}
+			<span class="badge badge-outline" role="status">Checking link…</span>
 		{/if}
 	</div>
 
@@ -290,28 +320,36 @@
 	{/if}
 
 	<div class="flex flex-wrap gap-2">
-		<button class="btn btn-primary" type="button" disabled={busy !== '' || !canActuate}
+		<button class="btn {status?.verifiedState === 1 ? 'btn-outline' : 'btn-primary'}" type="button" disabled={busy !== '' || !canActuate}
 			onclick={() => act('lock')}>
 			{#if busy === 'lock'}
 				<span class="loading-spinner loading-xs"></span>
 			{/if}
 			Lock
 		</button>
-		<button class="btn btn-outline" type="button" disabled={busy !== '' || !canActuate}
+		<button class="btn {status?.verifiedState === 1 ? 'btn-primary' : 'btn-outline'}" type="button" disabled={busy !== '' || !canActuate}
 			onclick={() => act('unlock')}>
 			{#if busy === 'unlock'}
 				<span class="loading-spinner loading-xs"></span>
 			{/if}
 			Unlock
 		</button>
-		<button class="btn btn-ghost" type="button" disabled={busy !== ''} onclick={() => readState()}>
+		<button class="btn btn-outline" type="button" disabled={busy !== ''} onclick={() => readState()}>
 			{#if busy === 'read'}
 				<span class="loading-spinner loading-xs"></span>
+			{:else}
+				<Icon name="refresh" size={15} />
 			{/if}
 			Read state
 		</button>
 	</div>
 
+	{#if busy}
+		<p class="flex flex-wrap items-center gap-2 text-xs text-muted" role="status">
+			Waiting for the lock…
+			<button type="button" class="link" onclick={stopWaiting}>Stop waiting</button>
+		</p>
+	{/if}
 	{#if note}
 		<p class="text-[12.5px] leading-relaxed" role="status">{note}</p>
 	{/if}
