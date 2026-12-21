@@ -86,7 +86,7 @@ These are not drift and should not be synced away.
 | `CONFIG_ESP_PANIC_HANDLER_IRAM` — `y` on the classic target, `n` on both S3 profiles | top layer / S3 layer | The pairing is measured: with coredump-to-flash on and the handler in IRAM, `components/espcoredump/linker.lf` forces every `core_dump_*` object into internal RAM and costs **17,052 B of heap** (BENCH.md, "Memory"). The classic target has no coredump to pay for and needs the handler in RAM for a readable register dump over the cable. |
 | `CONFIG_ESP_INT_WDT_TIMEOUT_MS` 300 vs 800 | IDF per-target default | Left alone: it is IDF's per-SoC value and the classic part's interrupt path is different. A deliberate change here would need a measurement, not a sync. |
 | `CONFIG_ESP32_*` / `CONFIG_SOC_*` / brownout levels / console UART vs USB-Serial-JTAG / `CONFIG_PN532_*` pins | generated from the target and the board's Kconfig | The chip and the wiring. |
-| `CONFIG_EQIVA_WIFI_TX_POWER_15_DBM=y` | S3 layers only | Unexpected Maker's S3 modules ship at 15 dBm and their access points refuse joins at that power (BUILD_RECORD bring-up, repeated station-join failures at −76 dBm). The classic board does not show it. |
+| Wi-Fi RX/BA/TX buffer counts | `sdkconfig.defaults.esp32` vs shared/S3 layers | TX is static 16 on every target and TCP send window is 11.5 KB everywhere. The classic target overrides RX pools and BA window to 6/8/4 because it has no PSRAM and ~257 KB internal RAM; S3 uses shared 8/16/6. Station/AP HT20 bandwidth and the 11 dBm TX cap are now common firmware behavior (`HomeKitLock.cpp` / `main.cpp`), not layer symbols. |
 
 ## What the 2026-12-10 sync changed
 

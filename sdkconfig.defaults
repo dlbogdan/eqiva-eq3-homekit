@@ -75,7 +75,12 @@ CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4608
 CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
 CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
-CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
+# Static TX buffers for every profile. The S3 PSRAM policy already forces static
+# TX; the classic target needs it to bound heap use. Arduino's WiFi library
+# overwrites these with 32 dynamic buffers unless useStaticBuffers(true) is called
+# in setup (main/main.cpp).
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER=y
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=16
 CONFIG_ESP_WIFI_DYNAMIC_RX_MGMT_BUFFER=y
 # Pinned, not left to the default, because the default is conditional and moved
 # two profiles apart on its own. components/esp_wifi/Kconfig gives this a default
@@ -89,6 +94,10 @@ CONFIG_ESP_WIFI_DYNAMIC_RX_MGMT_BUFFER=y
 # Raising it is a radio change to measure on the door board, not a hygiene change
 # to slip into a sync.
 CONFIG_ESP_WIFI_RX_BA_WIN=6
+# Enough send buffering for an 8-MSS stream on every target; lwIP's own default
+# is 4 MSS. The classic layer keeps a 4-MSS receive window to save RAM.
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=11520
+CONFIG_LWIP_TCP_WND_DEFAULT=5760
 CONFIG_FREERTOS_HZ=1000
 # IDF's own value when coredump-to-flash in ELF format is enabled (which the S3
 # profiles enable and the classic target cannot, for want of room in

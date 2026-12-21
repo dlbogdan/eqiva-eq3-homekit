@@ -337,32 +337,21 @@ static void start_captive_portal(void)
 }
 
 /**
- * @brief Cap Wi-Fi transmit power at 15 dBm on boards that need it.
+ * @brief Cap Wi-Fi transmit power at 11 dBm on both station and AP paths.
  *
- * Unexpected Maker's own note on Wi-Fi stability
- * (help.unexpectedmaker.com/docs/boards/wifi-stability-issues) says the original
- * P4/P7 revisions of its ESP32-S3 boards are unstable below channel 6
- * "especially when using full TX power and when native USB is enabled", and it
- * lists "operating an access point on low channels" as an affected case. The
- * bench TinyS3's PCB revision is not confirmed and it always runs native USB, so
- * the cap is applied on both Wi-Fi paths.
- *
- * It used to be applied on only one of them: HomeKitLock.cpp installs it inside
- * the `setWifiBegin` hook, which HomeSpan runs when it begins the station with
- * saved credentials. Erase those credentials and the station is never begun, the
- * hook never runs, and the chip goes back to full power - which is what happened
- * on the bench: after the Wi-Fi reset the setup access point stopped being
- * receivable by two iPhones while the driver insisted it was up.
+ * First-generation Unexpected Maker S3 boards are unstable above ~14 dBm, and
+ * the classic board stopped transmitting under sustained transfers at 15 dBm and
+ * above. The station path sets the same cap in HomeKitLock.cpp's setWifiBegin
+ * hook; this keeps the setup access point on the same limit when no station
+ * credentials are stored or the Wi-Fi-loss watchdog has raised the portal.
  */
 static void apply_wifi_tx_power_limit(void)
 {
-#ifdef CONFIG_EQIVA_WIFI_TX_POWER_15_DBM
-  if (!WiFi.setTxPower(WIFI_POWER_15dBm)) {
-    ESP_LOGW("Main", "Could not apply the 15 dBm Wi-Fi transmit power limit");
+  if (!WiFi.setTxPower(WIFI_POWER_11dBm)) {
+    ESP_LOGW("Main", "Could not apply the 11 dBm Wi-Fi transmit power limit");
   } else {
     ESP_LOGI("Main", "Wi-Fi transmit power limit applied: %d quarter-dBm", WiFi.getTxPower());
   }
-#endif
 }
 
 /**

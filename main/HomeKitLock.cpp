@@ -230,28 +230,21 @@ void HomeKitLock::begin() {
         if (!WiFi.STA.begin()) {
             return;
         }
-#if defined(CONFIG_IDF_TARGET_ESP32)
-        // The bench AP is HT20; Arduino leaves the station bandwidth at HT40.
-        // Match the AP so 11n rates are negotiated as HT20 instead of retrying
-        // 40 MHz frames on a 20 MHz channel.
+        // The deployment AP is HT20; Arduino leaves the station bandwidth at
+        // HT40, which retries 40 MHz frames on a 20 MHz channel.
         const esp_err_t bwErr = esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
         if (bwErr != ESP_OK) {
             ESP_LOGW(TAG, "Could not set station bandwidth to HT20: %s", esp_err_to_name(bwErr));
         }
-        // The default 19.5 dBm and even 15 dBm eventually stalled all TX under
-        // sustained transfers on this classic board at RSSI ~-60 dBm. 11 dBm
-        // leaves ample link margin while keeping the PA and supply rail stable.
-        const esp_err_t txErr = esp_wifi_set_max_tx_power(44);
-        if (txErr != ESP_OK) {
-            ESP_LOGW(TAG, "Could not limit station TX power to 11 dBm: %s", esp_err_to_name(txErr));
-        }
-#endif
-#ifdef CONFIG_EQIVA_WIFI_TX_POWER_15_DBM
-        if (!WiFi.setTxPower(WIFI_POWER_15dBm)) {
-            ESP_LOGW(TAG, "Could not apply 15 dBm Wi-Fi transmit power limit");
+        // 11 dBm keeps first-generation Unexpected Maker S3 boards inside their
+        // >14 dBm failure range and prevents the TX blackouts the classic board
+        // showed at 15 dBm and above at RSSI ~-60 dBm.
+        if (!WiFi.setTxPower(WIFI_POWER_11dBm)) {
+            ESP_LOGW(TAG, "Could not limit station Wi-Fi transmit power to 11 dBm");
         } else {
             ESP_LOGI(TAG, "Station Wi-Fi TX limit: %d quarter-dBm", static_cast<int>(WiFi.getTxPower()));
         }
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
         WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
 #endif
         WiFi.STA.connect(ssid, password);

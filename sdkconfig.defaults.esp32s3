@@ -58,11 +58,10 @@ CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
 # Wi-Fi/LwIP conditionals below resolved one way; the TinyS3 profile had it on and
 # they resolved the other. Both tunings are now pinned in sdkconfig.defaults.
 
-# Unexpected Maker S3 Wi-Fi stability workaround: the 15 dBm TX power this family
-# ships with leaves the access point in a state where a station join is unstable
-# (docs/eqiva/BUILD_RECORD.md, TinyS3 and ProS3 bring-up: repeated station-join
-# failures at -76 dBm).
-CONFIG_EQIVA_WIFI_TX_POWER_15_DBM=y
+# Station HT20 bandwidth and the 11 dBm TX power cap are now applied in firmware
+# for every target (main/HomeKitLock.cpp): first-generation Unexpected Maker S3
+# boards fail above ~14 dBm, and the classic board was also unstable above 11 dBm.
+# No layer symbol is needed for the cap anymore.
 
 # Data cache: left at IDF's default 32 KB. Halving it to 16 KB was tried on
 # 2026-12-06 and measured to buy nothing, so it is deliberately NOT set here.
