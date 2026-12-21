@@ -7,6 +7,13 @@ export interface HKInfo {
   group_identifier: string;
   /** Reader unique identifier */
   unique_identifier: string;
+  /** Whether any paired HomeKit controller exists */
+  paired?: boolean;
+  /** Paired HomeKit controllers (IDs are opaque; Apple Home does not expose account names) */
+  controllers?: Array<{
+    id: string;
+    admin: boolean;
+  }>;
   /** Array of issuers associated with this reader */
   issuers: Array<{
     /** Unique identifier for the issuer */
@@ -215,6 +222,10 @@ export interface MiscConfig {
   keypadMaxCodes: number;
   /** Requested BLE transmit power in dBm; snapped to the nearest level the board's chip supports */
   bleTxPowerDbm: number;
+  /** Hardware quirk: limit Wi-Fi transmit power */
+  wifiTxPowerLimitEnabled: boolean;
+  /** Wi-Fi TX power ceiling in dBm when enabled (11 or 14) */
+  wifiTxPowerDbm: number;
 }
 
 /**

@@ -1,5 +1,6 @@
 import type { Hooks } from 'sv-router';
 import type { MiscConfig, EthConfig, NfcGpioPinsPreset } from '$lib/types/api';
+import { fetchJson } from '$lib/services/api';
 import { setLoadingState } from '$lib/stores/system.svelte';
 
 declare module 'sv-router' {
@@ -18,9 +19,9 @@ export default {
 		try {
 			setLoadingState(true);
 			const [miscRes, ethRes, nfcRes] = await Promise.all([
-				fetch('/config?type=misc').then((r) => r.json()),
-				fetch('/eth_get_config').then((r) => r.json()),
-				fetch('/nfc_get_presets').then((r) => r.json())
+				fetchJson<any>('/config?type=misc'),
+				fetchJson<any>('/eth_get_config'),
+				fetchJson<any>('/nfc_get_presets')
 			]);
 			if (!miscRes.success || !ethRes.success || !nfcRes.success) {
 				throw new Error(miscRes.error || ethRes.error || nfcRes.error);

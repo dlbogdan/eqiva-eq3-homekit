@@ -29,7 +29,8 @@ const misc = {
   ethernetEnabled: false, ethActivePreset: 255, ethPhyType: 0, ethSpiBus: 1,
   ethRmiiConfig: [0, -1, -1, -1, 0], ethSpiConfig: [20, -1, -1, -1, -1, -1, -1],
   overrideStrappingRestriction: false, controlPin: 255, hsStatusPin: 255,
-  bleTxPowerDbm: 9, apOnWifiLossEnabled: true, apOnWifiLossGraceSeconds: 120,
+  bleTxPowerDbm: 9, wifiTxPowerLimitEnabled: true, wifiTxPowerDbm: 11,
+  apOnWifiLossEnabled: true, apOnWifiLossGraceSeconds: 120,
   apPortalTimeoutSeconds: 300, keypadEnabled: true, keypadLayout: 0,
   keypadRowPins: [39, 40, 41, 42, 45], keypadColumnPins: [46, 47, 48, 255],
   keypadActiveLevel: 0, keypadDebounceTicks: 3, keypadDoorbellKey: 0,
@@ -51,6 +52,11 @@ const mqtt = {
 const hkinfo = {
   group_identifier: '0011223344556677',
   unique_identifier: '8899AABBCCDDEEFF',
+  paired: true,
+  controllers: [{
+    id: '36423146324138432D304434452D344633312D394137372D313233343536373839304142',
+    admin: true
+  }],
   issuers: [{ issuerId: '1122334455667788', endpoints: [{ endpointId: 'AABBCCDDEEFF0011' }] }]
 };
 

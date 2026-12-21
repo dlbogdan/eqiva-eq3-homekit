@@ -90,6 +90,16 @@ const size_t HEAP_LOWER_THRESHOLD = 50 * 1000;
 // any I/O, through the File wrapper's setvbuf helper.
 constexpr size_t kFileBufferBytes = 512;
 
+// URI handlers run serially on the single httpd task, so one shared chunk buffer
+// can serve both the root document and static assets. It is deliberately static:
+// the previous per-request 4 KB heap allocation fragmented the classic board's
+// small default heap, and `new (std::nothrow)` still reached the abort-only C++
+// exception stub when the allocation failed (panic in handleStaticFiles). 512 B
+// chunks also keep each lwIP TCP send pbuf small enough to fit the remaining
+// fragments while BLE, MQTT and HomeKit are active.
+constexpr size_t kStaticFileChunkBytes = 512;
+static char s_staticFileChunk[kStaticFileChunkBytes];
+
 // ============================================================================
 // Helper Functions
 // ============================================================================
@@ -105,15 +115,36 @@ static inline bool str_ends_with(const char *str, const char *suffix) {
 // cJSON's printer owns one heap buffer; the old path allocated a second copy
 // through std::string, and that copy was the throw that reached the C++
 // exception abort stub on the classic board when the default heap was tight.
-static esp_err_t sendJsonGuard(httpd_req_t *req, JsonGuard guard) {
+static void formatHexBytes(const uint8_t *data, size_t len, char *out, size_t outSize) {
+  static const char hex[] = "0123456789ABCDEF";
+  if (outSize == 0) return;
+  size_t pos = 0;
+  for (size_t i = 0; i < len && pos + 2 < outSize; ++i) {
+    out[pos++] = hex[data[i] >> 4];
+    out[pos++] = hex[data[i] & 0x0f];
+  }
+  out[pos] = '\0';
+}
+
+static esp_err_t sendJsonOutOfMemory(httpd_req_t *req) {
+  // Never answer a JSON request with an empty 200: Safari reports that as the
+  // opaque "The string did not match the expected pattern." from response.json().
+  httpd_resp_set_status(req, "500 Internal Server Error");
   httpd_resp_set_type(req, "application/json");
-  if (!guard) return httpd_resp_send(req, "", 0);
+  return httpd_resp_send(req,
+                         "{\"success\":false,\"error\":\"Out of memory building response\"}",
+                         HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t sendJsonGuard(httpd_req_t *req, JsonGuard guard) {
+  if (!guard) return sendJsonOutOfMemory(req);
   char *raw = cJSON_PrintUnformatted(guard.get());
   // The printed buffer is independent of the cJSON tree; release the tree
   // before handing the bytes to lwIP. On the classic board the tree is several
   // KB and keeping it alive during httpd_resp_send starved WiFi TX buffers.
   guard.reset();
-  if (!raw) return httpd_resp_send(req, "", 0);
+  if (!raw) return sendJsonOutOfMemory(req);
+  httpd_resp_set_type(req, "application/json");
   const esp_err_t err = httpd_resp_send(req, raw, HTTPD_RESP_USE_STRLEN);
   cJSON_free(raw);
   return err;
@@ -1403,28 +1434,14 @@ esp_err_t WebServerManager::handleStaticFiles(httpd_req_t *req) {
   if (use_compressed)
     httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
 
-  // Keep the transfer buffer off the already-tight 8 KB httpd task stack (the
-  // task can otherwise reach single-digit bytes of stack left during a
-  // classic-board asset load). 8 KB chunks keep the number of HTTP chunk
-  // headers/CRLFs and TCP round trips low on the slow bench link. Heap is
-  // released as soon as the file is closed.
-  constexpr size_t kStaticFileChunkBytes = 8192;
-  auto buffer = std::unique_ptr<char[]>(new (std::nothrow) char[kStaticFileChunkBytes]);
-  if (!buffer) {
-    file.close();
-    httpd_resp_send_500(req);
-    return ESP_FAIL;
-  }
-
   size_t bytes_read;
   esp_err_t err = ESP_OK;
-  while ((bytes_read = file.read((uint8_t*)buffer.get(), kStaticFileChunkBytes)) > 0) {
-      err = httpd_resp_send_chunk(req, buffer.get(), bytes_read);
+  while ((bytes_read = file.read((uint8_t *)s_staticFileChunk, kStaticFileChunkBytes)) > 0) {
+      err = httpd_resp_send_chunk(req, s_staticFileChunk, bytes_read);
       if (err != ESP_OK) break;
   }
 
   file.close();
-  buffer.reset();
   if (err != ESP_OK) {
       // Headers (and possibly part of this chunk) are already on the wire.
       // Return the error so httpd closes the incomplete response immediately.
@@ -1482,10 +1499,9 @@ esp_err_t WebServerManager::handleRootOrHash(httpd_req_t *req) {
   httpd_resp_set_hdr(req, "Connection", "keep-alive");
   httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
 
-  char buffer[1024];
   size_t bytes_read;
-  while ((bytes_read = file.read((uint8_t *)buffer, sizeof(buffer))) > 0) {
-    if (httpd_resp_send_chunk(req, buffer, bytes_read) != ESP_OK) {
+  while ((bytes_read = file.read((uint8_t *)s_staticFileChunk, kStaticFileChunkBytes)) > 0) {
+    if (httpd_resp_send_chunk(req, s_staticFileChunk, bytes_read) != ESP_OK) {
       file.close();
       return ESP_FAIL;
     }
@@ -1534,18 +1550,38 @@ esp_err_t WebServerManager::handleGetConfig(httpd_req_t *req) {
   } else if (type == "hkinfo") {
     const auto readerData = instance->m_readerDataManager.snapshot();
     JsonGuard hkInfo(cJSON_CreateObject());
-    cJSON_AddStringToObject(hkInfo.get(), "group_identifier", fmt::format("{:02X}", fmt::join(readerData.identity.group_identifier, "")).c_str());
-    cJSON_AddStringToObject(hkInfo.get(), "unique_identifier", fmt::format("{:02X}", fmt::join(readerData.identity.sub_identifier, "")).c_str());
+    char hexBuf[80];
+    formatHexBytes(readerData.identity.group_identifier.data(),
+                   readerData.identity.group_identifier.size(), hexBuf, sizeof(hexBuf));
+    cJSON_AddStringToObject(hkInfo.get(), "group_identifier", hexBuf);
+    formatHexBytes(readerData.identity.sub_identifier.data(),
+                   readerData.identity.sub_identifier.size(), hexBuf, sizeof(hexBuf));
+    cJSON_AddStringToObject(hkInfo.get(), "unique_identifier", hexBuf);
+
+    JsonGuard controllersArray(cJSON_CreateArray());
+    int controllerCount = 0;
+    for (auto it = homeSpan.controllerListBegin(); it != homeSpan.controllerListEnd(); ++it) {
+      ++controllerCount;
+      JsonGuard controllerJson(cJSON_CreateObject());
+      formatHexBytes(it->getID(), 36, hexBuf, sizeof(hexBuf));
+      cJSON_AddStringToObject(controllerJson.get(), "id", hexBuf);
+      cJSON_AddBoolToObject(controllerJson.get(), "admin", it->isAdmin());
+      cJSON_AddItemToArray(controllersArray.get(), controllerJson.release());
+    }
+    cJSON_AddBoolToObject(hkInfo.get(), "paired", controllerCount > 0);
+    cJSON_AddItemToObject(hkInfo.get(), "controllers", controllersArray.release());
 
     JsonGuard issuersArray(cJSON_CreateArray());
     for (const auto &issuer : readerData.issuers) {
       JsonGuard issuerJson(cJSON_CreateObject());
-      cJSON_AddStringToObject(issuerJson.get(), "issuerId", fmt::format("{:02X}", fmt::join(issuer.id, "")).c_str());
+      formatHexBytes(issuer.id.data(), issuer.id.size(), hexBuf, sizeof(hexBuf));
+      cJSON_AddStringToObject(issuerJson.get(), "issuerId", hexBuf);
       
       JsonGuard endpointsArray(cJSON_CreateArray());
       for (const auto &endpoint : issuer.endpoints) {
         JsonGuard ep(cJSON_CreateObject());
-        cJSON_AddStringToObject(ep.get(), "endpointId", fmt::format("{:02X}", fmt::join(endpoint.id, "")).c_str());
+        formatHexBytes(endpoint.id.data(), endpoint.id.size(), hexBuf, sizeof(hexBuf));
+        cJSON_AddStringToObject(ep.get(), "endpointId", hexBuf);
         cJSON_AddItemToArray(endpointsArray.get(), ep.release());
       }
       cJSON_AddItemToObject(issuerJson.get(), "endpoints", endpointsArray.release());
@@ -1897,6 +1933,13 @@ bool WebServerManager::validateRequest(httpd_req_t *req, cJSON *currentData, cJS
       const std::string password = incomingValue->valuestring;
       if (!password.empty() && (password.size() < 8 || password.size() > 63)) {
         sendJsonError(req, "Access point password must be empty or 8-63 characters.");
+        return false;
+      }
+    }
+    if (keyStr == "wifiTxPowerDbm") {
+      if (!cJSON_IsNumber(incomingValue) ||
+          (incomingValue->valuedouble != 11.0 && incomingValue->valuedouble != 14.0)) {
+        sendJsonError(req, "Wi-Fi TX power limit must be 11 or 14 dBm.");
         return false;
       }
     }

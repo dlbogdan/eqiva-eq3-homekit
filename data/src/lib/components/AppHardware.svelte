@@ -103,6 +103,42 @@
 					<p class="field-help">Snapped to the nearest supported level. Applies after reboot.</p>
 				</div>
 
+				<div class="space-y-3 border-t border-line pt-4">
+					<div>
+						<h3 class="text-xs font-semibold text-muted">Hardware quirks</h3>
+						<p class="field-help">Work around boards that are unstable at full Wi-Fi transmit power.</p>
+					</div>
+					<label class="switch-row !border-0 !py-1">
+						<div>
+							<p class="switch-row-title">Limit Wi-Fi TX power</p>
+							<p class="switch-row-sub">
+								First-generation Unexpected Maker S3 boards fail above 14 dBm; the classic board is
+								unstable above 11 dBm.
+							</p>
+						</div>
+						<input
+							type="checkbox"
+							class="switch"
+							bind:checked={config.wifiTxPowerLimitEnabled}
+						/>
+					</label>
+					{#if config.wifiTxPowerLimitEnabled}
+						<div class="field max-w-sm">
+							<label class="field-label" for="wifi-tx-power">Wi-Fi TX ceiling</label>
+							<select
+								id="wifi-tx-power"
+								class="select"
+								value={config.wifiTxPowerDbm}
+								onchange={(e) => (config.wifiTxPowerDbm = Number(e.currentTarget.value))}
+							>
+								<option value={11}>11 dBm (default)</option>
+								<option value={14}>14 dBm</option>
+							</select>
+							<p class="field-help">Applies to the station and setup AP after reboot.</p>
+						</div>
+					{/if}
+				</div>
+
 				<div class="border-t border-line pt-4">
 					<h3 class="text-xs font-semibold text-muted">HomeSpan pins</h3>
 					<div class="mt-3 grid gap-4 sm:grid-cols-2">

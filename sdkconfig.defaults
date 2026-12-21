@@ -94,8 +94,8 @@ CONFIG_ESP_WIFI_DYNAMIC_RX_MGMT_BUFFER=y
 # Raising it is a radio change to measure on the door board, not a hygiene change
 # to slip into a sync.
 CONFIG_ESP_WIFI_RX_BA_WIN=6
-# Enough send buffering for an 8-MSS stream on every target; lwIP's own default
-# is 4 MSS. The classic layer keeps a 4-MSS receive window to save RAM.
+# Enough send buffering for an 8-MSS stream on the S3 targets; lwIP's own
+# default is 4 MSS and the classic layer keeps that lower 4-MSS budget for RAM.
 CONFIG_LWIP_TCP_SND_BUF_DEFAULT=11520
 CONFIG_LWIP_TCP_WND_DEFAULT=5760
 CONFIG_FREERTOS_HZ=1000

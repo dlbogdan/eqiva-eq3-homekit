@@ -1,6 +1,43 @@
 import { type CertificatesStatus, type CertificateType, type MqttConfig, type MiscConfig, type ApiResponse, type ActionsConfig, type ApiError, type ApiSuccess, type CaptivePortalConfig, type WiFiNetwork, CertTypeString } from '../types/api';
 import { notifications } from '../stores/notifications.svelte.js';
 
+/**
+ * Parse a JSON response without hiding an empty or non-JSON body behind the
+ * browser's generic "The string did not match the expected pattern." error.
+ * One retry smooths over transient board-side OOM/connection hiccups.
+ */
+export async function fetchJson<T = unknown>(url: string, init?: RequestInit): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetch(url, { cache: 'no-store', ...(init || {}) });
+      const text = await response.text();
+      if (!text.trim()) {
+        throw new Error(`Empty response from ${url} (HTTP ${response.status})`);
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new Error(`Invalid JSON response from ${url} (HTTP ${response.status})`);
+      }
+      if (response.status >= 500 && attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        continue;
+      }
+      return parsed as T;
+    } catch (error) {
+      lastError = error;
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Request failed');
+}
+
 export async function rebootDevice() {
   try {
     const response = await fetch(`/reboot_device`, {

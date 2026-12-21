@@ -110,7 +110,7 @@ const ConfigManager::ConfigField ConfigManager::kConfigFields[ConfigManager::kFi
   F("https", https_certs_t, serverCert, Str),
   F("https", https_certs_t, privateKey, Str),
   F("https", https_certs_t, caCert, Str),
-  // --- misc (43) ---
+  // --- misc (45) ---
   F("misc", misc_config_t, deviceName, Str),
   F("misc", misc_config_t, otaPasswd, Str),
   F("misc", misc_config_t, hk_key_color, U8),
@@ -154,6 +154,8 @@ const ConfigManager::ConfigField ConfigManager::kConfigFields[ConfigManager::kFi
   F("misc", misc_config_t, keypadMaxCodeLength, U8),
   F("misc", misc_config_t, keypadMaxCodes, U8),
   F("misc", misc_config_t, bleTxPowerDbm, I8),
+  F("misc", misc_config_t, wifiTxPowerLimitEnabled, Bool),
+  F("misc", misc_config_t, wifiTxPowerDbm, U8),
   // --- actions (29) ---
   F("actions", actions_config_t, nfcNeopixelPin, U8),
   F("actions", actions_config_t, neoPixelType, U8),

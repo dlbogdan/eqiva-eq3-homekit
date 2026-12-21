@@ -226,6 +226,12 @@ void HomeKitLock::begin() {
     homeSpan.setHostNameSuffix("");
     initializeETH();
 
+    // setWifiBegin takes a plain function pointer, so keep the boot-time values
+    // in static storage for the non-capturing callback.
+    static bool wifiTxLimitEnabled = true;
+    static uint8_t wifiTxLimitDbm = 11;
+    wifiTxLimitEnabled = miscConfig.wifiTxPowerLimitEnabled;
+    wifiTxLimitDbm = miscConfig.wifiTxPowerDbm;
     homeSpan.setWifiBegin([](const char *ssid, const char *password) {
         if (!WiFi.STA.begin()) {
             return;
@@ -236,13 +242,17 @@ void HomeKitLock::begin() {
         if (bwErr != ESP_OK) {
             ESP_LOGW(TAG, "Could not set station bandwidth to HT20: %s", esp_err_to_name(bwErr));
         }
-        // 11 dBm keeps first-generation Unexpected Maker S3 boards inside their
-        // >14 dBm failure range and prevents the TX blackouts the classic board
-        // showed at 15 dBm and above at RSSI ~-60 dBm.
-        if (!WiFi.setTxPower(WIFI_POWER_11dBm)) {
-            ESP_LOGW(TAG, "Could not limit station Wi-Fi transmit power to 11 dBm");
-        } else {
-            ESP_LOGI(TAG, "Station Wi-Fi TX limit: %d quarter-dBm", static_cast<int>(WiFi.getTxPower()));
+        if (wifiTxLimitEnabled) {
+            const uint8_t effectiveDbm = wifiTxLimitDbm == 14 ? 14 : 11;
+            const esp_err_t txErr =
+                esp_wifi_set_max_tx_power(static_cast<int8_t>(effectiveDbm * 4));
+            if (txErr != ESP_OK) {
+                ESP_LOGW(TAG, "Could not limit station Wi-Fi TX power to %u dBm: %s",
+                         unsigned(effectiveDbm), esp_err_to_name(txErr));
+            } else {
+                ESP_LOGI(TAG, "Station Wi-Fi TX limit: %u dBm (%d quarter-dBm)",
+                         unsigned(effectiveDbm), static_cast<int>(WiFi.getTxPower()));
+            }
         }
 #if defined(CONFIG_IDF_TARGET_ESP32S3)
         WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);

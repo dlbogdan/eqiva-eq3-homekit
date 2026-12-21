@@ -1,5 +1,6 @@
 import type { Hooks } from 'sv-router';
 import type { HKInfo, MiscConfig } from '$lib/types/api';
+import { fetchJson } from '$lib/services/api';
 import { setLoadingState } from '$lib/stores/system.svelte';
 
 declare module 'sv-router' {
@@ -17,8 +18,8 @@ export default {
 		try {
 			setLoadingState(true);
 			const [miscRes, hkRes] = await Promise.all([
-				fetch('/config?type=misc').then((r) => r.json()),
-				fetch('/config?type=hkinfo').then((r) => r.json())
+				fetchJson<any>('/config?type=misc'),
+				fetchJson<any>('/config?type=hkinfo')
 			]);
 			if (!miscRes.success) throw new Error(miscRes.error);
 			meta.homekitData = {

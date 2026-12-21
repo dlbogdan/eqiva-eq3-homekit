@@ -1,5 +1,6 @@
 import type { Hooks } from 'sv-router';
 import type { HKInfo } from '$lib/types/api';
+import { fetchJson } from '$lib/services/api';
 import { setLoadingState } from '$lib/stores/system.svelte';
 import { refreshEqivaStatus } from '$lib/stores/eqivaStatus.svelte';
 import { startSetupHandoff } from '$lib/stores/setupHandoff.svelte';
@@ -14,7 +15,7 @@ declare module 'sv-router' {
 /** The dashboard payload, or the reason it could not be read. */
 async function loadHomeData(): Promise<{ hkInfo: HKInfo | null; error: string | null }> {
   try {
-    const res = await fetch('/config?type=hkinfo').then(r => r.json());
+    const res = await fetchJson<any>('/config?type=hkinfo');
     if (!res.success) throw new Error(res.error);
     return { hkInfo: res.data as HKInfo, error: null };
   } catch (error) {

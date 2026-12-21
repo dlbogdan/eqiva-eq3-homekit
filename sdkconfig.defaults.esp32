@@ -27,12 +27,30 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="with_ota_4mb.csv"
 # and the 2026-12-09 measurement of one attached client moved its low water by 3.1 KB.
 CONFIG_EQIVA_SERVE_WS_ROUTE=y
 
-# Classic-board buffer overrides. Shared defaults already set static TX 16,
-# static RX 8, dynamic RX 16, a 6-frame BA window, and the 11.5 KB TCP send /
-# 5.76 KB receive window for every profile. This target has no PSRAM and only
-# ~257 KB of internal RAM, so its RX pools and BA window stay smaller. Arduino's
-# WiFi stack overwrites sdkconfig buffer counts with 32 dynamic TX + 32 dynamic
-# RX unless useStaticBuffers(true) is called in main/main.cpp.
-CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
+# Classic-board buffer overrides. Shared defaults set static TX 16, static RX 8,
+# dynamic RX 16, a 6-frame BA window, and an 11.5 KB TCP send buffer for every
+# profile. This target has no PSRAM and only ~257 KB internal RAM; a registered
+# lock starts NimBLE, and the live board also runs MQTT/Home Assistant discovery
+# and the web server. Static TX buffers are resident from WiFi init: TX 16/8
+# starved default-capable DRAM on that board (2026-12-21: web server failed to
+# start with TX 16; abort in mqtt_task during HA discovery with TX 8,
+# freeDefault=64). Keep the 16 bounded TX slots that sustained downloads need, but
+# make them dynamic so they are allocated per frame and released immediately,
+# alongside static RX 4, dynamic RX 8, a 4-frame BA window, and 4-MSS TCP buffers.
+# Arduino's WiFi stack overwrites sdkconfig counts unless useStaticBuffers(true)
+# is called in main/main.cpp.
+# CONFIG_ESP_WIFI_STATIC_TX_BUFFER is not set
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER=y
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=4
 CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=8
 CONFIG_ESP_WIFI_RX_BA_WIN=4
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=5760
+CONFIG_LWIP_TCP_WND_DEFAULT=5760
+# Keep lwIP's per-segment preallocation small: the classic default (full MSS)
+# asks for ~1.5 KB contiguous pbufs, which failed in 32-768 B fragments during a
+# UI asset load while BLE/MQTT/HomeKit were up. Quarter-MSS still batches small
+# writes without the full 1.5 KB spike.
+# CONFIG_LWIP_TCP_OVERSIZE_MSS is not set
+CONFIG_LWIP_TCP_OVERSIZE_QUARTER_MSS=y
+# CONFIG_LWIP_TCP_OVERSIZE_DISABLE is not set

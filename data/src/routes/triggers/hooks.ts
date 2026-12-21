@@ -1,5 +1,6 @@
 import type { Hooks } from 'sv-router';
 import type { ActionsConfig } from '$lib/types/api';
+import { fetchJson } from '$lib/services/api';
 import { setLoadingState } from '$lib/stores/system.svelte';
 
 declare module 'sv-router' {
@@ -12,7 +13,7 @@ export default {
 	async beforeLoad({ meta }) {
 		try {
 			setLoadingState(true);
-			const res = await fetch('/config?type=actions').then((r) => r.json());
+			const res = await fetchJson<any>('/config?type=actions');
 			if (!res.success) throw new Error(res.error);
 			meta.triggersData = { actions: res.data as ActionsConfig, error: null };
 		} catch (error) {

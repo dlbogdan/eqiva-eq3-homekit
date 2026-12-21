@@ -255,6 +255,11 @@ namespace espConfig
     // Requested BLE transmit power in dBm; snapped to the nearest level this
     // chip supports (BleTxPower.hpp) before saving to NVS and applying.
     int8_t bleTxPowerDbm = ble_tx_power::kDefaultDbm;
+    // Hardware quirk: cap Wi-Fi TX power. Defaults on at 11 dBm, safe for both
+    // the classic board and first-generation Unexpected Maker S3 boards; 14 dBm
+    // is the higher ceiling accepted from the UI.
+    bool wifiTxPowerLimitEnabled = true;
+    uint8_t wifiTxPowerDbm = 11;
   };
   struct actions_config_t {
     enum colorMap

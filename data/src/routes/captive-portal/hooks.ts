@@ -1,5 +1,6 @@
 import type { Hooks } from 'sv-router';
 import type { CaptivePortalConfig, EthConfig, NfcGpioPinsPreset } from '$lib/types/api';
+import { fetchJson } from '$lib/services/api';
 import { setLoadingState } from '$lib/stores/system.svelte';
 
 declare module 'sv-router' {
@@ -20,9 +21,9 @@ export default {
 
       // Fetch all config data in parallel
       const [configRes, nfcRes, ethRes] = await Promise.all([
-        fetch('/captive_portal_config').then(r => r.json()),
-        fetch('/nfc_get_presets').then(r => r.json()),
-        fetch('/eth_get_config').then(r => r.json()),
+        fetchJson<any>('/captive_portal_config'),
+        fetchJson<any>('/nfc_get_presets'),
+        fetchJson<any>('/eth_get_config'),
       ]);
 
       if (!configRes.success) throw new Error(configRes.error);

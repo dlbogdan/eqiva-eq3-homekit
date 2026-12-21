@@ -59,13 +59,23 @@ static dns_server_handle_t dns_server = NULL;
 namespace {
 std::shared_ptr<loggable::WebSocketLogSinker> ws_log_sinker;
 loggable::SinkConfig ws_log_sinker_cfg{};
+bool ws_log_sink_attached = false;
 bool ws_log_sink_suspended = false;
 }  // namespace
 
 namespace logging_control {
 
+void startWsLogSink() noexcept {
+  if (!ws_log_sinker || ws_log_sink_attached) {
+    return;
+  }
+  if (loggable::Sinker::instance().add_sinker(ws_log_sinker, ws_log_sinker_cfg)) {
+    ws_log_sink_attached = true;
+  }
+}
+
 bool suspendWsLogSink() noexcept {
-  if (!ws_log_sinker || ws_log_sink_suspended) {
+  if (!ws_log_sinker || !ws_log_sink_attached || ws_log_sink_suspended) {
     return true;
   }
   loggable::Sinker::instance().remove_sinker(ws_log_sinker);
@@ -84,6 +94,7 @@ bool resumeWsLogSink() noexcept {
   if (!loggable::Sinker::instance().add_sinker(ws_log_sinker, ws_log_sinker_cfg)) {
     return false;
   }
+  ws_log_sink_attached = true;
   ws_log_sink_suspended = false;
   return true;
 }
@@ -337,20 +348,29 @@ static void start_captive_portal(void)
 }
 
 /**
- * @brief Cap Wi-Fi transmit power at 11 dBm on both station and AP paths.
+ * @brief Cap Wi-Fi transmit power on the setup AP path when the hardware quirk
+ *        setting is enabled.
  *
  * First-generation Unexpected Maker S3 boards are unstable above ~14 dBm, and
  * the classic board stopped transmitting under sustained transfers at 15 dBm and
- * above. The station path sets the same cap in HomeKitLock.cpp's setWifiBegin
- * hook; this keeps the setup access point on the same limit when no station
- * credentials are stored or the Wi-Fi-loss watchdog has raised the portal.
+ * above. The station path applies the same setting in HomeKitLock.cpp's
+ * setWifiBegin hook; this keeps the setup access point on the same limit when no
+ * station credentials are stored or the Wi-Fi-loss watchdog has raised the
+ * portal.
  */
-static void apply_wifi_tx_power_limit(void)
+static void apply_wifi_tx_power_limit(bool enabled, uint8_t dbm)
 {
-  if (!WiFi.setTxPower(WIFI_POWER_11dBm)) {
-    ESP_LOGW("Main", "Could not apply the 11 dBm Wi-Fi transmit power limit");
+  if (!enabled) {
+    ESP_LOGI("Main", "Wi-Fi transmit power limit disabled");
+    return;
+  }
+  const uint8_t effectiveDbm = dbm == 14 ? 14 : 11;
+  const esp_err_t err = esp_wifi_set_max_tx_power(static_cast<int8_t>(effectiveDbm * 4));
+  if (err != ESP_OK) {
+    ESP_LOGW("Main", "Could not apply the %u dBm Wi-Fi transmit power limit: %s",
+             unsigned(effectiveDbm), esp_err_to_name(err));
   } else {
-    ESP_LOGI("Main", "Wi-Fi transmit power limit applied: %d quarter-dBm", WiFi.getTxPower());
+    ESP_LOGI("Main", "Wi-Fi transmit power limit applied: %u dBm", unsigned(effectiveDbm));
   }
 }
 
@@ -653,7 +673,7 @@ static void start_setup_ap(void *)
   if (bandwidth != ESP_OK) {
     ESP_LOGW("Main", "Could not set setup AP bandwidth: %s", esp_err_to_name(bandwidth));
   }
-  apply_wifi_tx_power_limit();
+  apply_wifi_tx_power_limit(misc.wifiTxPowerLimitEnabled, misc.wifiTxPowerDbm);
   start_captive_portal();
   ESP_LOGI("Main", "Setup access point %s at %s", macStr.c_str(), WiFi.softAPIP().toString().c_str());
   log_setup_ap_state("at start");
@@ -985,7 +1005,6 @@ bool initLogging(){
   ws_cfg.task.task_stack_size = 3072;
   ws_log_sinker_cfg = ws_cfg;
   ws_log_sinker = std::make_shared<loggable::WebSocketLogSinker>(webServerManager);
-  Sinker::instance().add_sinker(ws_log_sinker, ws_log_sinker_cfg);
   return true;
 }
 
@@ -1086,6 +1105,16 @@ void setup() {
   // hardware action can already use a stored credential. begin() also brings up
   // the NimBLE host and subscribes to hardware actions.
   eqivaStore.begin();
+#if defined(CONFIG_IDF_TARGET_ESP32)
+  // The classic board with a registered lock keeps NimBLE active and, on the
+  // live board, MQTT too; its default heap cannot also carry the 3 KB WS log
+  // consumer task and queue without starving HTTP/JSON and WiFi TX allocations.
+  if (eqivaStore.lockCount() == 0) {
+    logging_control::startWsLogSink();
+  }
+#else
+  logging_control::startWsLogSink();
+#endif
   eqivaController = std::make_unique<EqivaController>(eqivaStore, miscConfig.bleTxPowerDbm);
   eqivaController->begin();
   hardwareManager = std::make_unique<HardwareManager>(configManager);
