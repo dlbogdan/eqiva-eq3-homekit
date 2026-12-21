@@ -5,15 +5,10 @@
 	import HardwareConfig from '$lib/components/HardwareConfig.svelte';
 	import PasswordInput from '$lib/components/PasswordInput.svelte';
 	import Tabs from '$lib/components/Tabs.svelte';
+	import FinishPicker from '$lib/components/FinishPicker.svelte';
 	import Icon from '$lib/components/Icon.svelte';
+	import UiIcon from '$lib/components/UiIcon.svelte';
 	import { diff } from '$lib/utils/objDiff';
-
-	const colorOptions = [
-		{ value: 0, label: 'Tan', class: 'bg-[#ddd5cc] text-[#3E2723]' },
-		{ value: 1, label: 'Gold', class: 'bg-[#e6d1a8] text-[#3E2723]' },
-		{ value: 2, label: 'Silver', class: 'bg-[#cecece] text-[#212121]' },
-		{ value: 3, label: 'Black', class: 'bg-[#2a2a2a] text-white' },
-	];
 
 	let config_initial = $state<CaptivePortalConfig>(route.meta.captivePortalData?.config ?? {
 		wifiSsid: '',
@@ -67,6 +62,7 @@
 	let scanning = $state(false);
 	let showNetworkList = $state(false);
 	let activeTab = $state<'wifi' | 'hardware'>('wifi');
+	let optionalOpen = $state(false);
 	// svelte-ignore state_referenced_locally
 	let saveMessage = $state(saved ? 'Configuration saved successfully.' : '');
 
@@ -159,6 +155,7 @@
 
 		const validationError = validateForm();
 		if (validationError) {
+			if (validationError.includes('Setup Code')) optionalOpen = true;
 			error = validationError;
 			return;
 		}
@@ -207,67 +204,54 @@
 
 <div class="panel panel-pad">
 	{#if saved && continueUrl}
-		<h1 class="panel-title text-lg">Wi-Fi setup complete.</h1>
-		<p class="mt-2 text-sm text-muted">
-			The board is on your network at <span class="font-mono select-all">http://{acquiredIP}/</span>.
-			{saveMessage}
-		</p>
+		<UiIcon name="check-circle" size={30} class="text-ok" />
+		<h1 class="mt-3 text-xl font-bold tracking-tight">Wi-Fi setup complete</h1>
+		<p class="mt-3 text-xs text-muted">Board address</p>
+		<p class="font-mono text-sm select-all">http://{acquiredIP}/</p>
+		<p class="mt-2 text-xs text-muted">{saveMessage}</p>
 		<!-- An explicit target also bypasses sv-router when the portal was opened by IP. -->
-		<a class="btn btn-primary mt-4 w-full" href={continueUrl} target="_blank" rel="noopener">
+		<a class="btn btn-primary btn-lg mt-4 w-full" href={continueUrl} target="_blank" rel="noopener">
 			Continue in Safari
 		</a>
-		<p class="mt-3 text-center text-xs text-muted">
-			Open it in <span class="font-semibold">Safari</span>. Registering a lock needs
-			the phone camera, which this window cannot open.
-		</p>
+		<p class="mt-2 text-center text-xs text-muted">Camera pairing needs Safari.</p>
 	{:else if saved}
-		<h1 class="panel-title text-lg">Configuration saved.</h1>
+		<UiIcon name="alert-circle" size={28} class="text-warn" />
+		<h1 class="mt-3 text-xl font-bold tracking-tight">Configuration saved</h1>
 		<p class="mt-2 text-sm">{saveMessage}</p>
-		<!-- No address, so there is nothing to be handed to: the board keeps its
-		     access point up rather than leaving the person with neither. -->
-		<p class="mt-2 text-sm">
-			Your network did not give the board an address, so it is still reachable at
-			<a class="link font-mono" href="/eqiva">{boardHost}/eqiva</a>. Check the
-			network name and password, then try again.
+		<!-- No address: the board keeps its access point up so it remains reachable. -->
+		<p class="mt-2 text-sm text-muted">
+			No network address yet. Still reachable at
+			<a class="link font-mono" href="/eqiva">{boardHost}/eqiva</a>.
 		</p>
 	{:else}
-		<h1 class="text-center text-xl font-bold">Configure Your Device</h1>
-		<p class="mb-3 mt-1 text-center text-sm text-muted">
-			Enter Wi-Fi credentials and device settings to begin.
+		<h1 class="text-xl font-bold tracking-tight">Connect device</h1>
+		<p class="mt-1 text-xs leading-relaxed text-muted">
+			Lock pairing and full settings: open
+			<a class="link font-mono" href="/eqiva">{boardHost}/eqiva</a> in Safari.
 		</p>
-		<!-- Wi-Fi only, on purpose. Pairing needs the phone's camera, and iOS
-		     presents this page inside a Captive Network Assistant window that
-		     cannot open a camera sheet - pressing "Scan Key Card" here closed the
-		     window and dropped the phone back to the home access point. Safari on
-		     the same network can, and the board now serves /eqiva there instead of
-		     answering every other path with a 302 to this page. -->
-		<p class="mb-5 text-center text-xs leading-relaxed text-muted">
-			To pair or forget a lock instead, open this in <span class="font-semibold">Safari</span>:<br />
-			<a class="link font-mono" href="/eqiva">{boardHost}/eqiva</a>
-		</p>
-		<form onsubmit={handleSubmit} class="space-y-4">
-			<!-- Tabs -->
+		<!-- Wi-Fi only on purpose: iOS's Captive Network Assistant cannot open a camera
+		     sheet, so pressing "Scan Key Card" here closed the window. -->
+		<form onsubmit={handleSubmit} class="mt-4 space-y-4" novalidate>
 			<Tabs
 				tabs={[
 					{ id: 'wifi', label: 'Wi-Fi & HomeKit' },
-					{ id: 'hardware', label: 'Hardware' }
+					{ id: 'hardware', label: 'Ethernet & hardware' }
 				]}
 				bind:active={activeTab}
 				label="Setup sections"
 				idPrefix="setup"
 			/>
 
-			<!-- WiFi Tab -->
 			{#if activeTab === 'wifi'}
 				<div id="setup-panel-wifi" role="tabpanel" aria-labelledby="setup-tab-wifi" class="space-y-4">
 					<div class="field">
-						<label class="field-label" for="wifiSsid">Wi-Fi Network Name (SSID)</label>
+						<label class="field-label" for="wifiSsid">Wi-Fi network</label>
 						<div class="flex gap-2">
 							<input
 								type="text"
 								id="wifiSsid"
 								bind:value={config.wifiSsid}
-								placeholder="Enter or select your Wi-Fi name"
+								placeholder="Network name (SSID)"
 								class="input flex-1"
 								maxlength="32"
 								disabled={loading}
@@ -287,159 +271,149 @@
 								{#if scanning}
 									<span class="loading-spinner loading-sm"></span>
 								{:else}
-									<Icon name="wifi" size={16} />
+									<Icon name="refresh" size={18} />
 								{/if}
 							</button>
 						</div>
 						{#if showNetworkList && networks.length > 0}
-							<div class="mt-2 max-h-48 overflow-y-auto rounded-lg border border-line bg-base-200">
-								<div class="border-b border-line bg-base-300/50 px-3 py-2 text-xs font-medium text-muted">
-									Found {networks.length} network{networks.length === 1 ? '' : 's'} — tap to select
+							<div class="mt-1 max-h-48 overflow-y-auto rounded-lg border border-line bg-base-200">
+								<div class="border-b border-line px-3 py-2 text-xs font-medium text-muted">
+									{networks.length} network{networks.length === 1 ? '' : 's'} nearby
 								</div>
 								{#each networks as network (network.ssid)}
 									<button
 										type="button"
-										class="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-base-300"
+										class="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left hover:bg-base-300"
 										onclick={() => selectNetwork(network.ssid)}
 									>
 										<div class="flex min-w-0 items-center gap-2">
-											<Icon name="wifi" size={16} class="shrink-0 text-muted" />
-											<span class="truncate">{network.ssid}</span>
-											{#if network.auth === 'OPEN'}
-												<span class="badge">Open</span>
-											{/if}
+											<span class="truncate text-sm">{network.ssid}</span>
+											{#if network.auth === 'OPEN'}<span class="badge">Open</span>{/if}
 										</div>
-										<div class="flex shrink-0 items-center gap-1 text-xs text-muted">
-											{#if network.rssi > -50}
-												<span class="text-ok">●●●●</span>
-											{:else if network.rssi > -60}
-												<span class="text-ok">●●●</span><span class="text-base-300">●</span>
-											{:else if network.rssi > -70}
-												<span class="text-warn">●●</span><span class="text-base-300">●●</span>
-											{:else}
-												<span class="text-bad">●</span><span class="text-base-300">●●●</span>
-											{/if}
-											<span>{network.rssi}dBm</span>
+										<div class="flex shrink-0 items-center gap-1.5 text-xs text-muted">
+											<UiIcon
+												name={network.rssi > -50
+													? 'signal-4'
+													: network.rssi > -60
+														? 'signal-3'
+														: network.rssi > -70
+															? 'signal-2'
+															: 'signal-1'}
+												size={16}
+											/>
+											<span>{network.rssi} dBm</span>
 										</div>
 									</button>
 								{/each}
 								<button
 									type="button"
 									class="w-full border-t border-line px-3 py-2 text-center text-xs text-muted hover:bg-base-300"
-									onclick={() => showNetworkList = false}
+									onclick={() => (showNetworkList = false)}
 								>
-									Close list
+									Close
 								</button>
 							</div>
 						{:else if showNetworkList && networks.length === 0}
-							<div class="alert alert-warning mt-2 text-xs" role="status">
-								<span>No networks found nearby. Try scanning again.</span>
+							<div class="alert alert-warning mt-1 py-2 text-xs" role="status">
+								<span>No networks found. Try scanning again.</span>
 							</div>
 						{/if}
 					</div>
 
 					<div class="field">
-						<label class="field-label" for="wifiPassword">Wi-Fi Password</label>
+						<label class="field-label" for="wifiPassword">Wi-Fi password</label>
 						<PasswordInput
 							id="wifiPassword"
 							bind:value={config.wifiPassword}
-							placeholder="Enter your Wi-Fi password"
+							placeholder="Network password"
 							maxlength={64}
 							disabled={loading}
 							autocomplete="off"
 						/>
 					</div>
 
-					<div class="field">
-						<label class="field-label" for="accessPointPassword">New Setup AP Password</label>
-						<PasswordInput
-							id="accessPointPassword"
-							bind:value={config.accessPointPassword}
-							placeholder="Optional, 8–63 characters"
-							maxlength={63}
-							disabled={loading}
-							autocomplete="new-password"
-						/>
-						<span class="field-help">Blank keeps the current AP password.</span>
-					</div>
-
-					<div class="field">
-						<label class="field-label" for="setupCode">HomeKit Setup Code</label>
-						<input
-							type="text"
-							id="setupCode"
-							bind:value={config.setupCode}
-							placeholder="46637726"
-							class="input font-mono tracking-wider"
-							maxlength="8"
-							inputmode="numeric"
-							pattern={'[0-9]{8}'}
-							autocomplete="off"
-							disabled={loading}
-							title="Exactly 8 digits"
-						/>
-						<span class="field-help">8 digits; Apple Home shows it as 466-37-726.</span>
-					</div>
-
-					<div class="field" role="group" aria-labelledby="hkColor">
-						<span class="field-label" id="hkColor">HomeKey Finish Color</span>
-						<div class="grid grid-cols-2 gap-2">
-							{#each colorOptions as color}
-								<button
-									type="button"
-									aria-pressed={config.hk_key_color === color.value}
-									class="btn border-transparent {config.hk_key_color === color.value ? 'ring-2 ring-primary ring-offset-2 ring-offset-base-200' : ''} {color.class}"
-									onclick={() => config.hk_key_color = color.value}
+					<details class="disclosure" bind:open={optionalOpen}>
+						<summary>Setup AP &amp; Apple Home</summary>
+						<div class="disclosure-body space-y-4">
+							<div class="field">
+								<label class="field-label" for="accessPointPassword">New setup AP password</label>
+								<PasswordInput
+									id="accessPointPassword"
+									bind:value={config.accessPointPassword}
+									placeholder="Optional, 8–63 characters"
+									maxlength={63}
 									disabled={loading}
-								>
-									{color.label}
-								</button>
-							{/each}
+									autocomplete="new-password"
+								/>
+								<span class="field-help">Blank keeps the current AP password.</span>
+							</div>
+
+							<div class="field">
+								<label class="field-label" for="setupCode">HomeKit setup code</label>
+								<input
+									type="text"
+									id="setupCode"
+									bind:value={config.setupCode}
+									placeholder="46637726"
+									class="input font-mono tracking-wider"
+									maxlength="8"
+									inputmode="numeric"
+									pattern={'[0-9]{8}'}
+									autocomplete="off"
+									disabled={loading}
+									title="Exactly 8 digits"
+								/>
+								<span class="field-help">8 digits</span>
+							</div>
+
+							<div>
+								<span class="field-label">HomeKey finish</span>
+								<div class="mt-2">
+									<FinishPicker bind:value={config.hk_key_color} disabled={loading} />
+								</div>
+							</div>
 						</div>
-					</div>
+					</details>
 				</div>
 			{/if}
 
-			<!-- Hardware Tab -->
 			{#if activeTab === 'hardware'}
 				<div id="setup-panel-hardware" role="tabpanel" aria-labelledby="setup-tab-hardware" class="space-y-4">
-				<HardwareConfig
-					bind:nfcGpioPins={config.nfcGpioPins}
-					bind:nfcPinsPreset={config.nfcPinsPreset}
-					nfcPresets={nfcPresets}
-					bind:nfcReaderType={config.nfcReaderType}
-					bind:nfcIrqPin={config.nfcIrqPin}
-					bind:nfcVenPin={config.nfcVenPin}
-					bind:ethernetEnabled={config.ethernetEnabled}
-					bind:ethActivePreset={config.ethActivePreset}
-					bind:ethPhyType={config.ethPhyType}
-					bind:ethSpiBus={config.ethSpiBus}
-					bind:ethRmiiConfig={config.ethRmiiConfig}
-					bind:ethSpiConfig={config.ethSpiConfig}
-					ethConfig={ethConfig}
-					loading={loading}
-					bind:nfcFastPollingEnabled={config.nfcFastPollingEnabled}
-					bind:overrideStrappingRestriction={config.overrideStrappingRestriction}
-				/>
+					<HardwareConfig
+						bind:nfcGpioPins={config.nfcGpioPins}
+						bind:nfcPinsPreset={config.nfcPinsPreset}
+						nfcPresets={nfcPresets}
+						bind:nfcReaderType={config.nfcReaderType}
+						bind:nfcIrqPin={config.nfcIrqPin}
+						bind:nfcVenPin={config.nfcVenPin}
+						bind:ethernetEnabled={config.ethernetEnabled}
+						bind:ethActivePreset={config.ethActivePreset}
+						bind:ethPhyType={config.ethPhyType}
+						bind:ethSpiBus={config.ethSpiBus}
+						bind:ethRmiiConfig={config.ethRmiiConfig}
+						bind:ethSpiConfig={config.ethSpiConfig}
+						ethConfig={ethConfig}
+						loading={loading}
+						bind:nfcFastPollingEnabled={config.nfcFastPollingEnabled}
+						bind:overrideStrappingRestriction={config.overrideStrappingRestriction}
+					/>
 				</div>
 			{/if}
 
-			<!-- Error Message -->
 			{#if error}
-				<div class="alert alert-error text-xs" role="alert">
+				<div class="alert alert-error py-2 text-xs" role="alert">
 					<span>{error}</span>
 				</div>
 			{/if}
 
-			<!-- Submit Button -->
-			<button type="submit" class="btn btn-primary btn-block" disabled={loading || saved}>
+			<button type="submit" class="btn btn-primary btn-lg btn-block" disabled={loading || saved}>
 				{#if loading}
 					<span class="loading-spinner loading-sm"></span>
-					Attempting connection...
+					Connecting…
 				{:else if saved}
-					Connected! Rebooting...
+					Connected, rebooting…
 				{:else}
-					Connect &amp; Save
+					Connect &amp; save
 				{/if}
 			</button>
 		</form>

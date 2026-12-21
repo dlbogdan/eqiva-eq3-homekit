@@ -137,10 +137,7 @@
 
 <div class="page">
 	<div class="page-head">
-		<div>
-			<h1 class="page-title">Settings</h1>
-			<p class="page-sub">Network recovery, web security, and device maintenance.</p>
-		</div>
+		<h1 class="page-title">Settings</h1>
 	</div>
 
 	{#if !misc && error}
@@ -156,107 +153,92 @@
 					aria-labelledby="settings-tab-network"
 					class="space-y-4"
 				>
-					<div class="panel panel-pad space-y-4">
-						<div>
-							<h2 class="panel-title">Device Name</h2>
-							<p class="panel-sub">
-								One name for Apple Home, the web interface, Home Assistant, and hostname.
-							</p>
-						</div>
-
-						<div class="field max-w-md">
-							<label class="field-label" for="device-name">Device Name</label>
-							<input
-								id="device-name"
-								type="text"
-								bind:value={config.deviceName}
-								placeholder="Front Door"
-								maxlength={MAX_DEVICE_NAME_LENGTH}
-								class="input"
-								autocapitalize="words"
-								required
-							/>
-							<span class="field-help">
-								Spaces are allowed. The hostname replaces spaces and other unsupported
-								characters with hyphens automatically; MQTT client ID and topics stay stable.
-							</span>
-						</div>
-
-						{#if derivedIdentifier}
-							<div class="grid gap-2 sm:grid-cols-2">
-								<div class="subpanel">
-									<div class="text-[11.5px] text-muted">Hostname</div>
+					<section class="panel panel-pad">
+						<h2 class="panel-title">Device identity</h2>
+						<div class="mt-4 grid gap-4 md:grid-cols-2">
+							<div class="field">
+								<label class="field-label" for="device-name">Device name</label>
+								<input
+									id="device-name"
+									type="text"
+									bind:value={config.deviceName}
+									placeholder="Front Door"
+									maxlength={MAX_DEVICE_NAME_LENGTH}
+									class="input"
+									autocapitalize="words"
+									required
+								/>
+							</div>
+							<div aria-live="polite">
+								{#if derivedIdentifier}
+									<div class="text-xs text-muted">Hostname</div>
 									<div class="mt-1 font-mono text-sm break-all">{derivedIdentifier}.local</div>
-								</div>
-								<div class="subpanel">
-									<div class="text-[11.5px] text-muted">Apple Home / Home Assistant</div>
+									<div class="mt-2 text-xs text-muted">Apple Home / Home Assistant</div>
 									<div class="mt-1 text-sm break-all">{friendlyDisplayName || '—'}</div>
+								{:else}
+									<p class="field-help">
+										No letters or digits remain for a hostname; the MAC-based default name is
+										used instead.
+									</p>
+								{/if}
+							</div>
+						</div>
+						<details class="disclosure mt-4">
+							<summary class="!min-h-0 !py-2 text-xs">Naming rules</summary>
+							<div class="disclosure-body space-y-1.5 text-xs text-muted">
+								<p>Spaces and unsupported characters become hyphens.</p>
+								<p>
+									MQTT client ID and topics do not change when the device name changes.
+								</p>
+							</div>
+						</details>
+					</section>
+
+					<section class="panel panel-pad">
+						<h2 class="panel-title">Wi-Fi recovery</h2>
+						<div class="mt-2">
+							<label class="switch-row">
+								<div>
+									<p class="switch-row-title">Recover after Wi-Fi loss</p>
+									<p class="switch-row-sub">Raise the setup AP when the uplink stays down.</p>
+								</div>
+								<input type="checkbox" class="switch" bind:checked={config.apOnWifiLossEnabled} />
+							</label>
+						</div>
+
+						{#if config.apOnWifiLossEnabled}
+							<div class="grid gap-4 border-t border-line pt-4 sm:grid-cols-2">
+								<div class="field">
+									<label class="field-label" for="ap-grace">Grace period (s)</label>
+									<input
+										id="ap-grace"
+										type="number"
+										min="0"
+										max="3600"
+										bind:value={config.apOnWifiLossGraceSeconds}
+										class="input"
+									/>
+								</div>
+								<div class="field">
+									<label class="field-label" for="ap-idle">Portal idle timeout (s)</label>
+									<input
+										id="ap-idle"
+										type="number"
+										min="0"
+										max="3600"
+										bind:value={config.apPortalTimeoutSeconds}
+										class="input"
+									/>
 								</div>
 							</div>
-						{:else}
-							<p class="field-help">
-								No letters or digits remain for a hostname; the device's MAC-based default name is
-								used instead.
+							<p class="field-help mt-2">
+								Set 0 to disable the grace period, or 0 timeout to keep the portal open until reset.
 							</p>
 						{/if}
+					</section>
 
-						<p class="field-help">
-							MQTT client ID and topics do not change when the device name changes.
-						</p>
-					</div>
-
-					<div class="panel panel-pad space-y-4">
-						<div>
-							<h2 class="panel-title">Wi-Fi Loss Recovery</h2>
-							<p class="panel-sub">
-								Raise the setup AP when the network is gone, then reboot onto stored credentials
-								once the portal is idle. Ignored on Ethernet.
-							</p>
-						</div>
-
-						<label class="switch-row">
-							<div>
-								<p class="switch-row-title">Enable Wi-Fi loss recovery</p>
-								<p class="switch-row-sub">Raise the AP when the uplink stays down.</p>
-							</div>
-							<input type="checkbox" class="switch" bind:checked={config.apOnWifiLossEnabled} />
-						</label>
-
-						<div class="grid gap-4 sm:grid-cols-2">
-							<div class="field">
-								<label class="field-label" for="ap-grace">Grace Period (s)</label>
-								<input
-									id="ap-grace"
-									type="number"
-									min="0"
-									max="3600"
-									bind:value={config.apOnWifiLossGraceSeconds}
-									class="input"
-								/>
-							</div>
-							<div class="field">
-								<label class="field-label" for="ap-idle">Portal Idle Timeout (s)</label>
-								<input
-									id="ap-idle"
-									type="number"
-									min="0"
-									max="3600"
-									bind:value={config.apPortalTimeoutSeconds}
-									class="input"
-								/>
-							</div>
-						</div>
-						<p class="field-help">
-							Grace period is continuous downtime. Set either value to 0 to disable it: 0 grace
-							means no portal; 0 timeout keeps the portal open until reset.
-						</p>
-					</div>
-
-					<div class="panel panel-pad flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-						<div>
-							<h2 class="panel-title">Wi-Fi actions</h2>
-							<p class="panel-sub">Start the setup access point or erase stored Wi-Fi credentials.</p>
-						</div>
+					<section class="panel panel-pad flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+						<h2 class="panel-title">Wi-Fi actions</h2>
 						<div class="flex flex-wrap gap-2">
 							<button
 								type="button"
@@ -264,9 +246,7 @@
 								disabled={busyAction !== ''}
 								onclick={startAP}
 							>
-								{#if busyAction === 'ap'}
-									<span class="loading-spinner loading-xs"></span>
-								{/if}
+								{#if busyAction === 'ap'}<span class="loading-spinner loading-xs"></span>{/if}
 								Start AP
 							</button>
 							<button
@@ -275,13 +255,11 @@
 								disabled={busyAction !== ''}
 								onclick={forgetWifi}
 							>
-								{#if busyAction === 'wifi'}
-									<span class="loading-spinner loading-xs"></span>
-								{/if}
+								{#if busyAction === 'wifi'}<span class="loading-spinner loading-xs"></span>{/if}
 								Reset Wi-Fi
 							</button>
 						</div>
-					</div>
+					</section>
 				</div>
 			{/if}
 
@@ -292,22 +270,20 @@
 					aria-labelledby="settings-tab-security"
 					class="space-y-4"
 				>
-					<div class="panel panel-pad space-y-4">
-						<div>
-							<h2 class="panel-title">Web Authentication</h2>
-							<p class="panel-sub">Require login to open the web interface.</p>
+					<section class="panel panel-pad">
+						<h2 class="panel-title">Web access</h2>
+						<div class="mt-2">
+							<label class="switch-row">
+								<div>
+									<p class="switch-row-title">Require login</p>
+									<p class="switch-row-sub">Protect the web interface with a username and password.</p>
+								</div>
+								<input type="checkbox" class="switch" bind:checked={config.webAuthEnabled} />
+							</label>
 						</div>
 
-						<label class="switch-row">
-							<div>
-								<p class="switch-row-title">Enable Web Authentication</p>
-								<p class="switch-row-sub">Require login to access the web interface</p>
-							</div>
-							<input type="checkbox" class="switch" bind:checked={config.webAuthEnabled} />
-						</label>
-
 						{#if config.webAuthEnabled}
-							<div class="grid gap-4 sm:grid-cols-2">
+							<div class="grid gap-4 border-t border-line pt-4 sm:grid-cols-2">
 								<div class="field">
 									<label class="field-label" for="web-user">Username</label>
 									<input
@@ -333,47 +309,43 @@
 								</div>
 							</div>
 						{/if}
-					</div>
+					</section>
 
-					<div class="panel panel-pad space-y-4">
-						<div>
-							<h2 class="panel-title">HTTPS Encryption</h2>
-							<p class="panel-sub">Protect the web interface with HTTPS.</p>
+					<section class="panel panel-pad">
+						<h2 class="panel-title">HTTPS</h2>
+						<div class="mt-2">
+							<label class="switch-row">
+								<div>
+									<p class="switch-row-title">Serve over HTTPS</p>
+									<p class="switch-row-sub">Listens on port 443.</p>
+								</div>
+								<input type="checkbox" class="switch" bind:checked={config.webHttpsEnabled} />
+							</label>
 						</div>
 
-						<label class="switch-row">
-							<div>
-								<p class="switch-row-title">Enable HTTPS</p>
-								<p class="switch-row-sub">Serve the web interface over HTTPS (port 443)</p>
-							</div>
-							<input type="checkbox" class="switch" bind:checked={config.webHttpsEnabled} />
-						</label>
-
 						{#if config.webHttpsEnabled}
-							<div class="alert alert-warning" role="alert">
-								<span class="mt-0.5 shrink-0 font-semibold">!</span>
-								<div>
-									<p class="font-semibold">Device Reboot Required</p>
-									<p class="text-xs text-muted">HTTPS settings require a device reboot to take effect.</p>
-								</div>
+							<p class="field-help mt-3">Certificate uploads apply immediately.</p>
+							<div class="mt-3">
+								<CertManager
+									certType={CertificateType.HTTPS_SERVER_CERT}
+									keyType={CertificateType.HTTPS_PRIVATE_KEY}
+									caType={CertificateType.HTTPS_CA_CERT}
+									mode="https"
+								/>
 							</div>
-							<p class="field-help">
-								Certificate uploads apply immediately.
-							</p>
-							<CertManager
-								certType={CertificateType.HTTPS_SERVER_CERT}
-								keyType={CertificateType.HTTPS_PRIVATE_KEY}
-								caType={CertificateType.HTTPS_CA_CERT}
-								mode="https"
-							/>
 						{/if}
-					</div>
+					</section>
 
-					<div class="panel panel-pad space-y-3">
-						<div>
-							<h2 class="panel-title">HomeSpan OTA Password</h2>
-							<p class="panel-sub">
-								For HomeSpan's device configuration mode. See the
+					<section class="panel panel-pad">
+						<div class="field max-w-sm">
+							<label class="field-label" for="ota-passwd">HomeSpan OTA password</label>
+							<PasswordInput
+								id="ota-passwd"
+								bind:value={config.otaPasswd}
+								autocomplete="new-password"
+							/>
+							<span class="field-help">
+								For HomeSpan device configuration mode.
 								<a
 									class="link"
 									href="https://github.com/HomeSpan/HomeSpan/blob/master/docs/UserGuide.md#device-configuration-mode"
@@ -381,18 +353,10 @@
 									rel="noopener"
 								>
 									HomeSpan User Guide
-								</a>.
-							</p>
+								</a>
+							</span>
 						</div>
-						<div class="field max-w-sm">
-							<label class="field-label" for="ota-passwd">OTA Password</label>
-							<PasswordInput
-								id="ota-passwd"
-								bind:value={config.otaPasswd}
-								autocomplete="new-password"
-							/>
-						</div>
-					</div>
+					</section>
 				</div>
 			{/if}
 
@@ -403,45 +367,40 @@
 					aria-labelledby="settings-tab-maintenance"
 					class="space-y-4"
 				>
-					<div class="panel panel-pad flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+					<section class="panel panel-pad flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
 						<div>
 							<h2 class="panel-title">Reboot device</h2>
 							<p class="panel-sub">Restart the board. This page reconnects automatically.</p>
 						</div>
 						<button
 							type="button"
-							class="btn btn-sm shrink-0"
+							class="btn btn-sm shrink-0 self-start sm:self-auto"
 							disabled={busyAction !== ''}
 							onclick={reboot}
 						>
-							{#if busyAction === 'reboot'}
-								<span class="loading-spinner loading-xs"></span>
-							{/if}
+							{#if busyAction === 'reboot'}<span class="loading-spinner loading-xs"></span>{/if}
 							Reboot
 						</button>
-					</div>
+					</section>
 
-					<div class="panel danger-panel panel-pad flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-						<div>
+					<section class="panel danger-panel panel-pad flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+						<div class="min-w-0">
 							<h2 class="panel-title">Factory defaults</h2>
-							<p class="panel-sub">
-								Erase all saved settings, Wi-Fi credentials, Apple Home pairings, certificates,
-								lock registration and access codes, then restart into setup mode. Firmware and
-								the web interface stay installed.
+							<p class="panel-sub max-w-xl">
+								Erases settings, Wi-Fi credentials, Apple Home pairings, certificates, lock
+								registration and access codes, then restarts into setup mode. Firmware stays installed.
 							</p>
 						</div>
 						<button
 							type="button"
-							class="btn btn-danger btn-sm shrink-0"
+							class="btn btn-danger btn-sm shrink-0 self-start sm:self-auto"
 							disabled={busyAction !== ''}
 							onclick={eraseToFactoryDefaults}
 						>
-							{#if busyAction === 'factory'}
-								<span class="loading-spinner loading-xs"></span>
-							{/if}
+							{#if busyAction === 'factory'}<span class="loading-spinner loading-xs"></span>{/if}
 							Factory defaults
 						</button>
-					</div>
+					</section>
 				</div>
 			{/if}
 

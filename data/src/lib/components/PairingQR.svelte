@@ -1,4 +1,5 @@
 <script lang="ts">
+	import type { Snippet } from 'svelte';
 	import { qrSvg } from '$lib/utils/qr';
 
 	interface Props {
@@ -8,23 +9,15 @@
 		setupId?: string;
 		/** HAP accessory category. HomeKey-ESP32 registers as Category::Locks = 6. */
 		category?: number;
+		/** False while the form holds a code the board has not accepted yet. */
+		applied?: boolean;
+		children?: Snippet;
 	}
 
-	let { setupCode, setupId = 'HSPN', category = 6 }: Props = $props();
+	let { setupCode, setupId = 'HSPN', category = 6, applied = true, children }: Props = $props();
 
-	// HAP setup payload, per the HomeKit Accessory Protocol specification:
-	//
-	//   bits 43..45  version   (0)
-	//   bits 39..42  reserved  (0)
-	//   bits 31..38  category
-	//   bits 27..30  flags     (2 = IP/WiFi transport)
-	//   bits  0..26  setup code
-	//
-	// The 9-byte value is base36-encoded, zero-padded to 9 characters, and
-	// prefixed with "X-HM://". The 4-character Setup ID is appended.
-	//
-	// BigInt is required: the payload exceeds 32 bits, and shifting past bit 31
-	// with normal JS numbers silently wraps.
+	// HAP setup payload: 9-byte value base36-encoded, prefixed with X-HM://.
+	// BigInt is required because the payload exceeds 32 bits.
 	const payloadUri = $derived.by(() => {
 		const digits = (setupCode ?? '').replace(/\D/g, '');
 		if (digits.length !== 8) return null;
@@ -52,27 +45,34 @@
 	});
 </script>
 
-<div class="subpanel">
-	<p class="text-sm font-semibold">HomeKit Pairing</p>
-
-	{#if svg}
-		<div class="mt-3 flex flex-col items-center gap-4 sm:flex-row">
-			<!-- White backing: QR scanners need light quiet-zone contrast, which a
-			     dark UI theme would otherwise destroy. -->
-			<div class="size-40 shrink-0 rounded-lg bg-white p-2 [&>svg]:h-full [&>svg]:w-full">
-				{@html svg}
-			</div>
-			<div class="text-center sm:text-left">
-				<p class="mb-1 text-xs text-muted">Setup code</p>
-				<p class="mb-2 font-mono text-2xl tracking-wider">{formattedCode}</p>
-				<p class="text-xs leading-relaxed text-muted">
-					Scan with the Home app, or enter the code manually via
-					<span class="whitespace-nowrap">Add Accessory &rarr; More options</span>.
-				</p>
-				<p class="mt-2 font-mono text-[11.5px] break-all text-muted">{payloadUri}</p>
-			</div>
-		</div>
-	{:else}
-		<p class="mt-2 text-xs text-muted">Set an 8-digit setup code to generate a pairing QR code.</p>
-	{/if}
+<div class="flex flex-col items-center gap-4 sm:flex-row sm:items-center sm:gap-5">
+	<!-- White backing: scanners need a light quiet zone even in dark themes. -->
+	<div class="flex size-36 shrink-0 items-center justify-center rounded-lg bg-white p-2">
+		{#if svg}
+			<div class="h-full w-full [&>svg]:h-full [&>svg]:w-full">{@html svg}</div>
+		{:else}
+			<span class="px-2 text-center text-xs text-[#475569]">Set an 8-digit code to generate the QR.</span>
+		{/if}
+	</div>
+	<div class="min-w-0 flex-1 text-center sm:text-left">
+		{#if svg}
+			<p class="font-mono text-3xl tracking-wider">{formattedCode}</p>
+		{/if}
+		<p class="mt-1 text-xs leading-relaxed text-muted">
+			{!svg
+				? 'Enter 8 digits to generate the QR.'
+				: applied
+					? 'Scan in Apple Home → Add Accessory.'
+					: 'Unsaved code — save to apply.'}
+		</p>
+		{#if children}
+			<div class="mt-3 flex justify-center sm:justify-start">{@render children()}</div>
+		{/if}
+		{#if payloadUri}
+			<details class="disclosure mt-2 border-t-0">
+				<summary class="!min-h-0 !py-1 text-[11.5px] font-normal text-muted">Setup URI</summary>
+				<p class="break-all font-mono text-[11px] text-muted">{payloadUri}</p>
+			</details>
+		{/if}
+	</div>
 </div>

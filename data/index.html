@@ -11,7 +11,7 @@
   </head>
   <body>
     <p id="startup" role="status">Connecting to the board… <a href="">Reload</a></p>
-    <script>{let pending=false;window.addEventListener('error',(event)=>{const status=document.getElementById('startup');if(!status||pending||!(event.target instanceof HTMLScriptElement)||event.target.type!=='module')return;const url=new URL(location.href),n=Number(url.searchParams.get('loadRetry')||0);if(n<4){pending=true;url.searchParams.set('loadRetry',String(n+1));status.firstChild.textContent=`Retrying page load (${n+2}/5)… `;setTimeout(()=>location.replace(url.href),600*(n+1))}else{status.classList.add('failed');status.firstChild.textContent='Could not load the page from the board. '}},true)}</script>
+    <script>(()=>{const url=new URL(location.href),attempt=Number(url.searchParams.get('loadRetry')||0),max=5;let pending=false;const retry=()=>{const status=document.getElementById('startup');if(!status||pending)return;if(attempt+1>=max){pending=true;status.classList.add('failed');status.firstChild.textContent='Could not load the page from the board. ';return}pending=true;url.searchParams.set('loadRetry',String(attempt+1));status.firstChild.textContent=`Retrying page load (${attempt+2}/${max})… `;setTimeout(()=>location.replace(url.href),600*(attempt+1))};window.addEventListener('error',(event)=>{if(event.target instanceof HTMLScriptElement&&event.target.type==='module')retry()},true);setTimeout(()=>{if(document.getElementById('startup'))retry()},attempt===0?8000:12000)})()</script>
     <div id="app"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>

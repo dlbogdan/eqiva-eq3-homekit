@@ -21,6 +21,7 @@ const assert = (cond, msg) => {
 const read = (...parts) => fs.readFileSync(path.join(...parts), 'utf8');
 
 const card = read(SRC, 'lib', 'components', 'EqivaBoltTest.svelte');
+const lockState = read(SRC, 'lib', 'utils', 'lockState.ts');
 const types = read(SRC, 'lib', 'services', 'eqiva.ts');
 const status = read(REPO, 'main', 'WebServerManager.cpp');
 const rule = read(REPO, 'main', 'include', 'EqivaCalibration.hpp');
@@ -42,16 +43,19 @@ for (const token of ['position-lost', 'unknown-reads', 'none']) {
 
 // ---------------------------------------------------------------- the card shows it
 assert(/status\?\.calibrationNeeded/.test(card), 'the bolt card never branches on the flag');
-assert(/badge-warning/.test(card) && /calibration needed/.test(card),
-  'the bolt card has no warning badge for the flag');
-assert(/role="alert"/.test(card), 'the flag is not announced to assistive technology');
-assert(/both<\/strong>[\s\n]*directions/.test(card),
+assert(lockState.includes("art: 'calibration'") && lockState.includes("label: 'Calibration needed'"),
+  'the lock presentation does not map the flag to the dedicated calibration state');
+assert(/alert-warning/.test(card),
+  'the bolt card has no warning treatment for the flag');
+assert(/status\?\.calibrationNeeded[\s\S]{0,180}role="alert"/.test(card),
+  'the calibration warning is not announced to assistive technology');
+assert(/<strong>both directions<\/strong>/.test(card),
   'the card does not say the bolt has to travel both directions');
 // ...and says what to do about it, in the order that works: one Lock, let it finish,
 // then one Unlock, pressing nothing while a request is still open. That sequence is
 // the difference between a lock that re-homes and eight COMMANDs in one morning.
 assert(/one Lock[\s\S]{0,400}one Unlock/.test(card), 'the card does not name the sequence to run');
-assert(/do not\s+press again while a request is still open/.test(card),
+assert(/Do not\s+press again while a request is\s+still open/i.test(card),
   'the card does not warn against pressing again mid-request');
 
 // The flag must not lock the buttons: running the pair is how the lock is brought

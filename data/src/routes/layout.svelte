@@ -1,5 +1,4 @@
 <script lang="ts">
-	import '@/app.css';
 	import { onMount, onDestroy } from 'svelte';
 	import { blockNavigation } from 'sv-router';
 	import { getLoadingState, isSysinfoReady, systemInfo, updateSystemInfo } from '$lib/stores/system.svelte.js';
@@ -187,17 +186,17 @@
 	<!-- Normal App Layout -->
 	<div class="flex h-dvh overflow-hidden bg-base-100">
 		<!-- Desktop sidebar -->
-		<aside class="hidden w-60 shrink-0 border-r border-line lg:flex lg:flex-col">
+		<aside class="hidden w-[216px] shrink-0 border-r border-line lg:flex lg:flex-col">
 			<NavigationMenu />
 		</aside>
 
 		<div class="flex min-w-0 flex-1 flex-col">
 			<!-- Mobile Navbar -->
-			<header class="flex items-center justify-between gap-3 border-b border-line bg-base-200 px-4 py-3 lg:hidden">
+			<header class="flex items-center justify-between gap-2 border-b border-line bg-base-200 px-3 py-2 lg:hidden">
 				<button
 					bind:this={menuButton}
 					type="button"
-					class="btn btn-ghost btn-sm btn-square"
+					class="btn btn-ghost btn-square"
 					onclick={() => (drawerOpen = true)}
 					aria-label="Menu"
 					aria-expanded={drawerOpen}
@@ -206,14 +205,14 @@
 					<Icon name="menu" size={20} />
 				</button>
 				<div class="flex min-w-0 flex-1 items-center justify-between gap-2">
-					<span class="truncate text-sm font-bold">
+					<span class="truncate text-sm font-semibold">
 						{#if showDeviceSkeleton}
 							<span class="skeleton h-5 w-28"></span>
 						{:else}
 							{deviceLabel}
 						{/if}
 					</span>
-					<div class="flex shrink-0 items-center gap-1.5">
+					<div class="flex shrink-0 items-center gap-1.5" title={connLabel}>
 						<span class="size-2 rounded-full {connClass.split(' ')[0]}"></span>
 						<span class="text-[11.5px] {connClass.split(' ')[1]}">{connLabel}</span>
 					</div>

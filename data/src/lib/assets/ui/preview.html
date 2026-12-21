@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EQIVA · SVG pack</title>
+  <style>
+    :root{color-scheme:light;--bg:#f4f6f9;--surface:#fff;--ink:#17212b;--muted:#5a6a7c;--line:#d9e1ea;--accent:#0e7c87;--warn:#b45309;--error:#b91c1c}
+    [data-theme=dark]{color-scheme:dark;--bg:#0e141b;--surface:#151d27;--ink:#e7eef6;--muted:#94a5b8;--line:#2a3646;--accent:#35b6c3;--warn:#f4bd52;--error:#f47c7c}
+    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 system-ui,-apple-system,sans-serif}button{font:inherit;cursor:pointer}button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:4px}a{color:var(--accent)}
+    main{max-width:1184px;margin:auto;padding:48px 32px 64px}header{display:flex;justify-content:space-between;gap:24px;align-items:center}.eyebrow{color:var(--accent);font-size:11px;font-weight:700;letter-spacing:.12em;text-transform:uppercase}h1{font-size:32px;letter-spacing:-.04em;line-height:1.15;margin:8px 0}h2{font-size:18px;letter-spacing:-.02em;margin:0}p{margin:8px 0;color:var(--muted)}.theme{border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--ink);min-height:40px;padding:8px 14px;white-space:nowrap}
+    section{margin-top:36px}.section-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:16px}.meta{font-size:12px;color:var(--muted)}.states{display:grid;grid-template-columns:repeat(4,1fr);background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:hidden}.state{display:flex;align-items:center;gap:16px;padding:24px 20px;min-width:0;border-bottom:1px solid var(--line)}.state:nth-child(n+5){border-bottom:0}.state:not(:nth-child(4n)){border-right:1px solid var(--line)}.state-title{font-size:14px;font-weight:650}.state-size{display:block;font-size:11px;color:var(--muted);margin-top:3px}
+    .svg{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}.svg svg{display:block;width:100%;height:100%}.hero-art{width:80px;height:80px;color:var(--accent)}.neutral{color:var(--muted)}.warning{color:var(--warn)}.error{color:var(--error)}
+    .context{display:grid;grid-template-columns:1.4fr 1fr;gap:24px}.control{padding:28px;background:var(--surface);border:1px solid var(--line);border-radius:12px}.control-state{display:flex;gap:24px;align-items:center}.control-state strong{font-size:36px;letter-spacing:-.04em;line-height:1.2}.control-state p{font-size:12px;margin-top:4px}.actions{display:flex;gap:10px;margin-top:24px}.action{display:inline-flex;gap:8px;align-items:center;justify-content:center;min-height:42px;border:1px solid var(--line);border-radius:8px;padding:8px 16px;color:var(--ink);background:var(--surface)}.action.primary{background:var(--accent);border-color:var(--accent);color:var(--surface)}[data-theme=dark] .action.primary{color:#042126}.icon20{width:20px;height:20px}.connections{padding:16px 0}.connection{display:flex;align-items:center;gap:12px;padding:16px 4px;border-bottom:1px solid var(--line)}.connection:last-child{border-bottom:0}.connection .value{margin-left:auto;color:var(--muted);font-size:13px}.signal{color:var(--accent)}
+    .utility{display:grid;grid-template-columns:repeat(8,1fr);gap:1px;border:1px solid var(--line);background:var(--line);border-radius:12px;overflow:hidden}.utility-item{display:flex;flex-direction:column;align-items:center;gap:16px;background:var(--surface);padding:22px 8px 14px}.sizes{display:flex;align-items:center;gap:14px;height:28px}.icon24{width:24px;height:24px}.icon18{width:18px;height:18px;color:var(--muted)}code{font:11px/1.4 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--muted)}
+    .finishes{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}.finish{min-width:0;border-radius:12px;padding:24px;display:flex;flex-direction:column;align-items:center;gap:16px}.finish .svg{width:160px;max-width:100%;aspect-ratio:8/5}.finish span:last-child{font-size:12px;font-weight:600}.tan{background:#ddd5cc;color:#3e2723}.gold{background:#e6d1a8;color:#3e2723}.silver{background:#cecece;color:#212121}.black{background:#2a2a2a;color:#fff}
+    footer{display:flex;justify-content:space-between;gap:16px;margin-top:32px;border-top:1px solid var(--line);padding-top:20px;color:var(--muted);font-size:12px}#error{padding:16px;border:1px solid var(--error);color:var(--error);border-radius:8px;margin-top:24px}#error:empty{display:none}
+    @media(max-width:1000px){.states{grid-template-columns:repeat(2,1fr)}.state:not(:nth-child(4n)){border-right:0}.state:nth-child(odd){border-right:1px solid var(--line)}.state:nth-child(n+5){border-bottom:1px solid var(--line)}.state:nth-child(n+7){border-bottom:0}.utility{grid-template-columns:repeat(4,1fr)}}
+    @media(max-width:650px){main{padding:24px 16px}header{align-items:flex-start}h1{font-size:26px}.section-head{align-items:flex-start;flex-direction:column;gap:4px}.state{padding:18px 10px;flex-direction:column;gap:8px;text-align:center}.state .hero-art{width:64px;height:64px}.context{grid-template-columns:1fr;gap:8px}.control{padding:20px}.control-state{gap:16px}.control-state strong{font-size:30px}.utility{grid-template-columns:repeat(3,1fr)}.finishes{grid-template-columns:repeat(2,1fr)}.finish{padding:16px}.finish .svg{height:80px}footer{flex-direction:column}.actions{gap:8px}.action{padding:8px 12px}.action:last-child{margin-left:auto}}
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div><div class="eyebrow">EQIVA / Visual system</div><h1>Small assets. Clear states.</h1><p>41 SVGs · currentColor · zero dependencies</p></div>
+      <button class="theme" id="theme" type="button">Dark theme</button>
+    </header>
+    <div id="error" role="alert"></div>
+    <section aria-labelledby="states-heading">
+      <div class="section-head"><h2 id="states-heading">Lock states</h2><span class="meta">96-unit artboard · shown at 80px / 64px</span></div>
+      <div class="states" id="states"></div>
+    </section>
+    <section aria-labelledby="context-heading">
+      <div class="section-head"><h2 id="context-heading">In context</h2><span class="meta">Static fixture · buttons change this preview only</span></div>
+      <div class="context">
+        <div class="control">
+          <div class="control-state"><span class="svg hero-art" id="demo-art" data-svg="lock/locked"></span><div><strong id="demo-state" aria-live="polite">Locked</strong><p>Sample verified state</p></div></div>
+          <div class="actions">
+            <button class="action" id="demo-lock" type="button"><span class="svg icon20" data-svg="icons/lock"></span>Lock</button>
+            <button class="action primary" id="demo-unlock" type="button"><span class="svg icon20" data-svg="icons/unlock"></span>Unlock</button>
+            <button class="action" id="demo-check" type="button" aria-label="Preview checking state"><span class="svg icon20" data-svg="icons/refresh"></span></button>
+          </div>
+        </div>
+        <div class="connections">
+          <div class="connection"><span class="svg icon24 signal" data-svg="icons/signal-3"></span><span>Wi-Fi</span><span class="value">Home network</span></div>
+          <div class="connection"><span class="svg icon24" data-svg="icons/nfc"></span><span>NFC reader</span><span class="value">Ready</span></div>
+          <div class="connection"><span class="svg icon24 neutral" data-svg="icons/bluetooth-idle"></span><span>Bluetooth</span><span class="value">Idle</span></div>
+        </div>
+      </div>
+    </section>
+    <section aria-labelledby="icons-heading">
+      <div class="section-head"><h2 id="icons-heading">Utility icons</h2><span class="meta">24px + 18px · 1.8-unit stroke</span></div>
+      <div class="utility" id="icons"></div>
+    </section>
+    <section aria-labelledby="finishes-heading">
+      <div class="section-head"><h2 id="finishes-heading">One key card, four finishes</h2><span class="meta">128 × 80 · illustrative finish preview</span></div>
+      <div class="finishes">
+        <div class="finish tan"><span class="svg" data-svg="illustrations/key-card"></span><span>Tan</span></div>
+        <div class="finish gold"><span class="svg" data-svg="illustrations/key-card"></span><span>Gold</span></div>
+        <div class="finish silver"><span class="svg" data-svg="illustrations/key-card"></span><span>Silver</span></div>
+        <div class="finish black"><span class="svg" data-svg="illustrations/key-card"></span><span>Black</span></div>
+      </div>
+    </section>
+    <footer><span>Inline SVG · no fonts, images, filters, or external requests</span><a href="README.md">Integration guide →</a></footer>
+  </main>
+  <script>
+    const states = [
+      ['locked','Locked',''],['unlocked','Unlocked',''],['moving','Moving',''],['checking','Checking','neutral'],
+      ['unknown','Unknown','neutral'],['jammed','Jammed','error'],['calibration','Calibration','warning'],['unpaired','Unpaired','neutral']
+    ];
+    const icons = ['lock','unlock','key-card','scan-card','nfc','bluetooth','bluetooth-idle','ethernet','signal-0','signal-1','signal-2','signal-3','signal-4','signal-unknown','clock','bell','sliders','arrow-right','chevron-down','copy','edit','pause','play','download','file-binary','check-circle','alert-circle','disconnected','refresh','close','check','upload'];
+    document.getElementById('states').innerHTML = states.map(([name,label,tone]) => `<div class="state"><span class="svg hero-art ${tone}" data-svg="lock/${name}"></span><div><span class="state-title">${label}</span><span class="state-size">${name}.svg</span></div></div>`).join('');
+    document.getElementById('icons').innerHTML = icons.map(name => `<div class="utility-item"><div class="sizes"><span class="svg icon24" data-svg="icons/${name}"></span><span class="svg icon18" data-svg="icons/${name}"></span></div><code>${name}</code></div>`).join('');
+    const cache = new Map();
+    function load(name) {
+      if (!cache.has(name)) cache.set(name, fetch(`${name}.svg`).then(async response => {
+        if (!response.ok) throw new Error(`Could not load ${name}.svg`);
+        const text = await response.text();
+        const parsed = new DOMParser().parseFromString(text, 'image/svg+xml');
+        if (parsed.querySelector('parsererror') || parsed.documentElement.localName !== 'svg') throw new Error(`Invalid SVG: ${name}`);
+        return parsed.documentElement;
+      }));
+      return cache.get(name);
+    }
+    async function render(node,name) { node.replaceChildren((await load(name)).cloneNode(true)); }
+    function showError(error) { document.getElementById('error').textContent = `${error.message}. Serve this folder over HTTP using the command in README.md.`; }
+    Promise.all([...document.querySelectorAll('[data-svg]')].map(node => render(node,node.dataset.svg))).then(() => document.documentElement.dataset.ready = 'true').catch(showError);
+    document.getElementById('theme').addEventListener('click', event => {
+      const dark = document.documentElement.dataset.theme !== 'dark';
+      document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+      event.currentTarget.textContent = dark ? 'Light theme' : 'Dark theme';
+    });
+    for (const [id,state,label] of [['demo-lock','locked','Locked'],['demo-unlock','unlocked','Unlocked'],['demo-check','checking','Checking…']]) {
+      document.getElementById(id).addEventListener('click', async () => {
+        try {
+          await render(document.getElementById('demo-art'),`lock/${state}`);
+          document.getElementById('demo-state').textContent = label;
+          document.getElementById('demo-art').classList.toggle('neutral',state === 'checking');
+          document.getElementById('demo-lock').classList.toggle('primary',state === 'unlocked');
+          document.getElementById('demo-unlock').classList.toggle('primary',state === 'locked');
+        } catch(error) { showError(error); }
+      });
+    }
+  </script>
+</body>
+</html>

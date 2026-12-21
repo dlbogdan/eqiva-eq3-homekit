@@ -60,10 +60,7 @@
 
 <div class="page">
 	<div class="page-head">
-		<div>
-			<h1 class="page-title">Peripherals</h1>
-			<p class="page-sub">Wiring, buses, pins, and radio settings for NFC, Ethernet, and HomeSpan.</p>
-		</div>
+		<h1 class="page-title">Peripherals</h1>
 	</div>
 
 	{#if !misc && error}
@@ -91,14 +88,11 @@
 				/>
 			</div>
 
-			<div class="panel panel-pad space-y-4">
-				<div>
-					<h2 class="panel-title">Board &amp; radio</h2>
-					<p class="panel-sub">Bluetooth transmit power and HomeSpan indicator/control pins.</p>
-				</div>
+			<section class="panel panel-pad space-y-4" aria-labelledby="board-heading">
+				<h2 id="board-heading" class="panel-title">Board &amp; radio</h2>
 
 				<div class="field max-w-sm">
-					<label class="field-label" for="ble-tx-power">Bluetooth TX Power (dBm)</label>
+					<label class="field-label" for="ble-tx-power">Bluetooth TX power (dBm)</label>
 					<input
 						id="ble-tx-power"
 						type="number"
@@ -106,26 +100,23 @@
 						bind:value={config.bleTxPowerDbm}
 						class="input"
 					/>
-					<p class="field-help">
-						Requested BLE TX power in dBm; snapped to the nearest supported level, saved in
-						NVS, applied after reboot.
-					</p>
+					<p class="field-help">Snapped to the nearest supported level. Applies after reboot.</p>
 				</div>
 
-				<div class="subpanel space-y-3">
+				<div class="border-t border-line pt-4">
 					<h3 class="text-xs font-semibold text-muted">HomeSpan pins</h3>
-					<div class="grid gap-4 sm:grid-cols-2">
+					<div class="mt-3 grid gap-4 sm:grid-cols-2">
 						<div class="field">
-							<label class="field-label" for="control-pin">Control GPIO Pin</label>
+							<label class="field-label" for="control-pin">Control GPIO pin</label>
 							<input id="control-pin" type="number" bind:value={config.controlPin} class="input" />
 						</div>
 						<div class="field">
-							<label class="field-label" for="status-pin">Status LED GPIO Pin</label>
+							<label class="field-label" for="status-pin">Status LED GPIO pin</label>
 							<input id="status-pin" type="number" bind:value={config.hsStatusPin} class="input" />
 						</div>
 					</div>
 				</div>
-			</div>
+			</section>
 
 			<SaveBar {dirty} onReset={resetForm} note="Saving restarts the device to apply peripheral settings." />
 		</form>

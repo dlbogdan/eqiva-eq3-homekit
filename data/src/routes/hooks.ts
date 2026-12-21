@@ -1,6 +1,7 @@
 import type { Hooks } from 'sv-router';
 import type { HKInfo } from '$lib/types/api';
 import { setLoadingState } from '$lib/stores/system.svelte';
+import { refreshEqivaStatus } from '$lib/stores/eqivaStatus.svelte';
 import { startSetupHandoff } from '$lib/stores/setupHandoff.svelte';
 import { navigate } from 'sv-router/generated';
 
@@ -32,19 +33,12 @@ async function loadHomeData(): Promise<{ hkInfo: HKInfo | null; error: string | 
  * that is a reason to show the dashboard, not to hide it.
  */
 async function loadRegistered(): Promise<boolean | null> {
-  const bounded = new Promise<null>((resolve) => {
-    setTimeout(() => resolve(null), 1500);
-  });
-  const asked = fetch('/eqiva/status')
-    .then((r) => (r.ok ? r.json() : null))
-    .then((body) => {
-      // Older firmware only reports registered. On newer firmware it also
-      // includes staged records, which don't count as a completed registration.
-      const confirmed = body?.credentialConfirmed ?? body?.registered;
-      return typeof confirmed === 'boolean' ? confirmed : null;
-    })
-    .catch(() => null);
-  return Promise.race([bounded, asked]);
+  const status = await refreshEqivaStatus({ timeoutMs: 1500 });
+  if (!status) return null;
+  // Older firmware only reports registered. On newer firmware it also includes
+  // staged records, which don't count as a completed registration.
+  const confirmed = status.credentialConfirmed ?? status.registered;
+  return typeof confirmed === 'boolean' ? confirmed : null;
 }
 
 export default {

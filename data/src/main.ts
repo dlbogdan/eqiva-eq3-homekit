@@ -1,6 +1,10 @@
 import { mount } from 'svelte';
 import App from './App.svelte';
-import './app.css';
+import appCss from './app.css?inline';
+
+const style = document.createElement('style');
+style.textContent = appCss;
+document.head.append(style);
 
 const app = mount(App, {
   target: document.getElementById('app')!,

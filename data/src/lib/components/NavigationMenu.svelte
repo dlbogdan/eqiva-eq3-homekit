@@ -57,21 +57,21 @@
 
 <div class="flex h-full w-full flex-col overflow-hidden bg-base-200 text-base-content">
 	<!-- Brand -->
-	<div class="hidden lg:flex items-center gap-3 px-4 pt-5 pb-3">
-		<div class="flex size-9 items-center justify-center rounded-xl bg-primary/10 p-1.5">
-			<img src={Logo} alt="HomeKey-ESP32 logo" class="logo-mark size-6" />
+	<div class="hidden items-center gap-3 px-4 pb-3 pt-4 lg:flex">
+		<div class="flex size-8 items-center justify-center rounded-lg bg-primary/10 p-1.5">
+			<img src={Logo} alt="HomeKey-ESP32 logo" class="logo-mark size-5" />
 		</div>
 		<div class="min-w-0">
-			<div class="truncate text-sm font-bold leading-tight">
+			<div class="truncate text-[13px] font-semibold leading-tight">
 				{#if showSkeleton}
 					<span class="skeleton h-4 w-28"></span>
 				{:else}
 					{deviceLabel}
 				{/if}
 			</div>
-			<div class="mt-0.5 flex items-center gap-1.5">
-				<span class="size-2 rounded-full {statusClass.split(' ')[0]}"></span>
-				<span class="text-[11.5px] {statusClass.split(' ')[1]}">
+			<div class="mt-1 flex items-center gap-1.5">
+				<span class="size-1.5 rounded-full {statusClass.split(' ')[0]}"></span>
+				<span class="text-[11px] {statusClass.split(' ')[1]}">
 					{statusLabel}
 				</span>
 			</div>
@@ -82,15 +82,15 @@
 	<div class="flex items-center justify-between border-b border-line px-4 py-3 lg:hidden">
 		<div class="flex items-center gap-2.5">
 			<img src={Logo} alt="HomeKey-ESP32 logo" class="logo-mark size-5" />
-			<span class="text-sm font-bold">{deviceLabel}</span>
+			<span class="text-sm font-semibold">{deviceLabel}</span>
 		</div>
-		<button type="button" class="btn btn-ghost btn-sm btn-square" onclick={onClose} aria-label="Close menu">
+		<button type="button" class="btn btn-ghost btn-square" onclick={onClose} aria-label="Close menu">
 			<Icon name="x" size={18} />
 		</button>
 	</div>
 
 	<!-- Links -->
-	<nav class="min-h-0 flex-1 overflow-y-auto px-3 py-2" aria-label="Main navigation">
+	<nav class="min-h-0 flex-1 overflow-y-auto px-2.5 py-3" aria-label="Main navigation">
 		<a
 			href={p('/')}
 			class="nav-link"
@@ -119,10 +119,10 @@
 		{/each}
 	</nav>
 
-	<div class="border-t border-line p-3">
+	<div class="border-t border-line p-2.5">
 		<button type="button" class="nav-link w-full" onclick={toggleTheme}>
 			<Icon name={getCurrentTheme() === 'dark' ? 'sun' : 'moon'} />
-			<span>{getCurrentTheme() === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}</span>
+			<span>{getCurrentTheme() === 'dark' ? 'Light theme' : 'Dark theme'}</span>
 		</button>
 	</div>
 </div>

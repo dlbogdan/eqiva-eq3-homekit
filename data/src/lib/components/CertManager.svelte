@@ -263,7 +263,7 @@
 
 <div class="space-y-3">
 	<!-- Certificate Status Display -->
-	<div class="subpanel space-y-3" aria-live="polite">
+	<div class="space-y-3 border-t border-line pt-4" aria-live="polite">
 		{#if statusLoading && !certStatus}
 			<p class="flex items-center gap-2 text-xs text-muted" role="status">
 				<span class="loading-spinner loading-xs"></span>
@@ -418,22 +418,24 @@
 	{/if}
 
 	<!-- File Upload Section -->
-	<div class="subpanel space-y-3">
-		<h3 class="text-sm font-semibold">Upload Certificate</h3>
-		<div class="rounded-lg border-l-4 border-info bg-infosoft p-3">
-			<p class="text-xs font-semibold">Certificate Requirements</p>
-			<ul class="mt-1 list-inside list-disc space-y-0.5 text-[11.5px] text-muted">
-				<li>Must be in PEM format</li>
-				<li>Supported keys: RSA (2048+ bits) and SECP256R1 (P-256)</li>
-				{#if mode === 'mqtt'}
-					<li><strong>CA certificate</strong> verifies the MQTT broker</li>
-					<li><strong>Client certificate + key</strong> only for mutual TLS (mTLS)</li>
-				{:else}
-					<li><strong>Server certificate + private key</strong> are required for HTTPS</li>
-					<li><strong>CA certificate</strong> only for client certificate validation (mTLS)</li>
-				{/if}
-			</ul>
-		</div>
+	<div class="space-y-3 border-t border-line pt-4">
+		<h3 class="text-sm font-semibold">Upload certificate</h3>
+		<details class="disclosure">
+			<summary class="!min-h-0 !py-2 text-xs">Certificate requirements</summary>
+			<div class="disclosure-body">
+				<ul class="list-inside list-disc space-y-0.5 text-xs text-muted">
+					<li>PEM format</li>
+					<li>RSA (2048+ bits) or SECP256R1 (P-256)</li>
+					{#if mode === 'mqtt'}
+						<li><strong>CA certificate</strong> verifies the MQTT broker</li>
+						<li><strong>Client certificate + key</strong> only for mutual TLS (mTLS)</li>
+					{:else}
+						<li><strong>Server certificate + private key</strong> are required for HTTPS</li>
+						<li><strong>CA certificate</strong> only for client certificate validation (mTLS)</li>
+					{/if}
+				</ul>
+			</div>
+		</details>
 
 		<div class="grid gap-3 md:grid-cols-2">
 			<div class="field">

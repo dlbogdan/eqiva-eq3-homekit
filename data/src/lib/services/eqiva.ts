@@ -161,6 +161,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     response = await fetch(path, init);
   } catch (err) {
+    // Let callers distinguish an intentional timeout from a transport error.
+    if (err && typeof err === 'object' && 'name' in err && err.name === 'AbortError') throw err;
     // On a captive network this usually means the phone roamed back to cellular
     // or dropped the access point, not that the board is down.
     throw new Error(`Could not reach the board (${err instanceof Error ? err.message : 'network error'}).`);
@@ -179,8 +181,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
-export function getEqivaStatus(): Promise<EqivaStatus> {
-  return request<EqivaStatus>('/eqiva/status');
+export function getEqivaStatus(signal?: AbortSignal): Promise<EqivaStatus> {
+  return request<EqivaStatus>('/eqiva/status', signal ? { signal } : undefined);
 }
 
 /**

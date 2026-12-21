@@ -9,6 +9,7 @@
 	import { confirm } from '$lib/stores/confirm.svelte';
 	import { createVirtualizer } from '@tanstack/svelte-virtual';
 	import Icon from './Icon.svelte';
+	import UiIcon from './UiIcon.svelte';
 
 	let scrollEl = $state<HTMLDivElement | null>(null);
 	let virtualizer = $state<ReturnType<typeof createVirtualizer<HTMLDivElement, Element>> | null>(null);
@@ -192,6 +193,11 @@
 		}
 	}
 
+	function toggleFollow() {
+		if (autoScrollActive) autoScrollActive = false;
+		else scrollToBottom();
+	}
+
 	function changeLogLevel(event: Event) {
 		const select = event.currentTarget as HTMLSelectElement;
 		const level = Number(select.value);
@@ -276,25 +282,22 @@
 	});
 </script>
 
-<div class="mx-auto flex h-full w-full max-w-[1120px] flex-col px-5 py-4 text-base-content">
-	<div class="flex flex-wrap items-center justify-between gap-3 pb-3">
-		<div>
-			<h1 class="page-title">Logs</h1>
-			<p class="page-sub">Real-time device logs via WebSocket.</p>
-		</div>
+<div class="mx-auto flex h-full w-full max-w-[1120px] flex-col px-4 pb-4 pt-5 text-base-content sm:px-8 sm:pt-7">
+	<div class="page-head !mb-3">
+		<h1 class="page-title">Logs</h1>
 	</div>
 
 	<!-- Toolbar -->
-	<div class="panel mb-3 space-y-3 p-3">
+	<div class="panel mb-3 space-y-2.5 p-3">
 		<div class="flex items-center gap-2">
-			<div class="relative flex-1">
+			<div class="relative min-w-0 flex-1">
 				<span class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted">
 					<Icon name="search" size={15} />
 				</span>
 				<input
 					type="text"
-					placeholder="Search logs..."
-					class="input pl-9"
+					placeholder="Search logs…"
+					class="input min-w-0 pl-9"
 					bind:value={searchText}
 					aria-label="Search logs"
 					autocapitalize="none"
@@ -302,36 +305,47 @@
 					spellcheck="false"
 				/>
 			</div>
-			<div class="flex shrink-0 items-center gap-2">
-				<select
-					class="select w-auto min-w-[96px]"
-					aria-label="Device log level"
-					value={sysLogLevel}
-					onchange={changeLogLevel}
-				>
-					<option value="0">NONE</option>
-					<option value="1">ERROR</option>
-					<option value="2">WARN</option>
-					<option value="3">INFO</option>
-					<option value="4">DEBUG</option>
-					<option value="5">VERBOSE</option>
-				</select>
-				<button
-					type="button"
-					class="btn btn-ghost btn-sm btn-square sm:hidden"
-					onclick={() => (toolbarExpanded = !toolbarExpanded)}
-					aria-label="Toggle filters"
-					aria-expanded={toolbarExpanded}
-				>
-					<Icon name="chevron" size={16} class={toolbarExpanded ? 'rotate-180' : ''} />
-				</button>
-			</div>
+			<select
+				class="select w-auto max-w-[92px] shrink-0"
+				aria-label="Device log level"
+				value={sysLogLevel}
+				onchange={changeLogLevel}
+			>
+				<option value="0">NONE</option>
+				<option value="1">ERROR</option>
+				<option value="2">WARN</option>
+				<option value="3">INFO</option>
+				<option value="4">DEBUG</option>
+				<option value="5">VERBOSE</option>
+			</select>
+			<button
+				type="button"
+				class="btn btn-sm shrink-0"
+				aria-pressed={autoScrollActive}
+				aria-label={autoScrollActive ? 'Pause auto-scroll' : 'Follow new logs'}
+				title={autoScrollActive ? 'Pause auto-scroll' : 'Follow new logs'}
+				onclick={toggleFollow}
+			>
+				<UiIcon name={autoScrollActive ? 'pause' : 'play'} size={15} />
+				<span class="hidden lg:inline">{autoScrollActive ? 'Pause' : 'Follow'}</span>
+			</button>
+			<button
+				type="button"
+				class="btn btn-ghost btn-sm btn-square shrink-0 sm:hidden"
+				onclick={() => (toolbarExpanded = !toolbarExpanded)}
+				aria-label="Toggle filters"
+				aria-expanded={toolbarExpanded}
+			>
+				<UiIcon name="sliders" size={17} />
+			</button>
 		</div>
 
 		<div class="{toolbarExpanded ? 'block' : 'hidden'} sm:block">
-			<div class="flex flex-col gap-3 border-t border-line pt-3 sm:flex-row sm:items-end sm:justify-between">
+			<div class="flex flex-col gap-2.5 border-t border-line pt-2.5 sm:flex-row sm:items-center sm:justify-between">
 				<div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter by log level">
-					<span class="text-xs text-muted">Filter:</span>
+					<span class="text-xs text-muted" title="Shown / total buffered logs">
+						{filteredCount()}{#if filteredCount() !== logs.length} / {logs.length}{/if}
+					</span>
 					{#each Object.keys(logLevels) as level}
 						<button
 							type="button"
@@ -343,26 +357,26 @@
 						</button>
 					{/each}
 				</div>
-				<div class="flex flex-wrap items-center justify-end gap-2">
+				<div class="flex flex-wrap items-center gap-2">
 					<label class="flex items-center gap-2 text-xs text-muted">
-						<span>Backlog Size</span>
+						<span>Backlog</span>
 						<input
 							type="number"
 							min="0"
 							max="65535"
 							step="1"
 							placeholder="200"
-							class="input w-24"
+							class="input w-20"
 							value={backLogMaxSize}
 							oninput={scheduleBacklogChange}
 							autocomplete="off"
 						/>
 					</label>
-					<div class="flex gap-1">
+					<div class="ml-auto flex gap-1.5">
 						<button type="button" onclick={exportLogs} class="btn btn-sm" disabled={filteredCount() === 0}>
 							Export
 						</button>
-						<button type="button" onclick={clearAllLogs} class="btn btn-sm" disabled={logs.length === 0}>
+						<button type="button" onclick={clearAllLogs} class="btn btn-sm btn-ghost" disabled={logs.length === 0}>
 							Clear
 						</button>
 					</div>
@@ -371,26 +385,7 @@
 		</div>
 	</div>
 
-	<!-- Live Logs -->
 	<div class="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-surface">
-		<div class="flex items-center justify-between gap-3 border-b border-line px-4 py-2.5">
-			<div class="flex items-center gap-2">
-				<h2 class="font-medium">Live Logs</h2>
-				<span class="badge" title="Shown / total buffered logs">
-					{filteredCount()}{#if filteredCount() !== logs.length} / {logs.length}{/if}
-				</span>
-			</div>
-			<label class="flex cursor-pointer items-center gap-2 text-xs">
-				<input
-					type="checkbox"
-					class="switch"
-					bind:checked={autoScrollActive}
-					aria-label="Follow new logs automatically"
-				/>
-				<span class="text-muted">Auto-scroll</span>
-			</label>
-		</div>
-
 		<div class="relative flex-1 overflow-hidden">
 			{#if filteredCount() === 0}
 				<div class="absolute inset-0 flex items-center justify-center px-4 text-center text-sm text-muted" role="status">

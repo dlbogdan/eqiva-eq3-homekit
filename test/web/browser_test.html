@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HomeKey UI browser test</title>
+  <style>
+    body { font: 14px/1.5 system-ui, sans-serif; margin: 24px; background: #f4f6f9; color: #17212b; }
+    h1 { font-size: 20px; margin: 0 0 4px; }
+    p { margin: 0 0 16px; color: #58697b; }
+    #results { display: grid; gap: 10px; max-width: 900px; }
+    .case { border: 1px solid #d9e1ea; border-radius: 8px; padding: 10px 12px; background: #fff; }
+    .case.pass { border-left: 4px solid #15803d; }
+    .case.fail { border-left: 4px solid #b91c1c; }
+    .name { font-weight: 650; margin-bottom: 4px; }
+    pre { margin: 4px 0 0; white-space: pre-wrap; font: 12px/1.45 ui-monospace, monospace; color: #58697b; }
+    .silent { position: absolute; left: -10000px; top: 0; border: 0; width: 900px; height: 700px; }
+  </style>
+</head>
+<body>
+  <h1>HomeKey UI — proper browser tests</h1>
+  <p>Runs against the local read-only fixture with <code>Cache-Control: no-store</code>, so every iframe is a cold-cache load.</p>
+  <div id="results"></div>
+  <div id="stage" class="silent"></div>
+  <script type="module">
+    const results = document.querySelector('#results');
+    const stage = document.querySelector('#stage');
+    const all = [];
+    window.__TEST_DONE__ = false;
+
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    async function post(path, body = {}) {
+      const response = await fetch(path, { method: 'POST', body: JSON.stringify(body) });
+      return response.json();
+    }
+    const reset = (config = {}) => post('/__test/reset', config);
+    const configure = (config) => post('/__test/config', config);
+    const stats = () => fetch('/__test/stats', { cache: 'no-store' }).then((r) => r.json());
+    const assert = (condition, message) => {
+      if (!condition) throw new Error(message);
+    };
+    const heading = (frame) =>
+      frame.contentDocument?.querySelector('[aria-label="Lock control"] h2')?.textContent.trim() ?? '';
+    const buttons = (frame, label) =>
+      [...(frame.contentDocument?.querySelectorAll('button') ?? [])].filter(
+        (button) => button.textContent.trim() === label
+      );
+    async function waitFor(check, timeoutMs = 5000, label = 'condition') {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const value = await check();
+        if (value) return value;
+        await sleep(40);
+      }
+      throw new Error(`timed out after ${timeoutMs} ms waiting for ${label}`);
+    }
+    function mount(route) {
+      const frame = document.createElement('iframe');
+      frame.className = '';
+      frame.style.cssText = 'width:900px;height:700px;border:0;';
+      frame.src = route;
+      stage.append(frame);
+      return frame;
+    }
+    function resourceNames(frame, suffix) {
+      const entries = frame.contentWindow?.performance.getEntriesByType('resource') ?? [];
+      return entries.filter((entry) => entry.name.endsWith(suffix) || entry.name.includes(suffix));
+    }
+    async function run(name, fn) {
+      const card = document.createElement('div');
+      card.className = 'case';
+      const title = document.createElement('div');
+      title.className = 'name';
+      title.textContent = `RUNNING — ${name}`;
+      const detail = document.createElement('pre');
+      card.append(title, detail);
+      results.append(card);
+      const started = performance.now();
+      try {
+        await fn();
+        card.className = 'case pass';
+        title.textContent = `PASS — ${name}`;
+        all.push({ name, pass: true });
+      } catch (error) {
+        card.className = 'case fail';
+        title.textContent = `FAIL — ${name}`;
+        detail.textContent = error instanceof Error ? error.stack || error.message : String(error);
+        all.push({ name, pass: false, error: String(error) });
+        console.error(name, error);
+      } finally {
+        stage.replaceChildren();
+        const ms = Math.round(performance.now() - started);
+        detail.textContent = `(${ms} ms)${detail.textContent ? '\n' + detail.textContent : ''}`;
+      }
+    }
+
+    await run('cold unregistered Lock: one status request, no idle polling, Refresh disabled', async () => {
+      await reset();
+      const frame = mount('/eqiva?fixture=unregistered&case=cold-unregistered');
+      await waitFor(() => heading(frame) === 'Not registered', 3000, 'Not registered heading');
+      await sleep(150);
+      const counts = await stats();
+      assert(!frame.contentDocument.querySelector('#startup'), 'startup overlay was left behind');
+      assert(buttons(frame, 'Refresh')[0]?.disabled, 'Refresh must be disabled without a registered lock');
+      assert(counts.mainJs === 1, `expected 1 app JS request, got ${counts.mainJs}`);
+      assert(counts.runtimeJs === 1, `expected 1 runtime request, got ${counts.runtimeJs}`);
+      assert(counts.css === 0, `expected inline CSS (0 CSS requests), got ${counts.css}`);
+      assert(counts.statusRequests === 1, `expected 1 status request on entry, got ${counts.statusRequests}`);
+      assert(resourceNames(frame, '/eqiva/status').length === 1,
+        'browser recorded more than one status resource request');
+      await sleep(5600);
+      const later = await stats();
+      assert(later.statusRequests === 1,
+        `unregistered lock polled while idle (${later.statusRequests} total status requests)`);
+    });
+
+    await run('registered Lock: polls at 5 s with no overlapping requests', async () => {
+      await reset();
+      const frame = mount('/eqiva?fixture=locked&case=registered');
+      await waitFor(() => heading(frame) === 'Locked', 3000, 'Locked heading');
+      assert(!buttons(frame, 'Refresh')[0]?.disabled, 'Refresh should be enabled for a registered lock');
+      await waitFor(async () => (await stats()).statusRequests >= 2, 7000, 'second status request');
+      const counts = await stats();
+      assert(counts.statusRequests === 2, `expected 2 status requests after one poll, got ${counts.statusRequests}`);
+      const entries = (frame.contentWindow.performance.getEntriesByType('resource') ?? [])
+        .filter((entry) => entry.name.includes('/eqiva/status'))
+        .sort((a, b) => a.startTime - b.startTime);
+      for (let i = 1; i < entries.length; i++) {
+        assert(entries[i].startTime >= entries[i - 1].startTime + entries[i - 1].duration - 5,
+          'status requests overlapped');
+      }
+    });
+
+    await run('slow status: one aborted request, Board unavailable, Retry recovers', async () => {
+      await reset({ delayStatusMs: 5000 });
+      const frame = mount('/eqiva?fixture=unregistered&case=slow-status');
+      await waitFor(() => heading(frame) === 'Board unavailable', 4000, 'Board unavailable heading');
+      const first = await stats();
+      assert(first.statusRequests === 1, `expected 1 status request, got ${first.statusRequests}`);
+      assert(buttons(frame, 'Retry').length === 1, 'expected a Retry button');
+      await sleep(2500);
+      const still = await stats();
+      assert(still.statusRequests === 1, `requests piled up while waiting: ${still.statusRequests}`);
+      await configure({ delayStatusMs: 0 });
+      buttons(frame, 'Retry')[0].click();
+      await waitFor(() => heading(frame) === 'Not registered', 3000, 'Not registered after Retry');
+      const recovered = await stats();
+      assert(recovered.statusRequests === 2, `expected 2 total status requests after Retry, got ${recovered.statusRequests}`);
+    });
+
+    await run('stalled first app JS: startup watchdog reloads and reaches Not registered', async () => {
+      await reset({ stallMainJsOnce: true });
+      const frame = mount('/eqiva?fixture=unregistered&case=stalled-js');
+      await waitFor(() => heading(frame) === 'Not registered', 14000, 'Not registered after watchdog retry');
+      const counts = await stats();
+      assert(counts.stalledJs === 1, 'fixture did not stall the first JS response');
+      assert(counts.mainJs >= 2, `expected at least 2 app JS attempts, got ${counts.mainJs}`);
+      assert(!frame.contentDocument.querySelector('#startup'), 'startup overlay remained after recovery');
+      assert(!frame.contentDocument.location.search.includes('loadRetry'),
+        'loadRetry parameter was not cleared after the app booted');
+    });
+
+    const failed = all.filter((entry) => !entry.pass).length;
+    const summary = document.createElement('div');
+    summary.className = 'case ' + (failed ? 'fail' : 'pass');
+    summary.textContent = failed
+      ? `${failed} of ${all.length} browser tests failed`
+      : `All ${all.length} browser tests passed`;
+    results.prepend(summary);
+    window.__TEST_DONE__ = true;
+    window.__TEST_RESULTS__ = all;
+  </script>
+</body>
+</html>

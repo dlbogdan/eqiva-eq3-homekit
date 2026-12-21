@@ -5,15 +5,10 @@
 	}>();
 </script>
 
-<div class="alert alert-warning" role="alert">
-	<span class="mt-0.5 shrink-0 font-semibold">!</span>
-	<span class="text-xs leading-relaxed">
-		Note: {spiNumBuses == 1 ? 'Only one SPI bus available' : 'Two SPI buses available'} and Ethernet is assigned to the
-		{selectedBus === 1 ? 'first (SPI2) bus.' : 'second (SPI3) bus.'}
-		<br />
-		Ensure the NFC pins {selectedBus === 1 ? '(except CS/SS) match' : 'do not conflict with'}
-		the Ethernet pins as they will {selectedBus === 1
-			? 'share the same bus.'
-			: 'be initialized on separate buses.'}
+<div class="alert alert-warning py-2 text-xs" role="alert">
+	<span>
+		{spiNumBuses == 1 ? 'One SPI bus' : 'Two SPI buses'}, with Ethernet on
+		{selectedBus === 1 ? 'SPI2' : 'SPI3'}. Ensure NFC pins
+		{selectedBus === 1 ? '(except CS/SS) match' : 'do not conflict with'} the Ethernet pins.
 	</span>
 </div>

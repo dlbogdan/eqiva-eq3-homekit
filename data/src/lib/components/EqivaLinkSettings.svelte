@@ -1,16 +1,12 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import {
-		getEqivaStatus,
-		eqivaPollInterval,
-		eqivaPersistentLink,
-		type EqivaStatus
-	} from '$lib/services/eqiva';
+	import { eqivaPollInterval, eqivaPersistentLink, type EqivaStatus } from '$lib/services/eqiva';
+	import { eqivaStatusState, refreshEqivaStatus } from '$lib/stores/eqivaStatus.svelte';
 	import { judgePollInterval, pollIntervalSaved, pollIntervalShown } from '$lib/utils/pollInterval';
 	import { confirm } from '$lib/stores/confirm.svelte';
 
-	let status = $state<EqivaStatus | null>(null);
-	let statusError = $state('');
+	const status = $derived(eqivaStatusState.status);
+	const statusError = $derived(eqivaStatusState.error);
 
 	// The poll interval is edited here, so it is kept here as text: the board's answer
 	// may lag a save by a refresh, and a number input fed from that answer can undo
@@ -32,23 +28,15 @@
 	);
 	const presets = [0, 300, 3600] as const;
 
-	async function refresh(notify = false): Promise<EqivaStatus | null> {
-		try {
-			const next = await getEqivaStatus();
-			status = next;
-			statusError = '';
-			if (notify) window.dispatchEvent(new Event('eqiva:refresh'));
-			return next;
-		} catch (err) {
-			statusError = err instanceof Error ? err.message : 'Could not read the board status.';
-			return null;
-		}
+	async function refresh(force = false): Promise<EqivaStatus | null> {
+		return refreshEqivaStatus({ force });
 	}
 
 	/** Take the interval from the board the first time, then never fight the keyboard. */
 	function syncInterval() {
-		if (intervalApplied === null && intervalText === '' && status) {
-			intervalText = String(status.pollIntervalSec);
+		const current = eqivaStatusState.status;
+		if (intervalApplied === null && intervalText === '' && current) {
+			intervalText = String(current.pollIntervalSec);
 		}
 	}
 
@@ -93,13 +81,9 @@
 	}
 
 	async function applyInterval() {
-		if (intervalBusy || !interval.valid) {
-			return;
-		}
+		if (intervalBusy || !interval.valid) return;
 		const wanted = interval.seconds;
-		if (shownInterval === wanted) {
-			return;
-		}
+		if (shownInterval === wanted) return;
 		intervalBusy = true;
 		intervalError = '';
 		try {
@@ -118,117 +102,120 @@
 		void applyInterval();
 	}
 
+	function summaryInterval(seconds: number | null) {
+		if (seconds === null) return 'Auto-refresh';
+		if (seconds === 0) return 'Auto-refresh off';
+		if (seconds % 3600 === 0) return `Auto-refresh · ${seconds / 3600} h`;
+		if (seconds % 60 === 0) return `Auto-refresh · ${seconds / 60} min`;
+		return `Auto-refresh · ${seconds} s`;
+	}
+
 	onMount(() => {
 		void refresh().then(syncInterval);
-		const onExternalRefresh = () => void refresh().then(syncInterval);
-		window.addEventListener('eqiva:refresh', onExternalRefresh);
-		return () => window.removeEventListener('eqiva:refresh', onExternalRefresh);
 	});
 </script>
 
 {#if statusError && !status}
 	<div class="panel panel-pad" role="alert">
-		<p class="alert alert-warning py-2 text-sm mb-0"><span>{statusError}</span></p>
+		<div class="alert alert-warning mb-0 items-center py-2 text-sm">
+			<span class="min-w-0 flex-1">{statusError}</span>
+			<button
+				type="button"
+				class="btn btn-sm shrink-0"
+				disabled={eqivaStatusState.loading}
+				onclick={() => refresh(true)}
+			>
+				Retry
+			</button>
+		</div>
 	</div>
 {/if}
 
 {#if status?.registered}
-	<div class="panel panel-pad flex flex-col gap-3.5">
-		<div>
-			<h2 class="panel-title">Reading the lock on its own</h2>
-			<p class="panel-sub">
-				How often the board reads the lock&rsquo;s position. Never moves the bolt; each
-				session costs about 3 seconds of radio.
-			</p>
-		</div>
-		<div class="field w-full max-w-md">
-			<label class="field-label" for="eqiva-poll">Poll every (seconds, 0 = never)</label>
-			<input
-				id="eqiva-poll"
-				type="text"
-				inputmode="numeric"
-				class="input font-mono"
-				bind:value={intervalText}
-				disabled={intervalBusy}
-				onkeydown={(e) => e.key === 'Enter' && applyInterval()}
-			/>
-			<div class="flex flex-col gap-1 text-xs sm:flex-row sm:justify-between sm:gap-3">
-				<span class={interval.valid ? 'text-muted' : 'text-bad'}>{interval.note}</span>
-				<span class="shrink-0 text-muted">{pollIntervalShown(shownInterval)}</span>
-			</div>
-		</div>
-		<div class="flex flex-wrap items-center gap-2">
-			<button
-				type="button"
-				class="btn btn-sm btn-primary"
-				disabled={intervalBusy || !interval.valid || shownInterval === interval.seconds}
-				onclick={applyInterval}
-			>
-				{#if intervalBusy}
-					<span class="loading-spinner loading-xs"></span>
+	<details class="disclosure panel px-4">
+		<summary>
+			Connection settings
+			<span class="ml-auto text-xs font-normal text-muted">{summaryInterval(shownInterval)}</span>
+		</summary>
+		<div class="disclosure-body space-y-5">
+			<section class="space-y-2.5" aria-labelledby="poll-heading">
+				<div class="flex items-baseline justify-between gap-3">
+					<h3 id="poll-heading" class="text-sm font-semibold">Auto-refresh</h3>
+					<span class="text-[11.5px] text-muted">Applies immediately</span>
+				</div>
+				<div class="flex max-w-md flex-wrap gap-2">
+					<div class="min-w-0 flex-1">
+						<label class="sr-only" for="eqiva-poll">Poll interval in seconds (0 = never)</label>
+						<input
+							id="eqiva-poll"
+							type="text"
+							inputmode="numeric"
+							class="input font-mono"
+							bind:value={intervalText}
+							disabled={intervalBusy}
+							onkeydown={(e) => e.key === 'Enter' && applyInterval()}
+						/>
+					</div>
+					<button
+						type="button"
+						class="btn btn-primary"
+						disabled={intervalBusy || !interval.valid || shownInterval === interval.seconds}
+						onclick={applyInterval}
+					>
+						{#if intervalBusy}<span class="loading-spinner loading-xs"></span>{/if}
+						Apply
+					</button>
+				</div>
+				<div class="flex flex-wrap items-center gap-1.5">
+					{#each presets as preset (preset)}
+						<button
+							type="button"
+							class="btn btn-sm {shownInterval === preset ? 'btn-outline font-semibold' : 'btn-ghost'}"
+							aria-pressed={shownInterval === preset}
+							disabled={intervalBusy || shownInterval === preset}
+							onclick={() => applyPreset(preset)}
+						>
+							{preset === 0 ? 'Off' : preset === 300 ? '5 min' : '1 h'}
+						</button>
+					{/each}
+					<span class="ml-auto text-[11.5px] text-muted">{pollIntervalShown(shownInterval)}</span>
+				</div>
+				<p class="text-xs {interval.valid ? 'text-muted' : 'text-bad'}">{interval.note}</p>
+				{#if intervalError}
+					<div class="alert alert-error py-2 text-sm" role="alert"><span>{intervalError}</span></div>
+				{:else if intervalSaved}
+					<p class="text-xs text-ok" role="status">{intervalSaved}</p>
 				{/if}
-				Apply
-			</button>
-			{#each presets as preset (preset)}
-				<button
-					type="button"
-					class="btn btn-sm {shownInterval === preset ? 'btn-outline font-semibold' : 'btn-ghost'}"
-					aria-pressed={shownInterval === preset}
-					disabled={intervalBusy || shownInterval === preset}
-					onclick={() => applyPreset(preset)}
-				>
-					{preset === 0 ? 'Off' : preset === 300 ? '5 min' : '1 h'}
-				</button>
-			{/each}
-		</div>
-		{#if intervalError}
-			<div class="alert alert-error py-2 text-sm" role="alert">
-				<span>{intervalError}</span>
-			</div>
-		{:else if intervalSaved}
-			<p class="text-xs text-ok" role="status">{intervalSaved}</p>
-		{/if}
-	</div>
+			</section>
 
-	<div class="panel panel-pad flex flex-col gap-3.5">
-		<div>
-			<h2 class="panel-title">Persistent Bluetooth link</h2>
-			<p class="panel-sub">
-				Keep the Bluetooth link open between jobs so reads and commands skip connecting.
-				Off by default; applies on the next lock session.
-			</p>
+			<section class="space-y-3 border-t border-line pt-4" aria-labelledby="bt-link-heading">
+				<div class="flex items-center justify-between gap-4">
+					<div class="min-w-0">
+						<h3 id="bt-link-heading" class="text-sm font-semibold">Persistent Bluetooth link</h3>
+						<p class="text-xs text-muted">Applies from the next lock session.</p>
+					</div>
+					<input
+						type="checkbox"
+						class="switch"
+						aria-label="Persistent Bluetooth link"
+						checked={persistentLink}
+						disabled={persistentBusy}
+						onchange={handlePersistentChange}
+					/>
+				</div>
+				<div class="alert alert-warning py-2 text-xs" role="alert">
+					<span>
+						<strong>Battery drain:</strong> the radio stays connected continuously. The lock accepts
+						only one Bluetooth connection, so the vendor phone app cannot connect as a backup while
+						the board holds it.
+					</span>
+				</div>
+				{#if persistentError}
+					<div class="alert alert-error py-2 text-sm" role="alert"><span>{persistentError}</span></div>
+				{:else if persistentSaved}
+					<p class="text-xs text-ok" role="status">{persistentSaved}</p>
+				{/if}
+			</section>
 		</div>
-		<div class="alert alert-warning flex-col items-start gap-2 py-2 text-sm" role="alert">
-			<span>
-				<strong>Battery drain:</strong> the radio stays connected continuously, significantly
-				shortening battery life.
-			</span>
-			<span>
-				<strong>No phone-app backup:</strong> the lock accepts only one Bluetooth connection at a
-				time. While the board holds it, the vendor phone app and other controllers cannot connect.
-			</span>
-		</div>
-		<label class="switch-row">
-			<div>
-				<p class="switch-row-title">
-					{persistentLink ? 'Persistent link enabled' : 'Persistent link disabled'}
-				</p>
-				<p class="switch-row-sub">Applies from the next lock session.</p>
-			</div>
-			<input
-				type="checkbox"
-				class="switch"
-				checked={persistentLink}
-				disabled={persistentBusy}
-				onchange={handlePersistentChange}
-			/>
-		</label>
-		{#if persistentError}
-			<div class="alert alert-error py-2 text-sm" role="alert">
-				<span>{persistentError}</span>
-			</div>
-		{:else if persistentSaved}
-			<p class="text-xs text-ok" role="status">{persistentSaved}</p>
-		{/if}
-	</div>
+	</details>
 {/if}

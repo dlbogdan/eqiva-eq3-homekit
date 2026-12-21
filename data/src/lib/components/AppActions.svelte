@@ -3,6 +3,7 @@
 	import type { ActionsConfig } from '$lib/types/api';
 	import { diff } from '$lib/utils/objDiff';
 	import { setPageDirty } from '$lib/stores/dirtyGuard.svelte';
+	import LedEventEditor from './LedEventEditor.svelte';
 	import RouteError from './RouteError.svelte';
 	import SaveBar from './SaveBar.svelte';
 
@@ -26,14 +27,11 @@
 		return () => setPageDirty(false);
 	});
 
-	const rgb = (color: [number, number][] | undefined) =>
-		`rgb(${color?.[0]?.[1] ?? 0}, ${color?.[1]?.[1] ?? 0}, ${color?.[2]?.[1] ?? 0})`;
-
-	const hex = (color: [number, number][] | undefined) =>
-		'#' +
-		[0, 1, 2]
-			.map((i) => (color?.[i]?.[1] ?? 0).toString(16).padStart(2, '0'))
-			.join('');
+	const pinLabel = (pin: number | undefined) =>
+		pin === undefined || pin === 255 ? 'Disabled' : `GPIO ${pin}`;
+	const levelLabel = (high: boolean | undefined) => (high ? 'HIGH' : 'LOW');
+	const momentaryLabel = (mode: number | undefined) =>
+		['Off', 'Home app only', 'HomeKey only', 'Both'][mode ?? 0] ?? `Mode ${mode}`;
 
 	async function saveActionsConfig(e: Event) {
 		e.preventDefault();
@@ -58,36 +56,22 @@
 
 <div class="page">
 	<div class="page-head">
-		<div>
-			<h1 class="page-title">Indicators &amp; Triggers</h1>
-			<p class="page-sub">Outputs that react to HomeKey, NFC tag, and lock-state events.</p>
-		</div>
+		<h1 class="page-title">Indicators &amp; Triggers</h1>
 	</div>
 
 	{#if !actions && error}
 		<RouteError {error} />
 	{:else if actions}
 		<form onsubmit={saveActionsConfig} class="space-y-4">
-			<!-- NeoPixel status LED -->
-			<div class="panel panel-pad space-y-4">
-				<div>
-					<h2 class="panel-title">NeoPixel status LED</h2>
-					<p class="panel-sub">One addressable LED for visual feedback.</p>
-				</div>
-
-				<div class="grid gap-4 md:grid-cols-2">
+			<section class="panel panel-pad" aria-labelledby="led-heading">
+				<h2 id="led-heading" class="panel-title">Status LED</h2>
+				<div class="mt-4 grid max-w-md gap-4 sm:grid-cols-2">
 					<div class="field">
-						<label class="field-label" for="pixel-pin">GPIO Pin</label>
-						<input
-							id="pixel-pin"
-							type="number"
-							bind:value={config.nfcNeopixelPin}
-							placeholder="8"
-							class="input"
-						/>
+						<label class="field-label" for="pixel-pin">GPIO pin</label>
+						<input id="pixel-pin" type="number" bind:value={config.nfcNeopixelPin} placeholder="8" class="input" />
 					</div>
 					<div class="field">
-						<label class="field-label" for="pixel-type">Pixel Type</label>
+						<label class="field-label" for="pixel-type">Pixel type</label>
 						<select id="pixel-type" bind:value={config.neoPixelType} class="select">
 							<option value={0}>RGB</option>
 							<option value={1}>RBG</option>
@@ -99,253 +83,96 @@
 					</div>
 				</div>
 
-				<div class="grid gap-3 lg:grid-cols-3">
-					<!-- Auth Success -->
-					<div class="subpanel space-y-3">
-						<div class="flex items-center justify-between gap-2">
-							<h3 class="text-xs font-semibold">Auth Success</h3>
-							<span class="flex items-center gap-1.5">
-								<span class="font-mono text-[11.5px] text-muted">{hex(config.neopixelSuccessColor)}</span>
-								<span class="size-5 rounded border border-line" style="background:{rgb(config.neopixelSuccessColor)}"></span>
-							</span>
-						</div>
-						<div class="field">
-							<label class="field-label" for="pixel-success-ms">Timeout (ms)</label>
-							<input id="pixel-success-ms" type="number" bind:value={config.neopixelSuccessTime} placeholder="1000" class="input" />
-						</div>
-						<div class="grid grid-cols-3 gap-2">
-							<div class="field">
-								<label class="field-label text-xs" for="pixel-success-r">R</label>
-								<input id="pixel-success-r" type="number" min="0" max="255" bind:value={config.neopixelSuccessColor[0][1]} placeholder="255" class="input" />
-							</div>
-							<div class="field">
-								<label class="field-label text-xs" for="pixel-success-g">G</label>
-								<input id="pixel-success-g" type="number" min="0" max="255" bind:value={config.neopixelSuccessColor[1][1]} placeholder="255" class="input" />
-							</div>
-							<div class="field">
-								<label class="field-label text-xs" for="pixel-success-b">B</label>
-								<input id="pixel-success-b" type="number" min="0" max="255" bind:value={config.neopixelSuccessColor[2][1]} placeholder="255" class="input" />
-							</div>
-						</div>
-					</div>
-
-					<!-- Auth Failure -->
-					<div class="subpanel space-y-3">
-						<div class="flex items-center justify-between gap-2">
-							<h3 class="text-xs font-semibold">Auth Failure</h3>
-							<span class="flex items-center gap-1.5">
-								<span class="font-mono text-[11.5px] text-muted">{hex(config.neopixelFailureColor)}</span>
-								<span class="size-5 rounded border border-line" style="background:{rgb(config.neopixelFailureColor)}"></span>
-							</span>
-						</div>
-						<div class="field">
-							<label class="field-label" for="pixel-fail-ms">Timeout (ms)</label>
-							<input id="pixel-fail-ms" type="number" bind:value={config.neopixelFailTime} placeholder="1000" class="input" />
-						</div>
-						<div class="grid grid-cols-3 gap-2">
-							<div class="field">
-								<label class="field-label text-xs" for="pixel-fail-r">R</label>
-								<input id="pixel-fail-r" type="number" min="0" max="255" bind:value={config.neopixelFailureColor[0][1]} placeholder="255" class="input" />
-							</div>
-							<div class="field">
-								<label class="field-label text-xs" for="pixel-fail-g">G</label>
-								<input id="pixel-fail-g" type="number" min="0" max="255" bind:value={config.neopixelFailureColor[1][1]} placeholder="255" class="input" />
-							</div>
-							<div class="field">
-								<label class="field-label text-xs" for="pixel-fail-b">B</label>
-								<input id="pixel-fail-b" type="number" min="0" max="255" bind:value={config.neopixelFailureColor[2][1]} placeholder="255" class="input" />
-							</div>
-						</div>
-					</div>
-
-					<!-- Tag Event -->
-					<div class="subpanel space-y-3">
-						<div class="flex items-center justify-between gap-2">
-							<h3 class="text-xs font-semibold">NFC Tag Event</h3>
-							<span class="flex items-center gap-1.5">
-								<span class="font-mono text-[11.5px] text-muted">{hex(config.neopixelTagEventColor)}</span>
-								<span class="size-5 rounded border border-line" style="background:{rgb(config.neopixelTagEventColor)}"></span>
-							</span>
-						</div>
-						<div class="field">
-							<label class="field-label" for="pixel-tag-ms">Timeout (ms)</label>
-							<input id="pixel-tag-ms" type="number" bind:value={config.neopixelTagEventTime} placeholder="1000" class="input" />
-						</div>
-						<div class="grid grid-cols-3 gap-2">
-							<div class="field">
-								<label class="field-label text-xs" for="pixel-tag-r">R</label>
-								<input id="pixel-tag-r" type="number" min="0" max="255" bind:value={config.neopixelTagEventColor[0][1]} placeholder="255" class="input" />
-							</div>
-							<div class="field">
-								<label class="field-label text-xs" for="pixel-tag-g">G</label>
-								<input id="pixel-tag-g" type="number" min="0" max="255" bind:value={config.neopixelTagEventColor[1][1]} placeholder="255" class="input" />
-							</div>
-							<div class="field">
-								<label class="field-label text-xs" for="pixel-tag-b">B</label>
-								<input id="pixel-tag-b" type="number" min="0" max="255" bind:value={config.neopixelTagEventColor[2][1]} placeholder="255" class="input" />
-							</div>
-						</div>
-					</div>
+				<div class="mt-3">
+					<LedEventEditor
+						id="pixel-success"
+						title="Auth success"
+						bind:color={config.neopixelSuccessColor}
+						bind:time={config.neopixelSuccessTime}
+					/>
+					<LedEventEditor
+						id="pixel-fail"
+						title="Auth failure"
+						bind:color={config.neopixelFailureColor}
+						bind:time={config.neopixelFailTime}
+					/>
+					<LedEventEditor
+						id="pixel-tag"
+						title="NFC tag event"
+						bind:color={config.neopixelTagEventColor}
+						bind:time={config.neopixelTagEventTime}
+					/>
 				</div>
-			</div>
+			</section>
 
-			<!-- GPIO outputs -->
-			<div class="panel panel-pad space-y-5">
-				<div>
-					<h2 class="panel-title">GPIO outputs</h2>
-					<p class="panel-sub">Pulse a GPIO pin when an event occurs. Timeouts are in milliseconds.</p>
+			<section class="panel panel-pad" aria-labelledby="gpio-heading">
+				<h2 id="gpio-heading" class="panel-title">GPIO outputs</h2>
+
+				<div class="mt-2">
+					<details class="disclosure">
+						<summary>
+							Auth success
+							<span class="ml-auto whitespace-nowrap text-[11.5px] font-normal text-muted">{pinLabel(config.nfcSuccessPin)} · {levelLabel(config.nfcSuccessHL)} · {config.nfcSuccessTime} ms</span>
+						</summary>
+						<div class="disclosure-body grid gap-4 sm:grid-cols-3">
+							<div class="field"><label class="field-label" for="nfc-success-pin">GPIO pin</label><input id="nfc-success-pin" type="number" bind:value={config.nfcSuccessPin} placeholder="2" class="input" /></div>
+							<div class="field"><label class="field-label" for="nfc-success-time">Duration (ms)</label><input id="nfc-success-time" type="number" bind:value={config.nfcSuccessTime} placeholder="1000" class="input" /></div>
+							<div class="field"><label class="field-label" for="nfc-success-level">GPIO state</label><select id="nfc-success-level" bind:value={config.nfcSuccessHL} class="select"><option value={false}>LOW</option><option value={true}>HIGH</option></select></div>
+						</div>
+					</details>
+
+					<details class="disclosure">
+						<summary>
+							Auth failure
+							<span class="ml-auto whitespace-nowrap text-[11.5px] font-normal text-muted">{pinLabel(config.nfcFailPin)} · {levelLabel(config.nfcFailHL)} · {config.nfcFailTime} ms</span>
+						</summary>
+						<div class="disclosure-body grid gap-4 sm:grid-cols-3">
+							<div class="field"><label class="field-label" for="nfc-fail-pin">GPIO pin</label><input id="nfc-fail-pin" type="number" bind:value={config.nfcFailPin} placeholder="2" class="input" /></div>
+							<div class="field"><label class="field-label" for="nfc-fail-time">Duration (ms)</label><input id="nfc-fail-time" type="number" bind:value={config.nfcFailTime} placeholder="1000" class="input" /></div>
+							<div class="field"><label class="field-label" for="nfc-fail-level">GPIO state</label><select id="nfc-fail-level" bind:value={config.nfcFailHL} class="select"><option value={false}>LOW</option><option value={true}>HIGH</option></select></div>
+						</div>
+					</details>
+
+					<details class="disclosure">
+						<summary>
+							NFC tag event
+							<span class="ml-auto whitespace-nowrap text-[11.5px] font-normal text-muted">{pinLabel(config.tagEventPin)} · {levelLabel(config.tagEventHL)} · {config.tagEventTimeout} ms</span>
+						</summary>
+						<div class="disclosure-body grid gap-4 sm:grid-cols-3">
+							<div class="field"><label class="field-label" for="tag-event-pin">GPIO pin</label><input id="tag-event-pin" type="number" bind:value={config.tagEventPin} placeholder="2" class="input" /></div>
+							<div class="field"><label class="field-label" for="tag-event-timeout">Duration (ms)</label><input id="tag-event-timeout" type="number" bind:value={config.tagEventTimeout} placeholder="1000" class="input" /></div>
+							<div class="field"><label class="field-label" for="tag-event-level">GPIO state</label><select id="tag-event-level" bind:value={config.tagEventHL} class="select"><option value={false}>LOW</option><option value={true}>HIGH</option></select></div>
+						</div>
+					</details>
+
+					<details class="disclosure">
+						<summary>
+							Lock state output
+							<span class="ml-auto whitespace-nowrap text-[11.5px] font-normal text-muted">{pinLabel(config.gpioActionPin)} · {momentaryLabel(config.gpioActionMomentaryEnabled)}</span>
+						</summary>
+						<div class="disclosure-body grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+							<div class="field"><label class="field-label" for="state-pin">GPIO pin</label><input id="state-pin" type="number" bind:value={config.gpioActionPin} placeholder="2" class="input" /></div>
+							<div class="field"><label class="field-label" for="state-locked">Locked state</label><select id="state-locked" bind:value={config.gpioActionLockState} class="select"><option value={false}>LOW</option><option value={true}>HIGH</option></select></div>
+							<div class="field"><label class="field-label" for="state-unlocked">Unlocked state</label><select id="state-unlocked" bind:value={config.gpioActionUnlockState} class="select"><option value={false}>LOW</option><option value={true}>HIGH</option></select></div>
+							<div class="field"><label class="field-label" for="state-homekey">Controlled by HomeKey</label><select id="state-homekey" bind:value={config.hkGpioControlledState} class="select"><option value={false}>Disabled</option><option value={true}>Enabled</option></select></div>
+							<div class="field"><label class="field-label" for="state-momentary">Momentary pulse</label><select id="state-momentary" bind:value={config.gpioActionMomentaryEnabled} class="select"><option value={0}>Disabled</option><option value={1}>Home app only</option><option value={2}>HomeKey only</option><option value={3}>Home app + HomeKey</option></select></div>
+							<div class="field"><label class="field-label" for="state-momentary-timeout">Momentary timeout (ms)</label><input id="state-momentary-timeout" type="number" bind:value={config.gpioActionMomentaryTimeout} placeholder="5000" class="input" /></div>
+						</div>
+					</details>
+
+					<details class="disclosure">
+						<summary>Second action on HomeKey success</summary>
+						<div class="disclosure-body grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+							<div class="field"><label class="field-label" for="alt-init-pin">Initiator pin</label><input id="alt-init-pin" type="number" bind:value={config.hkAltActionInitPin} placeholder="255" min="0" max="255" class="input" /></div>
+							<div class="field"><label class="field-label" for="alt-init-timeout">Initiator timeout (ms)</label><input id="alt-init-timeout" type="number" bind:value={config.hkAltActionInitTimeout} placeholder="5000" min="0" max="10000" class="input" /></div>
+							<div class="field"><label class="field-label" for="alt-led-pin">Feedback LED pin</label><input id="alt-led-pin" type="number" bind:value={config.hkAltActionInitLedPin} placeholder="255" min="0" max="255" class="input" /></div>
+							<div class="field"><label class="field-label" for="alt-gpio-pin">GPIO pin</label><input id="alt-gpio-pin" type="number" bind:value={config.hkAltActionPin} placeholder="2" class="input" /></div>
+							<div class="field"><label class="field-label" for="alt-timeout">Duration (ms)</label><input id="alt-timeout" type="number" bind:value={config.hkAltActionTimeout} placeholder="1000" class="input" /></div>
+							<div class="field"><label class="field-label" for="alt-state">GPIO state</label><select id="alt-state" bind:value={config.hkAltActionGpioState} class="select"><option value={0}>LOW</option><option value={1}>HIGH</option></select></div>
+						</div>
+					</details>
 				</div>
-
-				<section class="space-y-3">
-					<h3 class="text-xs font-semibold uppercase tracking-wide text-muted">HomeKey authentication</h3>
-					<div class="grid gap-3 md:grid-cols-2">
-						<div class="subpanel space-y-3">
-							<h4 class="text-xs font-semibold">Auth Success</h4>
-							<div class="grid grid-cols-2 gap-2">
-								<div class="field">
-									<label class="field-label" for="nfc-success-pin">GPIO Pin</label>
-									<input id="nfc-success-pin" type="number" bind:value={config.nfcSuccessPin} placeholder="2" class="input" />
-								</div>
-								<div class="field">
-									<label class="field-label" for="nfc-success-time">Timeout (ms)</label>
-									<input id="nfc-success-time" type="number" bind:value={config.nfcSuccessTime} placeholder="1000" class="input" />
-								</div>
-							</div>
-							<div class="field">
-								<label class="field-label" for="nfc-success-level">GPIO State</label>
-								<select id="nfc-success-level" bind:value={config.nfcSuccessHL} class="select">
-									<option value={false}>LOW</option>
-									<option value={true}>HIGH</option>
-								</select>
-							</div>
-						</div>
-						<div class="subpanel space-y-3">
-							<h4 class="text-xs font-semibold">Auth Failure</h4>
-							<div class="grid grid-cols-2 gap-2">
-								<div class="field">
-									<label class="field-label" for="nfc-fail-pin">GPIO Pin</label>
-									<input id="nfc-fail-pin" type="number" bind:value={config.nfcFailPin} placeholder="2" class="input" />
-								</div>
-								<div class="field">
-									<label class="field-label" for="nfc-fail-time">Timeout (ms)</label>
-									<input id="nfc-fail-time" type="number" bind:value={config.nfcFailTime} placeholder="1000" class="input" />
-								</div>
-							</div>
-							<div class="field">
-								<label class="field-label" for="nfc-fail-level">GPIO State</label>
-								<select id="nfc-fail-level" bind:value={config.nfcFailHL} class="select">
-									<option value={false}>LOW</option>
-									<option value={true}>HIGH</option>
-								</select>
-							</div>
-						</div>
-					</div>
-				</section>
-
-				<section class="space-y-3">
-					<h3 class="text-xs font-semibold uppercase tracking-wide text-muted">NFC tag event</h3>
-					<div class="grid gap-3 sm:grid-cols-2 md:grid-cols-3">
-						<div class="field">
-							<label class="field-label" for="tag-event-pin">GPIO Pin</label>
-							<input id="tag-event-pin" type="number" bind:value={config.tagEventPin} placeholder="2" class="input" />
-						</div>
-						<div class="field">
-							<label class="field-label" for="tag-event-timeout">Timeout (ms)</label>
-							<input id="tag-event-timeout" type="number" bind:value={config.tagEventTimeout} placeholder="1000" class="input" />
-						</div>
-						<div class="field">
-							<label class="field-label" for="tag-event-level">GPIO State</label>
-							<select id="tag-event-level" bind:value={config.tagEventHL} class="select">
-								<option value={false}>LOW</option>
-								<option value={true}>HIGH</option>
-							</select>
-						</div>
-					</div>
-				</section>
-
-				<details class="subpanel">
-					<summary class="text-xs font-semibold text-muted">Second action on HomeKey success (advanced)</summary>
-					<div class="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-						<div class="field">
-							<label class="field-label" for="alt-init-pin">Initiator Pin</label>
-							<input id="alt-init-pin" type="number" bind:value={config.hkAltActionInitPin} placeholder="255" min="0" max="255" class="input" />
-						</div>
-						<div class="field">
-							<label class="field-label" for="alt-init-timeout">Initiator Timeout (ms)</label>
-							<input id="alt-init-timeout" type="number" bind:value={config.hkAltActionInitTimeout} placeholder="5000" min="0" max="10000" class="input" />
-						</div>
-						<div class="field">
-							<label class="field-label" for="alt-led-pin">Feedback LED Pin</label>
-							<input id="alt-led-pin" type="number" bind:value={config.hkAltActionInitLedPin} placeholder="255" min="0" max="255" class="input" />
-						</div>
-						<div class="field">
-							<label class="field-label" for="alt-gpio-pin">GPIO Pin</label>
-							<input id="alt-gpio-pin" type="number" bind:value={config.hkAltActionPin} placeholder="2" class="input" />
-						</div>
-						<div class="field">
-							<label class="field-label" for="alt-timeout">Timeout (ms)</label>
-							<input id="alt-timeout" type="number" bind:value={config.hkAltActionTimeout} placeholder="1000" class="input" />
-						</div>
-						<div class="field">
-							<label class="field-label" for="alt-state">GPIO State</label>
-							<select id="alt-state" bind:value={config.hkAltActionGpioState} class="select">
-								<option value={0}>LOW</option>
-								<option value={1}>HIGH</option>
-							</select>
-						</div>
-					</div>
-				</details>
-
-				<section class="space-y-3">
-					<h3 class="text-xs font-semibold uppercase tracking-wide text-muted">Lock state output</h3>
-					<div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-						<div class="field">
-							<label class="field-label" for="state-pin">GPIO Pin</label>
-							<input id="state-pin" type="number" bind:value={config.gpioActionPin} placeholder="2" class="input" />
-						</div>
-						<div class="field">
-							<label class="field-label" for="state-locked">GPIO State - Locked</label>
-							<select id="state-locked" bind:value={config.gpioActionLockState} class="select">
-								<option value={false}>LOW</option>
-								<option value={true}>HIGH</option>
-							</select>
-						</div>
-						<div class="field">
-							<label class="field-label" for="state-unlocked">GPIO State - Unlocked</label>
-							<select id="state-unlocked" bind:value={config.gpioActionUnlockState} class="select">
-								<option value={false}>LOW</option>
-								<option value={true}>HIGH</option>
-							</select>
-						</div>
-						<div class="field">
-							<label class="field-label" for="state-homekey">Controlled by HomeKey</label>
-							<select id="state-homekey" bind:value={config.hkGpioControlledState} class="select">
-								<option value={false}>Disabled</option>
-								<option value={true}>Enabled</option>
-							</select>
-						</div>
-						<div class="field">
-							<label class="field-label" for="state-momentary">Momentary pulse mode</label>
-							<select id="state-momentary" bind:value={config.gpioActionMomentaryEnabled} class="select">
-								<option value={0}>Disabled</option>
-								<option value={1}>Home App Only</option>
-								<option value={2}>Home Key Only</option>
-								<option value={3}>Home App + Home Key</option>
-							</select>
-						</div>
-						<div class="field">
-							<label class="field-label" for="state-momentary-timeout">Momentary timeout (ms)</label>
-							<input
-								id="state-momentary-timeout"
-								type="number"
-								bind:value={config.gpioActionMomentaryTimeout}
-								placeholder="5000"
-								class="input"
-							/>
-						</div>
-					</div>
-				</section>
-			</div>
+			</section>
 
 			<SaveBar
 				{dirty}

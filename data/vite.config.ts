@@ -13,7 +13,9 @@ export default defineConfig(({ mode }) => {
 
   return {
     plugins: [
-      svelte(),
+      // Inline component styles too: the classic board's HTTP task cannot reliably
+      // serve the app bundle and a separate stylesheet together on a cold cache.
+      svelte({ compilerOptions: { css: 'injected' } }),
       router({
         path: "src/routes",
         allLazy: false,

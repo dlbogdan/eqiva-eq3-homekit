@@ -1,32 +1,20 @@
 <script lang="ts">
-	import { eqivaForget, getEqivaStatus } from '$lib/services/eqiva';
+	import { eqivaForget } from '$lib/services/eqiva';
+	import { eqivaStatusState, refreshEqivaStatus } from '$lib/stores/eqivaStatus.svelte';
 	import { notifications } from '$lib/stores/notifications.svelte.js';
 	import { confirm } from '$lib/stores/confirm.svelte';
 
-	/**
-	 * Erase the stored EQIVA lock credential from the board.
-	 *
-	 * The board is asked what it holds *before* anything is destroyed, for two
-	 * reasons: a confirmation naming the lock address and the user slot is the
-	 * only evidence on screen that this is the right door, and with nothing
-	 * registered there is nothing to confirm. One deliberate request, no polling.
-	 *
-	 * What the message has to say is the part that matters. The credential cannot
-	 * be recovered from this device, and the lock is not told anything: it keeps
-	 * the user slot it handed out until a user is removed in the vendor app, and
-	 * a lock has few slots to give.
-	 */
+	// Ask the board what it holds before destroying anything: the confirmation names the
+	// lock address and user slot. The lock keeps that slot until removed in the vendor app.
 	let resettingLock = $state(false);
 
 	const resetLock = async () => {
 		if (resettingLock) return;
 		resettingLock = true;
 		try {
-			let status;
-			try {
-				status = await getEqivaStatus();
-			} catch (e) {
-				notifications.addError(e instanceof Error ? e.message : 'Could not read the lock state');
+			const status = await refreshEqivaStatus({ force: true });
+			if (!status) {
+				notifications.addError(eqivaStatusState.error || 'Could not read the lock state');
 				return;
 			}
 			if (!status.registered && !status.pendingPairing) {
@@ -51,16 +39,14 @@
 				confirmLabel: 'Forget lock',
 				danger: true
 			});
-			if (!ok) {
-				return;
-			}
+			if (!ok) return;
 			try {
 				const result = await eqivaForget();
 				if (result.registered === false) {
 					notifications.addSuccess(
 						`${which} forgotten. Register it again from its Key Card.`
 					);
-					window.dispatchEvent(new Event('eqiva:refresh'));
+					await refreshEqivaStatus({ force: true });
 				} else {
 					notifications.addError(
 						'The board erased nothing: it still reports a stored credential.'
@@ -77,20 +63,18 @@
 	};
 </script>
 
-<div class="panel danger-panel panel-pad flex flex-col gap-3">
-	<div>
-		<h2 class="panel-title">Forget lock</h2>
-		<p class="panel-sub">
-			Erase the stored Bluetooth credential so the lock can be paired again from its Key
-			Card. The lock keeps the user slot until a user is deleted in the vendor app.
-		</p>
+<div class="flex items-center justify-between gap-3">
+	<div class="min-w-0">
+		<h3 class="text-sm font-semibold">Forget lock</h3>
+		<p class="text-xs text-muted">Erase this board&rsquo;s stored credential.</p>
 	</div>
-	<div>
-		<button type="button" class="btn btn-danger btn-sm" disabled={resettingLock} onclick={resetLock}>
-			{#if resettingLock}
-				<span class="loading-spinner loading-xs"></span>
-			{/if}
-			Forget lock
-		</button>
-	</div>
+	<button
+		type="button"
+		class="btn btn-sm btn-danger shrink-0"
+		disabled={resettingLock}
+		onclick={resetLock}
+	>
+		{#if resettingLock}<span class="loading-spinner loading-xs"></span>{/if}
+		Forget lock
+	</button>
 </div>

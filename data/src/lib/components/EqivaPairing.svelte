@@ -1,25 +1,27 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
-	import {
-		getEqivaStatus,
-		eqivaPair,
-		explainEqivaError,
-		type EqivaStatus
-	} from '$lib/services/eqiva';
+	import { eqivaPair, explainEqivaError, type EqivaStatus } from '$lib/services/eqiva';
+	import { eqivaStatusState, refreshEqivaStatus } from '$lib/stores/eqivaStatus.svelte';
 	import { decodeQrFromPhoto, QrImageError } from '$lib/utils/qrDecode';
 	import { describeKeyCard } from '$lib/utils/keyCard';
+	import UiIcon from './UiIcon.svelte';
+	import ResetLockCard from './ResetLockCard.svelte';
 
-	let status = $state<EqivaStatus | null>(null);
+	const status = $derived(eqivaStatusState.status);
+	const statusError = $derived(eqivaStatusState.error);
 	let code = $state('');
 	let scanStage = $state<'idle' | 'reading'>('idle');
 	let busy = $state(false);
 	let message = $state('');
 	let messageKind = $state<'info' | 'success' | 'error'>('info');
 	let replaceConfirmed = $state(false);
-	let statusError = $state('');
+	let manualOpen = $state(false);
 
 	const preview = $derived(code.trim() === '' ? null : describeKeyCard(code));
 	const registered = $derived(status?.registered ?? false);
+	const healthyRegistered = $derived(
+		Boolean(status?.registered && status.credentialConfirmed && !status.credentialSuspect && !status.pendingPairing)
+	);
 	const canRegister = $derived(
 		code.trim() !== '' && preview?.ok === true && !busy && (!registered || replaceConfirmed)
 	);
@@ -33,39 +35,28 @@
 		messageKind = kind;
 	}
 
-	async function refresh(notify = true): Promise<EqivaStatus | null> {
-		try {
-			const next = await getEqivaStatus();
-			status = next;
-			statusError = '';
-			if (notify) window.dispatchEvent(new Event('eqiva:refresh'));
-			return next;
-		} catch (err) {
-			statusError = err instanceof Error ? err.message : 'Could not read the board status.';
-			return null;
-		}
+	async function refresh(force = false): Promise<EqivaStatus | null> {
+		return refreshEqivaStatus({ force });
 	}
 
 	async function handlePhoto(event: Event) {
 		const input = event.target as HTMLInputElement;
 		const photo = input.files?.[0];
-		// Let the same card be photographed twice in a row.
 		input.value = '';
-		if (!photo) {
-			return;
-		}
+		if (!photo) return;
 		scanStage = 'reading';
 		note('Looking for a QR code in that photo…');
 		try {
 			const result = await decodeQrFromPhoto(photo);
 			if (result.text === null) {
 				note(
-					'No QR code found in that photo. Fill the frame with the card, tap the screen to focus, and shoot again. You can also paste the code below.',
+					'No QR code found. Fill the frame with the card and try again, or enter the code manually.',
 					'error'
 				);
 				return;
 			}
 			code = result.text.trim();
+			manualOpen = true;
 			const described = describeKeyCard(code);
 			if (described.ok) {
 				note(
@@ -90,18 +81,11 @@
 	}
 
 	/**
-	 * Follow the registration the board is running.
-	 *
-	 * The worker stages a pending record before it touches the radio, so
-	 * `pendingPairing` says a session is in flight. The verdict only comes from a
-	 * job that started *after* we asked - `lastJob` may still be describing an
-	 * earlier pairing attempt, and reporting its error as if it were ours is the
-	 * same misattribution the bench script had to be fixed for.
+	 * Follow the registration the board is running. Verdicts come from the pairing job
+	 * that started after our request, never from the stored credential alone.
 	 */
 	function watchPairing(baseJobs: number) {
 		stopPolling();
-		// A real registration measured 10.8 s end to end; allow for a lock that
-		// has gone quiet and needs several scan passes.
 		deadline = Date.now() + 120000;
 		timer = setInterval(async () => {
 			const next = await refresh();
@@ -124,19 +108,15 @@
 				return;
 			}
 			if (next.counters.jobsRun === baseJobs) {
-				note('Queued; waiting for the worker to start.');
 				if (Date.now() > deadline) {
 					stopPolling();
 					busy = false;
 					note('The worker never started the registration.', 'error');
+				} else {
+					note('Queued; waiting for the worker to start.');
 				}
 				return;
 			}
-			// Verdict comes from the pairing job itself, never from the stored
-			// credential alone: re-registering over an existing credential that
-			// then fails leaves the old record in place, and reading
-			// `credentialConfirmed` as the answer would report a success that
-			// never happened.
 			if (next.lastJob.trigger === 2) {
 				stopPolling();
 				busy = false;
@@ -162,7 +142,7 @@
 			if (Date.now() > deadline) {
 				stopPolling();
 				busy = false;
-				note('The registration did not finish in time. The lock may have stopped advertising.', 'error');
+				note('Registration timed out. The lock may have stopped advertising.', 'error');
 				return;
 			}
 			note(`Registering: ${describeStage(next)}…`);
@@ -170,7 +150,6 @@
 	}
 
 	function describeStage(next: EqivaStatus): string {
-		// Names come from eqiva::stageName(); 'session-init' has a hyphen there.
 		switch (next.lastJob.stage) {
 			case 'none':
 				return 'waiting for the worker';
@@ -198,9 +177,7 @@
 	}
 
 	async function handleRegister() {
-		if (!canRegister || preview?.ok !== true) {
-			return;
-		}
+		if (!canRegister || preview?.ok !== true) return;
 		const baseJobs = status?.counters.jobsRun ?? 0;
 		busy = true;
 		note('Queuing the registration…');
@@ -211,7 +188,7 @@
 				note(ack.message ?? ack.error ?? 'The board did not accept the code.', 'error');
 				return;
 			}
-			note('Registration queued; the lock should be in pairing mode now.');
+			note('Registration queued; put the lock in pairing mode if you have not already.');
 			watchPairing(baseJobs);
 		} catch (err) {
 			busy = false;
@@ -220,85 +197,33 @@
 	}
 
 	onMount(() => {
-		// The page can be reloaded while the camera app owns the screen, which on
-		// iOS is common. The board holds the truth, so a fresh page picks the
-		// registration up instead of losing it.
-		void refresh(false).then((next) => {
+		void refresh().then((next) => {
 			if (next && (next.pairingInProgress ?? next.pendingPairing)) {
 				busy = true;
 				watchPairing((next.counters?.jobsRun ?? 0) - 1);
 			}
 		});
-		const onExternalRefresh = () => void refresh(false);
-		window.addEventListener('eqiva:refresh', onExternalRefresh);
-		return () => {
-			window.removeEventListener('eqiva:refresh', onExternalRefresh);
-			stopPolling();
-		};
+		return stopPolling;
 	});
 
 	onDestroy(stopPolling);
 </script>
 
-<div class="panel panel-pad flex flex-col gap-3.5">
-	<div>
-		<h2 class="panel-title">Register a lock</h2>
-		<p class="panel-sub">
-			Scan the Key Card QR with the phone camera, within a metre or two of the lock.
-		</p>
-	</div>
-
-	{#if statusError}
-		<div class="alert alert-warning py-2 text-sm" role="alert">
-			<span class="min-w-0 flex-1">{statusError}</span>
-			<button type="button" class="btn btn-sm shrink-0" onclick={() => refresh()}>Retry</button>
-		</div>
-	{:else if status === null}
-		<div class="text-sm text-muted" role="status">Reading the board status…</div>
-	{:else if status.pendingPairing}
-		<div class="alert alert-warning py-2 text-sm" role="alert">
-			<span>Registration hasn&rsquo;t been confirmed by the lock.</span>
-		</div>
-	{:else if status.registered}
-		<div class="alert alert-info py-2 text-sm flex-col items-start gap-1">
-			<span class="font-medium">Registered: {status.address} &middot; user id {status.userId ?? '?'}</span>
-			<span>
-				{status.credentialConfirmed
-					? 'Credential confirmed. Registering again would take another user slot in the lock.'
-					: 'Credential not confirmed — the lock may not have stored it.'}
-			</span>
-			{#if status.credentialSuspect}
-				<span class="text-error">The lock has rejected this credential. It must be registered again.</span>
-			{/if}
-		</div>
-	{:else}
-		<div class="alert py-2 text-sm">
-			<span>No lock registered yet.</span>
-		</div>
-	{/if}
-
-	<ol class="list-decimal space-y-1 pl-5 text-[12.5px] text-muted">
-		<li>Hold the lock's button until it signals pairing mode.</li>
-		<li>Scan the Key Card, then Register.</li>
-		<li>Wait about ten seconds; the lock beeps when it accepts.</li>
-	</ol>
-
-	<div class="flex flex-col gap-2">
+{#snippet registerTools(primary: boolean)}
+	<div class="flex flex-wrap items-center gap-2">
 		<button
 			type="button"
-			class="btn btn-primary btn-sm self-start"
+			class="btn {primary ? 'btn-primary btn-lg' : 'btn-sm'}"
 			disabled={scanStage === 'reading' || busy}
 			onclick={() => fileInput?.click()}
 		>
 			{#if scanStage === 'reading'}
 				<span class="loading-spinner loading-xs"></span>
+			{:else}
+				<UiIcon name="scan-card" size={18} />
 			{/if}
-			{scanStage === 'reading' ? 'Reading the photo…' : 'Scan Key Card'}
+			{scanStage === 'reading' ? 'Reading photo…' : code ? 'Scan another card' : 'Scan Key Card'}
 		</button>
-		<!-- capture="environment" is what makes the OS open its camera sheet
-		     instead of a file picker, and it needs no HTTPS permission, which a
-		     captive portal over http:// cannot get. Rear camera only: a mirrored
-		     front-camera image does not decode. -->
 		<input
 			bind:this={fileInput}
 			type="file"
@@ -307,62 +232,160 @@
 			class="hidden"
 			onchange={handlePhoto}
 		/>
+		<details class="disclosure min-w-0 flex-1 basis-full border-t-0" bind:open={manualOpen}>
+			<summary class="!min-h-0 !py-2 text-xs font-medium text-muted">
+				Enter code manually
+			</summary>
+			<div class="disclosure-body space-y-2">
+				<label class="sr-only" for="eqiva-card">Key Card code</label>
+				<textarea
+					id="eqiva-card"
+					class="textarea font-mono text-xs"
+					rows="2"
+					placeholder="M001A221844E2K…"
+					bind:value={code}
+					disabled={busy}
+					autocomplete="off"
+					autocapitalize="characters"
+					{...{ autocorrect: 'off' }}
+					spellcheck="false"
+				></textarea>
+				{#if preview}
+					<div class="break-all font-mono text-xs {preview.ok ? 'text-ok' : 'text-bad'}" role="status">
+						{preview.ok
+							? `lock ${preview.address}${preview.serial ? ` · serial ${preview.serial}` : ''}`
+							: preview.error}
+					</div>
+				{/if}
+			</div>
+		</details>
 	</div>
 
-	<div class="field">
-		<label class="field-label" for="eqiva-card">Or paste the Key Card code</label>
-		<textarea
-			id="eqiva-card"
-			class="textarea font-mono text-xs"
-			rows="2"
-			placeholder="M001A221844E2K…"
-			bind:value={code}
-			disabled={busy}
-			autocomplete="off"
-			autocapitalize="characters"
-			{...{ autocorrect: 'off' }}
-			spellcheck="false"
-		></textarea>
-	</div>
-
-	{#if preview}
-		<div class="text-xs {preview.ok ? 'text-ok' : 'text-bad'} font-mono break-all" role="status">
-			{preview.ok
-				? `lock ${preview.address}${preview.serial ? ` · serial ${preview.serial}` : ''}`
-				: preview.error}
+	{#if code.trim()}
+		<div class="mt-3 space-y-3">
+			{#if registered}
+				<label class="flex cursor-pointer items-start gap-2 text-xs text-muted">
+					<input type="checkbox" class="checkbox mt-0.5" bind:checked={replaceConfirmed} />
+					<span>
+						Replace existing credential
+						<span class="block text-[11.5px]">Uses another user slot on the lock.</span>
+					</span>
+				</label>
+			{/if}
+			<button
+				type="button"
+				class="btn {primary ? 'btn-primary btn-lg' : 'btn-primary'}"
+				disabled={!canRegister}
+				onclick={handleRegister}
+			>
+				{#if busy}
+					<span class="loading-spinner loading-xs"></span>
+				{/if}
+				{busy ? 'Registering…' : 'Register'}
+			</button>
 		</div>
 	{/if}
 
-	{#if status?.registered}
-		<label class="flex cursor-pointer items-start gap-2 text-xs text-muted">
-			<input type="checkbox" class="checkbox mt-0.5" bind:checked={replaceConfirmed} />
-			<span>Register anyway and take another user slot in the lock</span>
-		</label>
-	{/if}
-
-	<button type="button" class="btn btn-primary btn-sm self-start" disabled={!canRegister} onclick={handleRegister}>
-		{#if busy}
-			<span class="loading-spinner loading-xs"></span>
-		{/if}
-		{busy ? 'Registering…' : 'Register'}
-	</button>
-
 	{#if message}
 		<div
-			class="alert {messageKind === 'error' ? 'alert-error' : messageKind === 'success' ? 'alert-success' : 'alert-info'} py-2 text-sm"
+			class="alert {messageKind === 'error'
+				? 'alert-error'
+				: messageKind === 'success'
+					? 'alert-success'
+					: 'alert-info'} mt-3 py-2 text-xs"
 			role={messageKind === 'error' ? 'alert' : 'status'}
 		>
-			<span>{message}</span>
+			<span class="min-w-0">{message}</span>
 		</div>
 	{/if}
 
 	{#if status && status.lastJob.stage !== 'none'}
-		<details class="subpanel">
-			<summary class="text-xs font-semibold text-muted">Pairing diagnostics</summary>
-			<div class="mt-2 font-mono text-xs leading-relaxed text-muted break-all">
+		<details class="disclosure mt-1">
+			<summary class="!min-h-0 !py-2 text-xs font-medium text-muted">Pairing diagnostics</summary>
+			<div class="disclosure-body font-mono text-xs leading-relaxed text-muted break-all">
 				last job: {status.lastJob.stage}/{status.lastJob.error} &middot; {status.lastJob.timingsMs.total} ms
 				{status.lastJob.bleRssi !== undefined ? `· ${status.lastJob.bleRssi} dBm` : ''}
 			</div>
 		</details>
 	{/if}
-</div>
+{/snippet}
+
+{#if statusError && !status}
+	<div class="panel panel-pad" role="alert">
+		<p class="alert alert-warning py-2 text-sm">
+			<span class="min-w-0 flex-1">{statusError}</span>
+			<button type="button" class="btn btn-sm shrink-0" disabled={eqivaStatusState.loading} onclick={() => refresh(true)}>Retry</button>
+		</p>
+	</div>
+{:else if status === null}
+	<div class="panel panel-pad flex items-center gap-2 text-sm text-muted" role="status">
+		<span class="loading-spinner loading-sm"></span>
+		Reading lock status…
+	</div>
+{:else if healthyRegistered}
+	<section class="panel px-4" aria-label="Lock registration">
+		<div class="flex items-center gap-3 py-3.5">
+			<UiIcon name="check-circle" size={22} class="text-ok" />
+			<div class="min-w-0 flex-1">
+				<h2 class="text-sm font-semibold">Registered</h2>
+				<p class="truncate font-mono text-xs text-muted">
+					{status.address || 'No address'} · User {status.userId ?? '?'}
+				</p>
+			</div>
+		</div>
+		<details class="disclosure">
+			<summary>Manage lock</summary>
+			<div class="disclosure-body space-y-4">
+				<p class="text-xs text-muted">
+					Credentials are stored on this board. Registering again takes another user slot on the lock.
+				</p>
+				<details class="disclosure">
+					<summary class="!min-h-0 !py-2">Register again</summary>
+					<div class="disclosure-body">
+						{@render registerTools(false)}
+					</div>
+				</details>
+				<ResetLockCard />
+			</div>
+		</details>
+	</section>
+{:else}
+	<section class="panel space-y-4 p-4" aria-label="Lock registration">
+		{#if status.pendingPairing}
+			<div class="alert alert-warning py-2 text-sm" role="alert">
+				Registration hasn&rsquo;t been confirmed by the lock.
+			</div>
+		{:else if status.registered}
+			<div class="alert {status.credentialSuspect ? 'alert-error' : 'alert-warning'} py-2 text-sm" role="alert">
+				<span class="font-semibold">Registered: {status.address} · User {status.userId ?? '?'}</span>
+				<span>
+					{status.credentialSuspect
+						? 'The lock rejected this credential. Register it again.'
+						: 'Credential not confirmed — the lock may not have stored it.'}
+				</span>
+			</div>
+		{/if}
+
+		{#if !status.registered && !status.pendingPairing}
+			<div>
+				<h2 class="panel-title">Register a lock</h2>
+				<ol class="mt-3 grid list-none gap-2.5 p-0 md:grid-cols-3 md:gap-4">
+					<li class="flex items-start gap-2.5 text-xs leading-normal text-muted"><span class="inline-flex size-[22px] flex-none items-center justify-center rounded-full bg-primary/10 text-[11px] font-bold text-primary">1</span><span><strong class="block text-[12.5px] font-semibold text-base-content">Pairing mode</strong>Hold the lock button until it signals.</span></li>
+					<li class="flex items-start gap-2.5 text-xs leading-normal text-muted"><span class="inline-flex size-[22px] flex-none items-center justify-center rounded-full bg-primary/10 text-[11px] font-bold text-primary">2</span><span><strong class="block text-[12.5px] font-semibold text-base-content">Scan Key Card</strong>Use the card QR or enter its code.</span></li>
+					<li class="flex items-start gap-2.5 text-xs leading-normal text-muted"><span class="inline-flex size-[22px] flex-none items-center justify-center rounded-full bg-primary/10 text-[11px] font-bold text-primary">3</span><span><strong class="block text-[12.5px] font-semibold text-base-content">Register</strong>Wait about 10 seconds for the lock beep.</span></li>
+				</ol>
+			</div>
+		{/if}
+
+		{@render registerTools(!status.registered)}
+
+		{#if status.registered}
+			<details class="disclosure">
+				<summary>Manage lock</summary>
+				<div class="disclosure-body">
+					<ResetLockCard />
+				</div>
+			</details>
+		{/if}
+	</section>
+{/if}

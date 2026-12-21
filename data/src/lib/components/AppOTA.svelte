@@ -7,6 +7,7 @@
 	import { confirm } from '$lib/stores/confirm.svelte';
 	import { getChipModelString } from '$lib/utils/chipModel';
 	import Icon from './Icon.svelte';
+	import UploadTarget from './UploadTarget.svelte';
 
 	let firmwareFile = $state<File | null>(null);
 	let littlefsFile = $state<File | null>(null);
@@ -32,8 +33,6 @@
 	const currentVersion = $derived(otaStatus.current_version || systemInfo.version || 'Unknown');
 
 	let otaLogs = $state<{ type: string; message: string; timestamp: string }[]>([]);
-	let firmwareInput = $state<HTMLInputElement | null>(null);
-	let littlefsInput = $state<HTMLInputElement | null>(null);
 	let lastLoggedPercent = $state(0);
 
 	const progressPercent = $derived(otaStatus.progress_percent || 0);
@@ -50,8 +49,6 @@
 	}
 
 	const isDisabled = $derived(otaStatus.in_progress || uploading);
-	const canUploadFirmware = $derived(Boolean(firmwareFile && !isDisabled));
-	const canUploadLittleFS = $derived(Boolean(littlefsFile && !isDisabled));
 	const canUploadBoth = $derived(Boolean(firmwareFile && littlefsFile && !isDisabled));
 
 	const activeUploadType = $derived(otaStatus.upload_type || currentUploadType);
@@ -111,50 +108,39 @@
 		}
 	}
 
-	function onFirmwareSelected(event: Event) {
-		const file = (event.target as HTMLInputElement).files?.[0];
-		if (!file) return;
-		if (file.name.toLowerCase().endsWith('.bin')) {
-			firmwareFile = file;
-			firmwareError = '';
-			addLog('info', `Selected firmware: ${file.name} (${formatBytes(file.size)})`);
-		} else {
+	function selectFirmware(file: File): boolean {
+		if (!file.name.toLowerCase().endsWith('.bin')) {
 			firmwareError = 'Please select a .bin firmware file.';
 			addLog('error', 'Please select a .bin firmware file');
-			clearFirmwareInput();
+			return false;
 		}
+		firmwareFile = file;
+		firmwareError = '';
+		addLog('info', `Selected firmware: ${file.name} (${formatBytes(file.size)})`);
+		return true;
 	}
 
-	function onLittlefsSelected(event: Event) {
-		const file = (event.target as HTMLInputElement).files?.[0];
-		if (!file) return;
-		if (file.name.toLowerCase().endsWith('.bin')) {
-			littlefsFile = file;
-			littlefsError = '';
-			addLog('info', `Selected LittleFS: ${file.name} (${formatBytes(file.size)})`);
-		} else {
+	function selectLittlefs(file: File): boolean {
+		if (!file.name.toLowerCase().endsWith('.bin')) {
 			littlefsError = 'Please select a .bin filesystem image.';
 			addLog('error', 'Please select a .bin LittleFS file');
-			clearLittlefsInput();
+			return false;
 		}
+		littlefsFile = file;
+		littlefsError = '';
+		addLog('info', `Selected LittleFS: ${file.name} (${formatBytes(file.size)})`);
+		return true;
 	}
 
-	function clearFirmwareInput() {
-		if (firmwareInput) firmwareInput.value = '';
-	}
-	function clearLittlefsInput() {
-		if (littlefsInput) littlefsInput.value = '';
-	}
 	function clearFirmwareFile() {
 		firmwareFile = null;
 		firmwareError = '';
-		clearFirmwareInput();
 		addLog('info', 'Firmware file cleared');
 	}
+
 	function clearLittlefsFile() {
 		littlefsFile = null;
 		littlefsError = '';
-		clearLittlefsInput();
 		addLog('info', 'LittleFS file cleared');
 	}
 
@@ -326,224 +312,126 @@
 
 <div class="page">
 	<div class="page-head">
-		<div>
-			<h1 class="page-title">Updates</h1>
-			<p class="page-sub">Update firmware and filesystem over-the-air.</p>
-		</div>
+		<h1 class="page-title">Updates</h1>
 	</div>
 
 	<div class="space-y-4">
-		<!-- Device Information -->
-		<div class="panel panel-pad space-y-4">
-			<div>
-				<h2 class="panel-title">Device Information</h2>
-				<p class="panel-sub">Current firmware and partition status</p>
+		<section class="panel panel-pad" aria-label="Device information">
+			<div class="flex flex-wrap items-center gap-x-5 gap-y-2">
+				<span class="text-sm">Firmware <strong class="ml-1 font-mono">{currentVersion}</strong></span>
+				<span class="text-xs text-muted">{getChipModelString(chipModel)}</span>
+				<details class="disclosure ml-auto border-t-0">
+					<summary class="!min-h-0 !py-1 text-xs font-normal text-muted">Partitions</summary>
+					<div class="disclosure-body flex flex-wrap gap-x-5 gap-y-1 text-xs">
+						<span>
+							<span class="text-muted">Running</span>
+							<span class="ml-1 font-mono">{otaStatus.running_partition || 'Unknown'}</span>
+						</span>
+						<span>
+							<span class="text-muted">Next</span>
+							<span class="ml-1 font-mono">{otaStatus.next_update_partition || 'Unknown'}</span>
+						</span>
+					</div>
+				</details>
 			</div>
-			<div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-				<div class="subpanel">
-					<div class="mb-1 text-[11.5px] text-muted">Current Version</div>
-					<div class="text-sm font-medium">{currentVersion}</div>
-				</div>
-				<div class="subpanel">
-					<div class="mb-1 text-[11.5px] text-muted">Chip Model</div>
-					<div class="text-sm font-medium">{getChipModelString(chipModel)}</div>
-				</div>
-				<div class="subpanel">
-					<div class="mb-1 text-[11.5px] text-muted">Running Partition</div>
-					<div class="text-sm font-medium">{otaStatus.running_partition || 'Unknown'}</div>
-				</div>
-				<div class="subpanel">
-					<div class="mb-1 text-[11.5px] text-muted">Update Partition</div>
-					<div class="text-sm font-medium">{otaStatus.next_update_partition || 'Unknown'}</div>
-				</div>
-			</div>
-		</div>
+		</section>
 
-		<!-- Upload Section -->
 		<div class="grid gap-4 lg:grid-cols-2">
-			<div class="panel panel-pad space-y-4">
-				<div>
-					<h2 class="panel-title">Firmware</h2>
-					<p class="panel-sub">Compiled firmware binary; board restarts after upload.</p>
-				</div>
-				<div class="field">
-					<label class="field-label" for="firmware-input">Firmware File (.bin)</label>
-					<input
-						id="firmware-input"
-						bind:this={firmwareInput}
-						type="file"
-						accept=".bin"
-						onchange={onFirmwareSelected}
-						disabled={isDisabled}
-						class="input file:text-xs"
-						aria-invalid={firmwareError ? 'true' : undefined}
-						aria-describedby={firmwareError ? 'firmware-error' : 'firmware-help'}
-					/>
-					{#if firmwareError}
-						<span id="firmware-error" class="field-help text-bad" role="alert">{firmwareError}</span>
-					{:else}
-						<span id="firmware-help" class="field-help">Select compiled firmware binary (.bin).</span>
-					{/if}
-				</div>
-				{#if firmwareFile}
-					<div class="subpanel flex items-center justify-between gap-2">
-						<div class="min-w-0">
-							<div class="truncate text-sm font-medium">{firmwareFile.name}</div>
-							<div class="text-xs text-muted">{formatBytes(firmwareFile.size)}</div>
-						</div>
-						<button
-							type="button"
-							onclick={clearFirmwareFile}
-							disabled={isDisabled}
-							class="btn btn-ghost btn-sm btn-square shrink-0"
-							aria-label="Clear firmware file"
-						>
-							<Icon name="x" size={15} />
-						</button>
-					</div>
-				{/if}
-				<button
-					type="button"
-					onclick={() => uploadFirmware()}
-					disabled={!canUploadFirmware}
-					class="btn btn-sm btn-block {firmwareFile && littlefsFile ? 'btn-outline' : 'btn-primary'}"
-				>
-					{#if uploading && currentUploadType === 'firmware'}
-						<span class="loading-spinner loading-xs"></span>
-					{:else}
-						<Icon name="upload" size={15} />
-					{/if}
-					{uploading && currentUploadType === 'firmware' ? 'Uploading...' : 'Upload Firmware'}
-				</button>
-			</div>
-
-			<div class="panel panel-pad space-y-4">
-				<div>
-					<h2 class="panel-title">Filesystem</h2>
-					<p class="panel-sub">Upload a LittleFS image; the board restarts after upload.</p>
-				</div>
-				<div class="field">
-					<label class="field-label" for="littlefs-input">LittleFS File (.bin)</label>
-					<input
-						id="littlefs-input"
-						bind:this={littlefsInput}
-						type="file"
-						accept=".bin"
-						onchange={onLittlefsSelected}
-						disabled={isDisabled}
-						class="input file:text-xs"
-						aria-invalid={littlefsError ? 'true' : undefined}
-						aria-describedby={littlefsError ? 'littlefs-error' : 'littlefs-help'}
-					/>
-					{#if littlefsError}
-						<span id="littlefs-error" class="field-help text-bad" role="alert">{littlefsError}</span>
-					{:else}
-						<span id="littlefs-help" class="field-help">Select filesystem binary (.bin).</span>
-					{/if}
-				</div>
-				{#if littlefsFile}
-					<div class="subpanel flex items-center justify-between gap-2">
-						<div class="min-w-0">
-							<div class="truncate text-sm font-medium">{littlefsFile.name}</div>
-							<div class="text-xs text-muted">{formatBytes(littlefsFile.size)}</div>
-						</div>
-						<button
-							type="button"
-							onclick={clearLittlefsFile}
-							disabled={isDisabled}
-							class="btn btn-ghost btn-sm btn-square shrink-0"
-							aria-label="Clear LittleFS file"
-						>
-							<Icon name="x" size={15} />
-						</button>
-					</div>
-				{/if}
-				<button
-					type="button"
-					onclick={() => uploadLittleFS(false, false, true)}
-					disabled={!canUploadLittleFS}
-					class="btn btn-sm btn-block {firmwareFile && littlefsFile ? 'btn-outline' : 'btn-primary'}"
-				>
-					{#if uploading && currentUploadType === 'littlefs'}
-						<span class="loading-spinner loading-xs"></span>
-					{:else}
-						<Icon name="upload" size={15} />
-					{/if}
-					{uploading && currentUploadType === 'littlefs' ? 'Uploading...' : 'Upload LittleFS'}
-				</button>
-			</div>
+			<UploadTarget
+				name="firmware"
+				title="Firmware"
+				placeholder="Select firmware (.bin)"
+				file={firmwareFile}
+				error={firmwareError}
+				disabled={isDisabled}
+				uploading={uploading && currentUploadType === 'firmware'}
+				idleLabel="Upload firmware"
+				uploadClass={firmwareFile && littlefsFile ? 'btn-outline' : 'btn-primary'}
+				onFile={selectFirmware}
+				onClear={clearFirmwareFile}
+				onUpload={() => uploadFirmware()}
+			/>
+			<UploadTarget
+				name="littlefs"
+				title="Filesystem"
+				placeholder="Select LittleFS image (.bin)"
+				file={littlefsFile}
+				error={littlefsError}
+				disabled={isDisabled}
+				uploading={uploading && currentUploadType === 'littlefs'}
+				idleLabel="Upload LittleFS"
+				uploadClass={firmwareFile && littlefsFile ? 'btn-outline' : 'btn-primary'}
+				onFile={selectLittlefs}
+				onClear={clearLittlefsFile}
+				onUpload={() => uploadLittleFS(false, false, true)}
+			/>
 		</div>
 
-		<!-- Upload Both Button (Full Width) -->
 		{#if firmwareFile && littlefsFile}
-			<button type="button" onclick={uploadBoth} disabled={!canUploadBoth} class="btn btn-primary btn-block">
+			<button type="button" onclick={uploadBoth} disabled={!canUploadBoth} class="btn btn-primary btn-lg btn-block">
 				{#if uploading && sequentialUpload}
 					<span class="loading-spinner loading-xs"></span>
 				{:else}
-					<Icon name="upload" size={16} />
+					<Icon name="upload" size={18} />
 				{/if}
-				{uploading && sequentialUpload ? uploadStepText : 'Upload Both'}
+				{uploading && sequentialUpload ? uploadStepText : 'Upload both'}
 			</button>
 		{/if}
 
-		<!-- Progress Bar -->
 		{#if isDisabled}
 			<div class="panel panel-pad space-y-2" role="status" aria-live="polite">
 				<div class="flex justify-between text-sm">
-					<span class="font-medium">{currentUploadStep} Progress</span>
-					<span>{Math.round(progressPercent)}%</span>
+					<span class="font-medium">{currentUploadStep} upload</span>
+					<span class="font-mono">{Math.round(progressPercent)}%</span>
 				</div>
 				<progress class="h-2 w-full" value={progressPercent} max="100"></progress>
-				<div class="text-center text-xs text-muted">
+				<div class="text-xs text-muted">
 					{formatBytes(currentBytes)} / {formatBytes(totalBytes)}
 				</div>
 			</div>
 		{/if}
 
-		<!-- Error Alert -->
 		{#if otaStatus.error}
 			<div class="alert alert-error" role="alert">
 				<div>
-					<h2 class="font-semibold">Upload Error</h2>
+					<strong class="text-sm">Upload error</strong>
 					<div class="text-xs">{otaStatus.error}</div>
 				</div>
 			</div>
 		{/if}
 
-		<!-- Upload Log -->
-		<div class="panel panel-pad space-y-3">
-			<h2 class="panel-title">Upload Log</h2>
-			{#if otaLogs.length === 0}
-				<div class="py-8 text-center text-sm text-muted">No log entries yet</div>
-			{:else}
-				<div class="max-h-60 space-y-2 overflow-y-auto">
+		{#if otaLogs.length > 0}
+			<details class="disclosure panel px-4">
+				<summary>
+					Upload log
+					<span class="ml-auto text-xs font-normal text-muted">{otaLogs.length} entries</span>
+				</summary>
+				<div class="disclosure-body max-h-64 overflow-y-auto">
 					{#each otaLogs as log, i (i)}
-						<div class="subpanel">
-							<div class="flex items-start justify-between gap-2">
-								<div class="min-w-0 flex-1">
-									<div
-										class="text-sm font-medium"
-										class:text-ok={log.type === 'success'}
-										class:text-bad={log.type === 'error'}
-										class:text-info={log.type === 'info'}
-									>
-										{log.message}
-									</div>
-									<div class="mt-1 text-[11.5px] text-muted">{log.timestamp}</div>
-								</div>
-								<span
-									class="badge shrink-0"
-									class:badge-success={log.type === 'success'}
-									class:badge-error={log.type === 'error'}
-									class:badge-info={log.type === 'info'}
+						<div class="flex items-start justify-between gap-3 border-t border-line py-2 text-xs first:border-t-0">
+							<div class="min-w-0 flex-1">
+								<div
+									class="break-words"
+									class:text-ok={log.type === 'success'}
+									class:text-bad={log.type === 'error'}
+									class:text-info={log.type === 'info'}
 								>
-									{log.type}
-								</span>
+									{log.message}
+								</div>
+								<div class="mt-0.5 text-[11px] text-muted">{log.timestamp}</div>
 							</div>
+							<span
+								class="badge shrink-0"
+								class:badge-success={log.type === 'success'}
+								class:badge-error={log.type === 'error'}
+								class:badge-info={log.type === 'info'}
+							>
+								{log.type}
+							</span>
 						</div>
 					{/each}
 				</div>
-			{/if}
-		</div>
+			</details>
+		{/if}
 	</div>
 </div>
