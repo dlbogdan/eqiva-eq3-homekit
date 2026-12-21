@@ -1158,7 +1158,12 @@ void setup() {
   // handlers all run there (sdkconfig.defaults). So it stays shallow: two atomics
   // and nothing else. The reason code is not logged from here - HomeKitLock.cpp's
   // own `Wi-Fi disconnected: %u (%s)` line already carries it, at warning level.
-  WiFi.onEvent([](arduino_event_t *event) {
+  WiFi.onEvent([](arduino_event_t *) {
+    // Re-assert after HomeSpan/WiFi.begin in case the stack re-applied its default.
+    const esp_err_t psErr = esp_wifi_set_ps(WIFI_PS_NONE);
+    if (psErr != ESP_OK) {
+      ESP_LOGW("Main", "Could not enforce WIFI_PS_NONE: %s", esp_err_to_name(psErr));
+    }
     s_staUp.store(true);
     s_staDownSince.store(0);
   }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
@@ -1174,6 +1179,18 @@ void setup() {
   if (!miscConfig.ethernetEnabled && !WiFi.isConnected()) {
     s_staDownSince.store(now_ms());
   }
+  // Arduino defaults to WIFI_PS_MIN_MODEM; its DTIM sleep adds 100-600 ms latency
+  // spikes and drops frames on the classic board's small TCP buffers while serving
+  // the web UI. This board is mains-powered, so keep the station radio awake.
+  if (!WiFi.setSleep(false)) {
+    ESP_LOGW(TAG, "Could not disable Wi-Fi modem sleep");
+  }
+  // Arduino's WiFi defaults override the sdkconfig TX/RX buffer counts (dynamic
+  // TX=32, RX=32) unless this is set, letting one asset transfer allocate 32 x
+  // ~1.6 KB TX buffers from the internal heap and drop the board to ~8 KB free
+  // (measured while downloading the 105 KB UI bundle). Use the bounded static
+  // buffer layout from sdkconfig for both the LAN station and the setup AP.
+  WiFi.useStaticBuffers(true);
   hardwareManager->begin();
   homekitLock->begin();
   lockManager->begin();

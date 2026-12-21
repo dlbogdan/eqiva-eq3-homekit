@@ -27,13 +27,19 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="with_ota_4mb.csv"
 # and the 2026-12-09 measurement of one attached client moved its low water by 3.1 KB.
 CONFIG_EQIVA_SERVE_WS_ROUTE=y
 
-# Classic-board RAM budget during browser page loads. Dynamic WiFi TX buffers are
-# ~1.5 KB each and are allocated from the tight 8-bit internal heap; lwIP TCP
-# buffers add per-connection pressure. A multi-connection UI load otherwise
-# exhausted the default heap (hundreds of failed TX allocations and stalls).
-CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=2
-CONFIG_LWIP_TCP_SND_BUF_DEFAULT=3072
-CONFIG_LWIP_TCP_WND_DEFAULT=3072
-CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=4
-CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=2
-CONFIG_ESP_WIFI_RX_BA_WIN=2
+# Classic-board network buffers. Arduino's WiFi stack ignored these counts and
+# forced 32 dynamic TX + 32 dynamic RX buffers unless useStaticBuffers(true) is
+# called (main/main.cpp does). A 105 KB asset transfer then allocated ~32 x 1.6 KB
+# TX buffers from internal heap mid-transfer, dropping free heap from ~69 KB to
+# ~8 KB and taking ping/TCP/WiFi down with it. Static buffers are allocated once
+# at WiFi start and never breach this budget; 16 TX / 6 RX at ~1.6 KB each
+# covers one 8-MSS TCP stream plus ping/ACK/WebSocket traffic (8 TX buffers was
+# too tight: free slots vanished under sustained downloads). Dynamic RX stays
+# bounded as well. TCP send buffer holds 8 MSS (11.5 KB) with a 4-MSS window.
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER=y
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_RX_BA_WIN=4
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=11520
+CONFIG_LWIP_TCP_WND_DEFAULT=5760

@@ -20,6 +20,7 @@
 #include "AccessCodeManager.hpp"
 #include "KeypadManager.hpp"
 #include "esp_mac.h"
+#include "esp_wifi.h"
 #include "hal/spi_types.h"
 #include "utils.hpp"
 #include "SharedLed.hpp"
@@ -225,20 +226,36 @@ void HomeKitLock::begin() {
     homeSpan.setHostNameSuffix("");
     initializeETH();
 
-#ifdef CONFIG_EQIVA_WIFI_TX_POWER_15_DBM
-    homeSpan.setWifiBegin([](const char* ssid, const char* password) {
+    homeSpan.setWifiBegin([](const char *ssid, const char *password) {
         if (!WiFi.STA.begin()) {
             return;
         }
+#if defined(CONFIG_IDF_TARGET_ESP32)
+        // The bench AP is HT20; Arduino leaves the station bandwidth at HT40.
+        // Match the AP so 11n rates are negotiated as HT20 instead of retrying
+        // 40 MHz frames on a 20 MHz channel.
+        const esp_err_t bwErr = esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
+        if (bwErr != ESP_OK) {
+            ESP_LOGW(TAG, "Could not set station bandwidth to HT20: %s", esp_err_to_name(bwErr));
+        }
+        // The default 19.5 dBm and even 15 dBm eventually stalled all TX under
+        // sustained transfers on this classic board at RSSI ~-60 dBm. 11 dBm
+        // leaves ample link margin while keeping the PA and supply rail stable.
+        const esp_err_t txErr = esp_wifi_set_max_tx_power(44);
+        if (txErr != ESP_OK) {
+            ESP_LOGW(TAG, "Could not limit station TX power to 11 dBm: %s", esp_err_to_name(txErr));
+        }
+#endif
+#ifdef CONFIG_EQIVA_WIFI_TX_POWER_15_DBM
         if (!WiFi.setTxPower(WIFI_POWER_15dBm)) {
             ESP_LOGW(TAG, "Could not apply 15 dBm Wi-Fi transmit power limit");
         } else {
             ESP_LOGI(TAG, "Station Wi-Fi TX limit: %d quarter-dBm", static_cast<int>(WiFi.getTxPower()));
         }
         WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+#endif
         WiFi.STA.connect(ssid, password);
     });
-#endif
 
     WiFi.onEvent([](arduino_event_t *event) {
         const auto reason = static_cast<wifi_err_reason_t>(event->event_info.wifi_sta_disconnected.reason);

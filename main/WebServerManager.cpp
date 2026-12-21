@@ -64,7 +64,9 @@
 #include <cstring>
 #include <dirent.h>
 #include <esp_app_desc.h>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <esp_tls_crypto.h>
 #include <stdbool.h>
 #include <string>
@@ -1401,16 +1403,28 @@ esp_err_t WebServerManager::handleStaticFiles(httpd_req_t *req) {
   if (use_compressed)
     httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
 
-  char buffer[4096];
+  // Keep the transfer buffer off the already-tight 8 KB httpd task stack (the
+  // task can otherwise reach single-digit bytes of stack left during a
+  // classic-board asset load). 8 KB chunks keep the number of HTTP chunk
+  // headers/CRLFs and TCP round trips low on the slow bench link. Heap is
+  // released as soon as the file is closed.
+  constexpr size_t kStaticFileChunkBytes = 8192;
+  auto buffer = std::unique_ptr<char[]>(new (std::nothrow) char[kStaticFileChunkBytes]);
+  if (!buffer) {
+    file.close();
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
 
   size_t bytes_read;
   esp_err_t err = ESP_OK;
-  while ((bytes_read = file.read((uint8_t*)buffer, sizeof(buffer))) > 0) {
-      err = httpd_resp_send_chunk(req, buffer, bytes_read);
+  while ((bytes_read = file.read((uint8_t*)buffer.get(), kStaticFileChunkBytes)) > 0) {
+      err = httpd_resp_send_chunk(req, buffer.get(), bytes_read);
       if (err != ESP_OK) break;
   }
 
   file.close();
+  buffer.reset();
   if (err != ESP_OK) {
       // Headers (and possibly part of this chunk) are already on the wire.
       // Return the error so httpd closes the incomplete response immediately.
@@ -4726,6 +4740,11 @@ esp_err_t WebServerManager::handleEqivaStatus(httpd_req_t *req) {
     out.fieldUInt("verifiedAgeMs", static_cast<unsigned long>(snap.verifiedAgeMs));
   }
   out.fieldUInt("pollIntervalSec", static_cast<unsigned long>(snap.pollIntervalSec));
+  wifi_ps_type_t wifiPs = WIFI_PS_NONE;
+  if (esp_wifi_get_ps(&wifiPs) == ESP_OK) {
+    out.fieldInt("wifiPs", static_cast<long>(wifiPs));
+  }
+  out.fieldInt("wifiTxPower", static_cast<long>(WiFi.getTxPower()));
   out.fieldBool("autoActuation", snap.autoActuation);
   out.fieldBool("persistentLink", snap.persistentLink);
   out.fieldString("cccdMode",
