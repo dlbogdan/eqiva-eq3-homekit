@@ -75,13 +75,17 @@ HomeKitLock::HomeKitLock(std::function<void(int)> &conn_cb, LockManager& lockMan
           }
           break;
           case HomekitEventType::BATTERY_LOW_REPORT:{
-              // The lock's own bit, from a real read of the hardware. Deliberately not
-              // routed to BatteryLevel: this wire carries no percentage, and a number
-              // Home app would trust is exactly what cannot be known here.
+              // The lock's own bit, from a real read of the hardware. The wire has no
+              // percentage, but Home app still shows BatteryLevel next to the warning,
+              // so drop it to the configured low threshold while the flag is set and
+              // restore the placeholder 100 when it clears.
               EventValueChanged s = alpaca::deserialize<EventValueChanged>(hk_event.data, ec);
               if(ec) { ESP_LOGE(TAG, "Failed to deserialize EventValueChanged event: %s", ec.message().c_str()); return; }
-              updateBatteryStatus(m_batteryLevel ? m_batteryLevel->getVal() : 0, s.newValue != 0);
-              ESP_LOGI(TAG, "StatusLowBattery -> %d (the lock said so)", s.newValue != 0 ? 1 : 0);
+              const bool low = s.newValue != 0;
+              const uint8_t level = low ? m_batteryLowLevel : 100;
+              updateBatteryStatus(level, low);
+              ESP_LOGI(TAG, "StatusLowBattery -> %d, BatteryLevel -> %u (the lock said so)",
+                       low ? 1 : 0, unsigned(level));
           }
           break;
       default:
@@ -167,6 +171,9 @@ void HomeKitLock::begin() {
         updateLockState(s.currentState, m_lockManager.effectiveTarget(s.targetState));
     });
     const auto miscConfig = m_configManager.snapshot<espConfig::misc_config_t>();
+    m_batteryLowLevel = miscConfig.btrLowStatusThreshold == 0 || miscConfig.btrLowStatusThreshold > 100
+                            ? 10
+                            : miscConfig.btrLowStatusThreshold;
     const auto& app_version = esp_app_get_description()->version;
     ESP_LOGI(TAG, "Starting HomeSpan setup...");
 

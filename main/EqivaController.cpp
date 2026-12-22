@@ -657,8 +657,8 @@ bool EqivaController::scheduleFollowUp(const Job &job, uint8_t tries, bool owns_
  *
  * The eqiva wire carries one low-battery bit and no percentage
  * (`docs/eqiva/PROTOCOL_NOTES.md`, "Wire facts used by the implementation"). So this
- * feeds `StatusLowBattery` and stops there: inventing a `BatteryLevel` number would
- * put a figure in front of Home app that nobody measured.
+ * reports the edge for `StatusLowBattery`; HomeKitLock pairs it with a low
+ * `BatteryLevel` while the bit is set so Home app shows a coherent reading.
  *
  * HomeKit is the only consumer that gets told, because it is the one surface with a
  * characteristic for this. Home Assistant hears the same flag on MQTT, from the lock

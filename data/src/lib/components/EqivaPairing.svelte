@@ -298,16 +298,6 @@
 			<span class="min-w-0">{message}</span>
 		</div>
 	{/if}
-
-	{#if status && status.lastJob.stage !== 'none'}
-		<details class="disclosure mt-1">
-			<summary class="!min-h-0 !py-2 text-xs font-medium text-muted">Pairing diagnostics</summary>
-			<div class="disclosure-body font-mono text-xs leading-relaxed text-muted break-all">
-				last job: {status.lastJob.stage}/{status.lastJob.error} &middot; {status.lastJob.timingsMs.total} ms
-				{status.lastJob.bleRssi !== undefined ? `· ${status.lastJob.bleRssi} dBm` : ''}
-			</div>
-		</details>
-	{/if}
 {/snippet}
 
 {#if statusError && !status}

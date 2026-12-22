@@ -358,62 +358,61 @@
 	{/if}
 
 	{#if !compact}
-		<details class="disclosure mt-3">
-			<summary>Diagnostics</summary>
-			<div class="disclosure-body space-y-2 text-xs leading-relaxed text-muted">
-				<p>
-					{#if status}
-						registered {status.registered ? 'yes' : 'no'} · credential
-						{status.credentialConfirmed ? 'confirmed' : status.pendingPairing ? 'pending' : 'none'}
-						{#if status.address}· lock {status.address}{/if}
-						{#if status.userId !== undefined}· user {status.userId}{/if}
-						· jobs {status.counters.jobsRun} run / {status.counters.jobsFailed} failed
-						{#if status.counters.jobsDropped}/ {status.counters.jobsDropped} dropped{/if}
-						{#if status.counters.commandsSent !== undefined}
-							· since boot: {status.counters.commandsSent} COMMAND {status.counters.commandsSent === 1
-								? 'write'
-								: 'writes'}
-							/ {status.counters.writesSkipped ?? 0} skipped by a fresh read
-						{/if}
-						{#if status.requestSeq}
-							· request #{status.requestSeq} outstanding{#if status.lastFinishedRequest}
-								, last was #{status.lastFinishedRequest}: {status.lastRequestVerdict ?? 'unknown'}{/if}
-						{:else if status.lastFinishedRequest}
-							· last request #{status.lastFinishedRequest}: {status.lastRequestVerdict ?? 'unknown'}
-						{/if}
-						· Bluetooth {status.linkUp ? 'linked' : 'idle'}
-					{:else}
-						Reading the board…
+		<div class="mt-4 space-y-2 border-t border-line pt-3 text-xs leading-relaxed text-muted">
+			<h3 class="text-sm font-semibold text-base-content">Diagnostics</h3>
+			<p>
+				{#if status}
+					registered {status.registered ? 'yes' : 'no'} · credential
+					{status.credentialConfirmed ? 'confirmed' : status.pendingPairing ? 'pending' : 'none'}
+					{#if status.address}· lock {status.address}{/if}
+					{#if status.userId !== undefined}· user {status.userId}{/if}
+					· jobs {status.counters.jobsRun} run / {status.counters.jobsFailed} failed
+					{#if status.counters.jobsDropped}/ {status.counters.jobsDropped} dropped{/if}
+					{#if status.counters.commandsSent !== undefined}
+						· since boot: {status.counters.commandsSent} COMMAND {status.counters.commandsSent === 1
+							? 'write'
+							: 'writes'}
+						/ {status.counters.writesSkipped ?? 0} skipped by a fresh read
 					{/if}
-				</p>
+					{#if status.requestSeq}
+						· request #{status.requestSeq} outstanding{#if status.lastFinishedRequest}
+							, last was #{status.lastFinishedRequest}: {status.lastRequestVerdict ?? 'unknown'}{/if}
+					{:else if status.lastFinishedRequest}
+						· last request #{status.lastFinishedRequest}: {status.lastRequestVerdict ?? 'unknown'}
+					{/if}
+					· Bluetooth {status.linkUp ? 'linked' : 'idle'}
+				{:else}
+					Reading the board…
+				{/if}
+			</p>
 
-				{#if receipt}
-					<p>{receiptLine(receipt)}</p>
-				{/if}
-				{#if lastJob?.stage}
-					<p>
-						last session: {lastJob.stage}
-						· lock said {wireName(lastJob.lockStatus)}
-						· {lastJob.commandSent
-							? 'command sent'
-							: lastJob.writeSkipped
-								? 'write skipped: the bolt was already there'
-								: 'read only'}
-						· {lastJob.motionSeen ? 'motion seen' : 'no motion'}
-						{#if fault}· {explainEqivaError(fault)}{/if}
-						{#if lastJob.bleRssi !== undefined}· BLE {lastJob.bleRssi} dBm{/if}
-					</p>
-				{/if}
-				{#if status?.followUpInMs}
-					<p>
-						the board will {status.followUpDecides === false
-							? 'read the lock again'
-							: 'read and decide again for the request it never wrote'} in {Math.ceil(
-							status.followUpInMs / 1000
-						)} s
-					</p>
-				{/if}
-			</div>
-		</details>
+			{#if receipt}
+				<p>{receiptLine(receipt)}</p>
+			{/if}
+			{#if lastJob?.stage}
+				<p>
+					last session: {lastJob.stage}
+					· lock said {wireName(lastJob.lockStatus)}
+					· {lastJob.commandSent
+						? 'command sent'
+						: lastJob.writeSkipped
+							? 'write skipped: the bolt was already there'
+							: 'read only'}
+					· {lastJob.motionSeen ? 'motion seen' : 'no motion'}
+					· {lastJob.timingsMs.total} ms
+					{#if fault}· {explainEqivaError(fault)}{/if}
+					{#if lastJob.bleRssi !== undefined}· BLE {lastJob.bleRssi} dBm{/if}
+				</p>
+			{/if}
+			{#if status?.followUpInMs}
+				<p>
+					the board will {status.followUpDecides === false
+						? 'read the lock again'
+						: 'read and decide again for the request it never wrote'} in {Math.ceil(
+						status.followUpInMs / 1000
+					)} s
+				</p>
+			{/if}
+		</div>
 	{/if}
 </section>

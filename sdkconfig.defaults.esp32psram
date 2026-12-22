@@ -1,0 +1,27 @@
+# Experimental classic-ESP32 profile with external PSRAM enabled.
+#
+# Target board for the first trial: GroundStudio Carbon D4 at 10.9.30.90
+# (ESP32-PICO-D4 SiP, 4 MB embedded flash, 8 MB external SPI PSRAM, LY68L6400).
+# This layer is intentionally separate from `pico32` while the trial runs; the
+# classic target layer still supplies the 4 MB partition table and Wi-Fi stack
+# settings, and the PSRAM policy below mirrors sdkconfig.defaults.esp32s3.
+
+# Match the known-good classic board setup: its flash runs at 40 MHz.
+CONFIG_ESPTOOLPY_FLASHFREQ_40M=y
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_QUAD=y
+CONFIG_SPIRAM_SPEED_40M=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
+
+# The PSRAM cache workaround pulls extra libc/log code into the classic image.
+# These cuts are experiment-only to fit the 4 MB board's 1,900,544 B slot:
+# let the main component follow the shared log level instead of its DEBUG
+# override, and drop the error-name string table.
+CONFIG_LOG_DEFAULT_LEVEL_ERROR=y
+# CONFIG_EQIVA_MAIN_LOG_LEVEL_DEBUG is not set
+CONFIG_ESP_ERR_TO_NAME_LOOKUP=n

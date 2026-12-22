@@ -8,6 +8,14 @@ menu "Arduino subsystem serial logging"
     default y
 endmenu
 
+config EQIVA_MAIN_LOG_LEVEL_DEBUG
+  bool "Compile the main component's logs at DEBUG level"
+  default y
+  help
+    Keep the main component's development diagnostics (LOG_LOCAL_LEVEL=DEBUG).
+    Turn this off for a space-constrained experiment build where the shared
+    CONFIG_LOG_DEFAULT_LEVEL should apply to the main component too.
+
 config EQIVA_SERVE_WS_ROUTE
   bool "Serve the /ws log, OTA and status WebSocket route"
   default n

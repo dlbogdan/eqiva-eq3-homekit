@@ -27,13 +27,13 @@
 #                                      the fitted-hardware feature switches
 
 eq3_profiles() {
-  echo "pico32 tinys3 pros3"
+  echo "pico32 tinys3 pros3 esp32psram"
 }
 
 # usage: eq3_profile_target <profile>
 eq3_profile_target() {
   case $1 in
-    pico32) echo esp32 ;;
+    pico32|esp32psram) echo esp32 ;;
     tinys3|pros3) echo esp32s3 ;;
     *) return 1 ;;
   esac
@@ -46,6 +46,7 @@ eq3_profile_target() {
 eq3_profile_layers() {
   case $1 in
     pico32) echo "sdkconfig.defaults;sdkconfig.defaults.esp32" ;;
+    esp32psram) echo "sdkconfig.defaults;sdkconfig.defaults.esp32;sdkconfig.defaults.esp32psram" ;;
     tinys3) echo "sdkconfig.defaults;sdkconfig.defaults.esp32s3;sdkconfig.defaults.tinys3" ;;
     pros3)  echo "sdkconfig.defaults;sdkconfig.defaults.esp32s3;sdkconfig.defaults.pros3" ;;
     *) return 1 ;;

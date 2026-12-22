@@ -35,7 +35,9 @@ if(NOT DEFINED ENV{CI})
 else()
   littlefs_create_partition_image(spiffs ../data/dist FLASH_IN_PROJECT)
 endif()
-target_compile_definitions(${COMPONENT_LIB} PRIVATE "-DLOG_LOCAL_LEVEL=ESP_LOG_DEBUG")
+if(CONFIG_EQIVA_MAIN_LOG_LEVEL_DEBUG)
+  target_compile_definitions(${COMPONENT_LIB} PRIVATE "-DLOG_LOCAL_LEVEL=ESP_LOG_DEBUG")
+endif()
 target_compile_definitions(${COMPONENT_LIB} PRIVATE "-DMSGPACK_ZONE_CHUNK_SIZE=1024")
 # Typical access-code records fit in 256 bytes. Larger credential sets grow
 # geometrically as before instead of every save starting with an 8 KiB allocation.

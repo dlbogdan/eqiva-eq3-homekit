@@ -56,6 +56,7 @@ public:
    */
   void end();
   bool basicAuth(httpd_req_t* req);
+  bool sessionCookieMatches(httpd_req_t* req) const;
   void setMqttManager(MqttManager *mqttManager) { m_mqttManager = mqttManager; }
   void setNfcManager(NfcManager *nfcManager) { m_nfcManager = nfcManager; }
   void setEqivaController(EqivaController *controller) { m_eqivaController = controller; }

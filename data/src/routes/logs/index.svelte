@@ -1,7 +1,1 @@
-<script lang="ts">
-	import LogViewer from '$lib/components/LogViewer.svelte';
-
-</script>
-
-<LogViewer />
-
+<p class="p-6 text-sm text-muted">Redirecting…</p>

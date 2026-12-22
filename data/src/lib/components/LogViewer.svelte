@@ -282,11 +282,7 @@
 	});
 </script>
 
-<div class="mx-auto flex h-full w-full max-w-[1120px] flex-col px-4 pb-4 pt-5 text-base-content sm:px-8 sm:pt-7">
-	<div class="page-head !mb-3">
-		<h1 class="page-title">Logs</h1>
-	</div>
-
+<div class="flex h-[min(70vh,760px)] min-h-[380px] w-full flex-col text-base-content">
 	<!-- Toolbar -->
 	<div class="panel mb-3 space-y-2.5 p-3">
 		<div class="flex items-center gap-2">

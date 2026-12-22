@@ -23,7 +23,9 @@
  *    to come back from its restart with its web server listening. The order and the
  *    duration of those are not knowable in advance (measured: 7-10 s for the roam on
  *    the bench).
- * 4. On the first 204, move to the board's address.
+ * 4. On the first 204, move to the board's lock page (`/eqiva`). That is the
+ *    first thing a person does after Wi-Fi setup, and it is why the dashboard no
+ *    longer has to redirect unregistered boards away from `/`.
  *
  * The dependencies are passed in so the sequence can be run against a stubbed fetch on
  * the host: it is the part of the flow where a wrong assumption ends a person's network
@@ -59,6 +61,12 @@ export const READY_POLL_LIMIT = 30;
 export const READY_POLL_TIMEOUT_MS = 2500;
 export const READY_POLL_INTERVAL_MS = 1000;
 
+/** The page onboarding lands on, once the board answers on the home network. */
+export function lockPageUrl(boardUrl: string): string {
+  const base = boardUrl.endsWith('/') ? boardUrl : `${boardUrl}/`;
+  return `${base}eqiva`;
+}
+
 export async function runSetupHandoff(hooks: HandoffHooks): Promise<HandoffOutcome> {
   const outcome: HandoffOutcome = { phase: 'finishing', boardUrl: '', message: '', polls: 0 };
 
@@ -83,7 +91,9 @@ export async function runSetupHandoff(hooks: HandoffHooks): Promise<HandoffOutco
   outcome.boardUrl = boardUrl;
   outcome.phase = 'waiting';
   hooks.onPhase?.('waiting', boardUrl);
-  const readyUrl = `${boardUrl.endsWith('/') ? boardUrl : `${boardUrl}/`}setup/ready`;
+  const base = boardUrl.endsWith('/') ? boardUrl : `${boardUrl}/`;
+  const readyUrl = `${base}setup/ready`;
+  const landingUrl = lockPageUrl(boardUrl);
 
   for (let attempt = 1; attempt <= READY_POLL_LIMIT; attempt += 1) {
     outcome.polls = attempt;
@@ -96,7 +106,7 @@ export async function runSetupHandoff(hooks: HandoffHooks): Promise<HandoffOutco
         signal: AbortSignal.timeout(READY_POLL_TIMEOUT_MS),
       });
       if (probe.status === 204) {
-        hooks.navigate(boardUrl);
+        hooks.navigate(landingUrl);
         return outcome;
       }
     } catch {

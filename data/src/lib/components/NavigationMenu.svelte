@@ -41,7 +41,7 @@
 			items: [
 				{ href: '/system', label: 'Settings', icon: 'settings' },
 				{ href: '/ota', label: 'Updates', icon: 'update' },
-				{ href: '/logs', label: 'Logs', icon: 'logs' }
+				{ href: '/debug', label: 'Debug', icon: 'logs' }
 			]
 		}
 	] as const;

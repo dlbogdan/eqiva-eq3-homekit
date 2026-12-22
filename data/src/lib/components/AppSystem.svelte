@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { factoryReset, rebootDevice, resetWifi, saveConfig, startConfigAP } from '$lib/services/api';
+	import { factoryReset, rebootDevice, resetWifi, saveConfig } from '$lib/services/api';
 	import { CertificateType, type MiscConfig } from '$lib/types/api';
 	import { deviceIdentifier, MAX_DEVICE_NAME_LENGTH, trimDeviceName } from '$lib/utils/deviceName';
 	import { diff } from '$lib/utils/objDiff';
@@ -61,22 +61,6 @@
 
 	function resetForm() {
 		config = $state.snapshot(baseline);
-	}
-
-	async function startAP() {
-		if (busyAction) return;
-		const ok = await confirm({
-			title: 'Start setup access point?',
-			message: 'This raises the setup access point and drops the current Wi-Fi connection.',
-			confirmLabel: 'Start AP'
-		});
-		if (!ok) return;
-		busyAction = 'ap';
-		try {
-			await startConfigAP();
-		} finally {
-			busyAction = '';
-		}
 	}
 
 	async function forgetWifi() {
@@ -237,29 +221,6 @@
 						{/if}
 					</section>
 
-					<section class="panel panel-pad flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-						<h2 class="panel-title">Wi-Fi actions</h2>
-						<div class="flex flex-wrap gap-2">
-							<button
-								type="button"
-								class="btn btn-sm"
-								disabled={busyAction !== ''}
-								onclick={startAP}
-							>
-								{#if busyAction === 'ap'}<span class="loading-spinner loading-xs"></span>{/if}
-								Start AP
-							</button>
-							<button
-								type="button"
-								class="btn btn-sm btn-danger"
-								disabled={busyAction !== ''}
-								onclick={forgetWifi}
-							>
-								{#if busyAction === 'wifi'}<span class="loading-spinner loading-xs"></span>{/if}
-								Reset Wi-Fi
-							</button>
-						</div>
-					</section>
 				</div>
 			{/if}
 
@@ -380,6 +341,22 @@
 						>
 							{#if busyAction === 'reboot'}<span class="loading-spinner loading-xs"></span>{/if}
 							Reboot
+						</button>
+					</section>
+
+					<section class="panel panel-pad flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+						<div>
+							<h2 class="panel-title">Reset Wi-Fi</h2>
+							<p class="panel-sub">Erases stored Wi-Fi credentials and starts the setup AP.</p>
+						</div>
+						<button
+							type="button"
+							class="btn btn-sm btn-danger shrink-0 self-start sm:self-auto"
+							disabled={busyAction !== ''}
+							onclick={forgetWifi}
+						>
+							{#if busyAction === 'wifi'}<span class="loading-spinner loading-xs"></span>{/if}
+							Reset Wi-Fi
 						</button>
 					</section>
 

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { lockPageUrl } from '$lib/services/setupHandoff';
 	import { setupHandoff } from '$lib/stores/setupHandoff.svelte';
 
 	// The app doing the last step of Wi-Fi setup, in the page the person already wants to
@@ -18,7 +19,7 @@
 		<span class="loading-spinner loading-sm" aria-hidden="true"></span>
 		Restarting on your network&hellip;
 	</p>
-	<a class="link text-sm font-mono select-all" href={setupHandoff.boardUrl}>
+	<a class="link text-sm font-mono select-all" href={lockPageUrl(setupHandoff.boardUrl)}>
 		{setupHandoff.boardUrl}
 	</a>
 {:else if setupHandoff.phase === 'refused'}
@@ -31,5 +32,5 @@
 	<p role="alert" class="text-sm">
 		Not answering at <span class="font-mono select-all">{setupHandoff.boardUrl}</span> yet.
 	</p>
-	<a class="link text-sm" href={setupHandoff.boardUrl}>Open it</a>
+	<a class="link text-sm" href={lockPageUrl(setupHandoff.boardUrl)}>Open it</a>
 {/if}

@@ -28,7 +28,7 @@
 		'/triggers': 'Indicators & Triggers',
 		'/system': 'Settings',
 		'/ota': 'Updates',
-		'/logs': 'Logs'
+		'/debug': 'Debug'
 	};
 
 	let { children } = $props();

@@ -78,7 +78,8 @@ let h = await handoffHarness([accepted, 'timeout', 'timeout', ok204]);
 let r = await h.out;
 assert(JSON.stringify(h.calls[0]) === JSON.stringify(['/setup/finish', 'POST']), 'the finish is one relative POST');
 assert(h.calls.slice(1).every(([u, m]) => m === 'GET' && u === LAN + 'setup/ready'), 'polls are GETs on the address the board named');
-assert(JSON.stringify(h.navigated) === JSON.stringify([LAN]), 'navigates exactly once, on the first 204');
+assert(JSON.stringify(h.navigated) === JSON.stringify([LAN + 'eqiva']),
+  'navigates exactly once, on the first 204, to the lock page');
 assert(r.phase === 'waiting' && r.polls === 3, `polling stops at the answer, saw ${r.polls}`);
 console.log('hand-over: POST then 3 failed polls, navigated once');
 
@@ -102,6 +103,8 @@ assert(r.phase === 'refused' && r.message === 'The board did not say where to co
 h = await handoffHarness([{ ok: true, status: 200, json: async () => ({ boardUrl: 'http://10.9.30.144' }) }, ok204]);
 r = await h.out;
 assert(h.calls[1][0] === 'http://10.9.30.144/setup/ready', 'a bare address still yields a sane poll target');
+assert(JSON.stringify(h.navigated) === JSON.stringify(['http://10.9.30.144/eqiva']),
+  'a bare address still lands on the lock page');
 
 // ------------------------------------------------- the page that offers the tap
 const portalSrc = fs.readFileSync(path.join(SRC, 'routes/captive-portal/index.svelte'), 'utf8');
@@ -152,6 +155,8 @@ console.log('landing page: one tap, straight to the app; no scripted navigation'
 
 // ------------------------------------- the app picks the hand-over up on load
 const hooksSrc = fs.readFileSync(path.join(SRC, 'routes/hooks.ts'), 'utf8');
+assert(!hooksSrc.includes("navigate('/eqiva')") && !hooksSrc.includes('/eqiva/status'),
+  'Overview stays reachable without a registered lock: the root hook does not redirect');
 const branch = hooksSrc.match(/async beforeLoad\(\{ meta, pathname \}\) \{([\s\S]*?)setLoadingState\(true\);/)[1];
 const continueBranch = new Function('window', 'startSetupHandoff', 'navigate', 'pathname', 'meta',
   `${branch} return 'loaded-page';`);

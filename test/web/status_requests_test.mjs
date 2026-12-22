@@ -45,8 +45,8 @@ assert(/disabled=\{[^}]*!status\?\.registered[^}]*\}[\s\S]{0,120}onclick=\{\(\) 
   'manual Refresh is disabled without a registered lock');
 
 const hooks = read(SRC, 'routes/hooks.ts');
-assert(hooks.includes('refreshEqivaStatus({ timeoutMs: 1500 })') && !hooks.includes("fetch('/eqiva/status')"),
-  'the dashboard hook uses the bounded shared status request');
+assert(!hooks.includes('refreshEqivaStatus') && !hooks.includes("navigate('/eqiva')"),
+  'the dashboard hook loads Overview for unregistered boards instead of redirecting');
 const eqivaHook = read(SRC, 'routes/eqiva/hooks.ts');
 assert(eqivaHook.includes('refreshEqivaStatus({ timeoutMs: 1500 })'),
   'the Lock route prefetches the shared status before rendering');

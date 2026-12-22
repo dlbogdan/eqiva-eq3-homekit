@@ -46,7 +46,8 @@ verified on a real door and the outstanding actuation and status fixes, see the
 | Lock controller: job queue, reconcile-before-command, polling, verified state | `main/EqivaController.cpp` |
 | Credentials and settings in NVS (`eqiva_locks`) | `main/EqivaStore.cpp` |
 | Bench HTTP surface: status, pair, action, settings, forget | `/eqiva/*` in `main/WebServerManager.cpp` |
-| Lock page (Key Card scan on the phone, poll interval) | `data/src/routes/eqiva` |
+| Lock page (read-only lock status and Key Card registration) | `data/src/routes/eqiva` |
+| Debug page (device details, lock controls and diagnostics, logs) | `data/src/routes/debug` |
 | Home Assistant bridge: diagnostics document, battery sensor | `main/MqttManager.cpp` |
 | Plan, bench results, protocol facts, at-the-door procedure | `docs/eqiva/` |
 
@@ -181,6 +182,8 @@ graph TD
 ### **Modern Web Interface**
 - **Svelte Frontend**: Responsive, modern UI built with Svelte 5 + Tailwind CSS
 - **Real-time Updates**: WebSocket-powered live status updates
+- **Focused Lock Page**: Lock state, calibration status, and registration at a glance
+- **Debug Page**: Device details, lock controls and live diagnostics, and logs under **System → Debug**
 - **OTA Updates**: Over-the-air firmware updates via web interface
 - **Configuration Management**: Easy setup without recompiling
 
@@ -189,6 +192,23 @@ graph TD
 - **Modular Architecture**: Clean separation of concerns
 - **Event System**: Pub/sub architecture for extensibility
 - **Comprehensive Logging**: Debug and monitor with detailed logs
+
+## Web Interface
+
+The built-in web UI is served directly from the board, with real-time status over
+WebSocket and no external assets. Screenshots below use synthetic demo data.
+
+| Overview | Lock |
+| --- | --- |
+| ![Overview showing lock and connection status](docs/screenshots/overview.png) | ![Lock page showing read-only lock status and registration](docs/screenshots/lock.png) |
+
+| Debug — Device Details | Debug — Lock |
+| --- | --- |
+| ![Debug device details](docs/screenshots/debug-device-details.png) | ![Debug lock controls and diagnostics](docs/screenshots/debug-lock.png) |
+
+| Apple Home | Settings — Network |
+| --- | --- |
+| ![Apple Home pairing and HomeKey settings](docs/screenshots/apple-home.png) | ![Settings network tab](docs/screenshots/settings-network.png) |
 
 ## Development
 

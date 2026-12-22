@@ -130,7 +130,12 @@ eq3_build() {
     return 1
   }
   eq3_profile_check "$profile" || return 1
-  echo "profile: $profile  target: $(eq3_profile_target "$profile")  layers: $layers"
+  local target
+  target=$(eq3_profile_target "$profile") || {
+    echo "no target for profile '$profile'" >&2
+    return 1
+  }
+  echo "profile: $profile  target: $target  layers: $layers"
 
   local stamp=$build/config/sdkconfig.h stale=''
   if [ -f "$stamp" ]; then
@@ -141,14 +146,14 @@ eq3_build() {
   if [ -n "$stale" ]; then
     echo "Kconfig or sdkconfig.defaults newer than $stamp, re-configuring first:" >&2
     printf '  %s\n' $stale >&2
-    "${IDF_CMD[@]}" -B "$build" -D SDKCONFIG="$sdkconfig" \
+    "${IDF_CMD[@]}" -B "$build" -D IDF_TARGET="$target" -D SDKCONFIG="$sdkconfig" \
         -D SDKCONFIG_DEFAULTS="$layers" reconfigure >>"$log" 2>&1 || {
       grep -E 'error:|FAILED:' "$log" | head -10
       return 1
     }
   fi
 
-  "${IDF_CMD[@]}" -B "$build" -D SDKCONFIG="$sdkconfig" \
+  "${IDF_CMD[@]}" -B "$build" -D IDF_TARGET="$target" -D SDKCONFIG="$sdkconfig" \
       -D SDKCONFIG_DEFAULTS="$layers" build >"$log" 2>&1 || {
     grep -E 'error:|FAILED:' "$log" | head -10
     return 1

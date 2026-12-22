@@ -237,7 +237,7 @@
 					<label class="switch-row">
 						<div>
 							<p class="switch-row-title">Battery reporting</p>
-							<p class="switch-row-sub">Report the physical lock battery to HomeKit via MQTT.</p>
+							<p class="switch-row-sub">Show the lock's low-battery warning in Apple Home and lower its battery level while low.</p>
 						</div>
 						<input type="checkbox" class="switch" bind:checked={config.proxBatEnabled} />
 					</label>

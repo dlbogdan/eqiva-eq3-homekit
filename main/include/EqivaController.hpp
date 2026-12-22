@@ -358,8 +358,9 @@ private:
   /**
    * @brief Report a change in the hardware's low-battery bit to HomeKit.
    *
-   * Called on the edges only. The eqiva wire has one battery bit and no percentage,
-   * so this reaches `StatusLowBattery` and deliberately nothing else.
+   * Called on the edges only. The eqiva wire has one battery bit and no percentage;
+   * HomeKitLock uses the edge to update `StatusLowBattery` and lower `BatteryLevel`
+   * while the bit is set.
    */
   void reportBatteryLow(bool low);
   void markCredentialSuspect(bool suspect);

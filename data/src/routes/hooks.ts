@@ -2,9 +2,7 @@ import type { Hooks } from 'sv-router';
 import type { HKInfo } from '$lib/types/api';
 import { fetchJson } from '$lib/services/api';
 import { setLoadingState } from '$lib/stores/system.svelte';
-import { refreshEqivaStatus } from '$lib/stores/eqivaStatus.svelte';
 import { startSetupHandoff } from '$lib/stores/setupHandoff.svelte';
-import { navigate } from 'sv-router/generated';
 
 declare module 'sv-router' {
   interface RouteMeta {
@@ -22,24 +20,6 @@ async function loadHomeData(): Promise<{ hkInfo: HKInfo | null; error: string | 
     console.error('Failed to load hkinfo:', error);
     return { hkInfo: null, error: error instanceof Error ? error.message : 'Unknown error' };
   }
-}
-
-/**
- * `true` a lock is registered, `false` the board says nobody is, `null` we could
- * not ask. The three are deliberately distinct: only a definite "nobody" is a
- * reason to move someone somewhere else.
- *
- * Bounded by a timeout because the dashboard must not wait on an endpoint. A
- * board whose EQIVA controller is not running answers slowly or not at all, and
- * that is a reason to show the dashboard, not to hide it.
- */
-async function loadRegistered(): Promise<boolean | null> {
-  const status = await refreshEqivaStatus({ timeoutMs: 1500 });
-  if (!status) return null;
-  // Older firmware only reports registered. On newer firmware it also includes
-  // staged records, which don't count as a completed registration.
-  const confirmed = status.credentialConfirmed ?? status.registered;
-  return typeof confirmed === 'boolean' ? confirmed : null;
 }
 
 export default {
@@ -60,21 +40,14 @@ export default {
     }
     setLoadingState(true);
     let homeData: { hkInfo: HKInfo | null; error: string | null };
-    let registered: boolean | null;
     try {
-      [homeData, registered] = await Promise.all([loadHomeData(), loadRegistered()]);
+      homeData = await loadHomeData();
     } finally {
       setLoadingState(false);
     }
+    // Overview is always browsable, whether or not a lock is registered. The
+    // onboarding hand-over lands directly on `/eqiva` instead of redirecting from
+    // here, so a later visit to `/` is never hijacked.
     meta.homeData = homeData;
-    // A board with no lock paired has nothing worth showing on the dashboard: the
-    // one useful first action is registering the Key Card, so the address the
-    // owner typed lands on the pairing page instead. `navigate(...)` is thrown,
-    // not awaited, and outside any catch: sv-router expects a thrown Navigation
-    // from a hook, and swallowing it here would render the dashboard underneath a
-    // redirect.
-    if (registered === false) {
-      throw navigate('/eqiva');
-    }
   },
 } satisfies Hooks;

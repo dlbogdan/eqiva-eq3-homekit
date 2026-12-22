@@ -1008,9 +1008,28 @@ void WebServerManager::end() {
   ESP_LOGI(TAG, "WebServerManager ended");
 }
 
+bool WebServerManager::sessionCookieMatches(httpd_req_t* req) const {
+  char sessionId[65] = {};
+  size_t sessionIdLen = sizeof(sessionId);
+  if (httpd_req_get_cookie_val(req, "sessionId", sessionId, &sessionIdLen) != ESP_OK) {
+    return false;
+  }
+  // Compare the actual string length; do not rely on IDF's val_size including
+  // (or excluding) the terminating NUL.
+  const size_t gotLen = strnlen(sessionId, sizeof(sessionId) - 1);
+  return gotLen == m_sessionId.size() &&
+         sodium_memcmp(sessionId, m_sessionId.data(), gotLen) == 0;
+}
+
 bool WebServerManager::basicAuth(httpd_req_t* req){
   const auto cred = m_configManager.snapshot<espConfig::misc_config_t>();
   if(!cred.webAuthEnabled){
+    return true;
+  }
+  // Once the browser has authenticated the page request, the unguessable
+  // per-boot session cookie authenticates the SPA's follow-up API, asset and
+  // WebSocket requests without triggering another Basic-auth prompt.
+  if (sessionCookieMatches(req)) {
     return true;
   }
   size_t hdr_len = httpd_req_get_hdr_value_len(req, "Authorization");
@@ -1026,11 +1045,20 @@ bool WebServerManager::basicAuth(httpd_req_t* req){
   std::scoped_lock lock(m_authDigestMutex);
   if (!m_authDigestValid || m_authDigestUser != cred.webUsername || m_authDigestPass != cred.webPassword) {
     const std::string userpass = fmt::format("{}:{}", cred.webUsername, cred.webPassword);
-    size_t n = 0;
-    esp_crypto_base64_encode(NULL, 0, &n, (const uint8_t*)userpass.c_str(), userpass.size());
+    // mbedtls_base64_encode reports the required buffer size including the
+    // trailing NUL, and writes that NUL too. Size the string for it, encode
+    // with the reported capacity, then trim to the actual payload length - the
+    // old code kept the NUL inside the string, so the expected header was one
+    // byte longer than the header any client can send and every login failed.
+    size_t capacity = 0;
+    esp_crypto_base64_encode(NULL, 0, &capacity, (const uint8_t*)userpass.c_str(), userpass.size());
     m_authDigest = "Basic ";
-    m_authDigest.resize(6+n);
-    esp_crypto_base64_encode((uint8_t *)m_authDigest.data() + 6, m_authDigest.size(), &n, (const uint8_t *)userpass.c_str(), userpass.size());
+    m_authDigest.resize(6 + capacity);
+    size_t written = 0;
+    if (esp_crypto_base64_encode((uint8_t *)m_authDigest.data() + 6, capacity, &written,
+                                 (const uint8_t *)userpass.c_str(), userpass.size()) == 0) {
+      m_authDigest.resize(6 + written);
+    }
     m_authDigestUser = cred.webUsername;
     m_authDigestPass = cred.webPassword;
     m_authDigestValid = true;
@@ -1466,15 +1494,13 @@ esp_err_t WebServerManager::handleStaticFiles(httpd_req_t *req) {
  */
 esp_err_t WebServerManager::handleRootOrHash(httpd_req_t *req) {
   WebServerManager* instance = getInstance(req);
-  char sessionId[65] = {};
-  size_t sessionIdLen = sizeof(sessionId);
-  esp_err_t err = httpd_req_get_cookie_val(req, "sessionId", sessionId, &sessionIdLen);
   if(!instance->basicAuth(req)){
     return sendAuthFailure(req);
   }
   std::string sessionCookie;
-  if(err != ESP_OK || instance->m_sessionId.compare(sessionId) != 0){
-    sessionCookie = fmt::format("sessionId={};", instance->m_sessionId);
+  if(!instance->sessionCookieMatches(req)){
+    sessionCookie =
+        fmt::format("sessionId={}; Path=/; HttpOnly; SameSite=Strict", instance->m_sessionId);
     httpd_resp_set_hdr(req, "Set-Cookie", sessionCookie.c_str());
   }
 
@@ -3421,19 +3447,7 @@ esp_err_t WebServerManager::handleWebSocket(httpd_req_t *req) {
     return ESP_FAIL;
 
   if (req->method == HTTP_GET) {
-    char sessionId[65] = {};
-    size_t sessionIdLen = sizeof(sessionId);
-    esp_err_t err = httpd_req_get_cookie_val(req, "sessionId", sessionId, &sessionIdLen);
-    bool cookieMatches = false;
-    if (err == ESP_OK) {
-      // Compare the actual string length; do not rely on IDF's val_size
-      // including (or excluding) the terminating NUL.
-      const size_t gotLen = strnlen(sessionId, sizeof(sessionId) - 1);
-      if (gotLen == instance->m_sessionId.size()) {
-        cookieMatches = sodium_memcmp(sessionId, instance->m_sessionId.data(), gotLen) == 0;
-      }
-    }
-    if (!instance->basicAuth(req) && !cookieMatches) {
+    if (!instance->basicAuth(req)) {
       return sendAuthFailure(req);
     }
 

@@ -44,7 +44,7 @@ assert(util.trimDeviceName('  Front Door  ') === 'Front Door', 'display-name tri
 
 // ------------------------------------------------------------------ API + UI
 const appSystem = read(SRC, 'lib/components/AppSystem.svelte');
-assert(appSystem.includes("import { factoryReset, rebootDevice, resetWifi, saveConfig, startConfigAP }"),
+assert(appSystem.includes("import { factoryReset, rebootDevice, resetWifi, saveConfig }"),
   'Settings imports the factory reset API');
 assert(appSystem.includes('bind:value={config.deviceName}'),
   'Device Name is editable in Settings');
